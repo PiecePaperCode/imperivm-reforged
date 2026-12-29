@@ -1,23 +1,24 @@
 # Imperivm Reforged
 
-<img width="1014" height="579" alt="d9dfa74ac4bf82bf7eb06a58eaec75c1accbcff5eaa740256793354b2230bb66" src="https://github.com/user-attachments/assets/75a0d4e5-dc9e-4d08-b23d-2558a12448c8" />
+**Imperivm Reforged** is an open-source engine for **Imperivm II: La Conquista de Hispania**
+and **Imperivm III: Great Battles of Rome**. It runs the original campaigns, maps and
+scripts directly from your installed copy of either game.
 
-An open source reimplementation of the game engine behind **Imperivm: Great Battles of Rome**
-(Haemimont Games' `HMMSYS` engine), in the spirit of
-[Julius](https://github.com/bvschaik/julius) for Caesar III.
+![Amílcar Barca addresses his Carthaginian army on the beach in Hispania, with cavalry and elephants assembled by the sea.](docs/screenshots/amilcar-barca.png)
 
-The goal is a portable, maintainable executable that runs on an **unmodified original
-installation** of the game, on platforms the original never reached, without the DirectDraw
-and 16-bit-colour dependencies that make it fragile on modern systems.
+*Amílcar Barca lands in Hispania at the start of Hannibal’s Campaigns in Imperivm II.
+Screenshot captured in Imperivm Reforged using the Spanish edition.*
 
-## This repository ships no game assets
+Reforged reimplements Haemimont Games’ `HMMSYS` engine in the spirit of
+[Julius](https://github.com/bvschaik/julius) for Caesar III. It runs natively on
+modern systems without the original DirectDraw and 16-bit color dependencies.
 
-Imperivm remains the property of Haemimont Games and FX Interactive. This project contains
-only independently written code and file-format documentation. It requires you to own and
-install the original game; it reads that installation in place.
+## Original game required
 
-No original code, no decompiler output, and no game data will ever be committed here.
-See [`docs/legal.md`](docs/legal.md).
+You need your own installation of Imperivm II or III. The repository includes
+the engine and documentation, but no game data files. The games and artwork
+remain the property of their respective rights holders. See [the project’s
+asset policy](docs/legal.md).
 
 ## Status
 
@@ -72,10 +73,10 @@ That opens the game's own menus in a window by default. Fullscreen can be select
 The resolution list preserves the original entries and adds modern widescreen and 4K sizes.
 Windowed map view also pans when the pointer reaches a focused window edge. See
 [`docs/engine/platform-support.md`](docs/engine/platform-support.md) for native builds and an
-experimental WebAssembly build with your own game data. To go straight onto a map:
+experimental WebAssembly build with your own game data. To open the Imperivm II campaign pictured above, run the following command.
 
 ```
-./build/engine/app/imperivm --game /path/to/Imperivm --map Scenarios/Crossroads.BFHP --play --player 0
+./build/engine/app/imperivm --game "/path/to/Imperivm II" --map "Adventures/Hannibal's Campaigns.BFHP" --play
 ```
 
 Left-drag selects, right-click orders, middle-drag pans, Space opens the map and F10 the
