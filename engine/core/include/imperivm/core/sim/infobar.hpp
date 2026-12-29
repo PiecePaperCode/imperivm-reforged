@@ -57,6 +57,8 @@
 // icon order), and the class's `unit_specials` (`UNIT_SPECIALS.INI`). Each
 // cell is an icon, an optional number, an optional bar and a frame choice;
 // what a cell's number and bar *mean* per strip is recorded on `InfoCell`.
+// A selection with queue cells also carries the `queue` tag, even when its
+// class declares no `interface` tags, so the `BuildingQueue` strip is visible.
 //
 // ## The `UIHolder` strip
 //
@@ -167,6 +169,9 @@ struct SelectionInfo {
   std::string name;       ///< translated `display_name`
   std::string icon;       ///< the class `icon`, the portrait
   std::int32_t health = -1;  ///< 0..100 for the selection's health bar, -1 none
+  std::int32_t army_health = -1;  ///< selected hero's troops combined, -1 if absent
+  std::int32_t current_health = 0;
+  std::int32_t max_health = 0;
   std::array<InfoSlot, 6> values{};
 
   std::vector<InfoCell> queue;

@@ -44,6 +44,8 @@
 ///     than on `World` is what makes that impossible rather than merely
 ///     discouraged.
 
+#include <optional>
+#include <span>
 #include <string_view>
 
 #include "imperivm/core/game/localization.hpp"
@@ -130,6 +132,14 @@ class ObjectStarter {
   virtual void start_new_objects() = 0;
 };
 
+struct ConversationActor;
+struct ConversationPhrase;
+
+struct ConversationChoice {
+  std::size_t phrase;
+  std::string_view text;
+};
+
 /// Everything a host function needs that it cannot reach through the world.
 struct HostContext {
   World* world = nullptr;
@@ -200,6 +210,16 @@ struct HostContext {
   /// `local_player` states: the camera is the one thing two peers of a lockstep
   /// match are *supposed* to disagree about. See `sim/feedback.hpp`.
   ViewState* view = nullptr;
+
+  // Optional presentation of a voiced phrase. Returns a ticket that completes on dismissal.
+  void* conversation_audio = nullptr;
+  std::int32_t (*present_conversation_phrase)(void*, std::string_view, std::size_t,
+                                              std::string_view, std::string_view,
+                                              const ConversationActor*) = nullptr;
+  std::optional<std::size_t> (*choose_conversation_phrase)(
+      void*, script::ScriptId, std::string_view, std::span<const ConversationChoice>,
+      const ConversationPhrase*, const ConversationActor*) = nullptr;
+  bool (*conversation_pending)(void*, std::int32_t) = nullptr;
 
   /// The sixteen players' numbered control groups, or null.
   ///

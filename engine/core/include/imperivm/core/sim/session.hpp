@@ -61,6 +61,8 @@
 
 namespace imperivm::core::sim {
 
+class ReforgedAi;
+
 /// The order the systems run in, every turn.
 ///
 /// Movement before combat because a unit's attack is resolved where it stands
@@ -152,6 +154,8 @@ struct SessionInputs {
   std::span<const std::byte> formations;
   /// `DATA/AI/AI.INI` for the default profile.
   std::span<const std::byte> ai_profile;
+  std::vector<std::string_view> inherited_ai_profiles;
+  std::vector<std::pair<std::string_view, std::span<const std::byte>>> ai_overlays;
   /// `CURRENTLANG/TRANSLATION.LOC.XML`.
   std::span<const std::byte> translations;
   /// The container's own tables under `Local/<language>/`, merged into the
@@ -409,6 +413,7 @@ class GameSession {
 
   [[nodiscard]] World& world() noexcept;
   [[nodiscard]] script::Scheduler& scheduler() noexcept;
+  [[nodiscard]] ReforgedAi& reforged_ai() noexcept;
 
   /// Where `pr(...)` goes. Null by default, which makes it a no-op.
   void set_debug_sink(DebugSink* sink) noexcept;
@@ -607,6 +612,7 @@ class GameSession {
   GameSession();
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<ReforgedAi> reforged_ai_;
 };
 
 }  // namespace imperivm::core::sim

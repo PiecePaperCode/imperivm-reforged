@@ -37,16 +37,42 @@ The plan, with what is done, what is open and the evidence behind each, is
 
 ## Build and run
 
-You need your own installation of the original game, and CMake 3.24+, a C++20 compiler and
-SDL3.
+The desktop build needs CMake 3.24 or newer, a C++20 compiler, a C compiler
+and the SDL3 development package. The game data is only needed at runtime.
+The commands below use Ninja. Omit `-G Ninja` to use CMake's default generator.
 
-```
-cmake -S . -B build -G Ninja
-cmake --build build
-./build/engine/app/imperivm --game /path/to/Imperivm
+On Linux, install the compiler toolchain, CMake, Ninja and SDL3 headers.
+On Debian or Ubuntu releases that provide `libsdl3-dev`, run
+`sudo apt install build-essential cmake ninja-build libsdl3-dev`.
+If SDL3 is installed in a custom location, pass
+`-DCMAKE_PREFIX_PATH="/path/to/SDL3/prefix"` when configuring.
+
+From the repository root, build and test with these commands.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure
 ```
 
-That opens the game's own menus. To go straight onto a map:
+For a headless build without SDL3, configure a separate directory with
+`cmake -S . -B build-core -DIMPERIVM_BUILD_APP=OFF`, then run
+`cmake --build build-core --parallel 4`. Network tests require local UDP sockets.
+
+To play, point the desktop executable at your own Imperivm II or III
+installation containing `Packs/` and `rle.mmp`. Replace the example path
+below with that directory.
+
+```sh
+./build/engine/app/imperivm --game "/path/to/Imperivm"
+```
+
+That opens the game's own menus in a window by default. Fullscreen can be selected in Options;
+`--fullscreen` and `--windowed` override the saved startup mode, and F11 is a session toggle.
+The resolution list preserves the original entries and adds modern widescreen and 4K sizes.
+Windowed map view also pans when the pointer reaches a focused window edge. See
+[`docs/engine/platform-support.md`](docs/engine/platform-support.md) for native builds and an
+experimental WebAssembly build with your own game data. To go straight onto a map:
 
 ```
 ./build/engine/app/imperivm --game /path/to/Imperivm --map Scenarios/Crossroads.BFHP --play --player 0
@@ -56,7 +82,13 @@ Left-drag selects, right-click orders, middle-drag pans, Space opens the map and
 game menu. `imperivm --help` lists the other options.
 
 The Python asset tools and tests need Python 3.11+: `pip install .` for the tools,
-`pip install .[dev]` to add the test runner.
+`pip install '.[dev]'` to add the test runner.
+
+## Computer players
+
+Choose **Neural network** from a computer player's dropdown in scenario setup.
+The game includes the model weights and runs inference locally. The original
+scripted opponents and [Reforged AI](docs/formats/reforged-ai.md) are also available.
 
 ## Layout
 

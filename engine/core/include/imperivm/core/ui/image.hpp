@@ -23,8 +23,10 @@
 
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
+#include "imperivm/core/formats/color.hpp"
 #include "imperivm/core/formats/result.hpp"
 
 namespace imperivm::core::ui {
@@ -46,6 +48,9 @@ struct Image {
 
 /// Decode a `.bmp`. 8, 16, 24 and 32 bits per pixel, `BI_RGB` only.
 [[nodiscard]] Result<Image> decode_bmp(std::span<const std::byte> bytes);
+
+/// Decode an Outlines.pak BMP. Its 16-bit words are coverage from 0 to 4096.
+[[nodiscard]] Result<Image> decode_bmp_coverage(std::span<const std::byte> bytes, Rgb888 tint);
 
 /// An 8-bit bitmap kept as its indices: one byte per pixel, top row first.
 ///

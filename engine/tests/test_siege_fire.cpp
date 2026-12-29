@@ -138,8 +138,10 @@ struct Bench {
         R"(<class id="Unit" parent="Object" cpp_class="CVXUnit"><properties maxhealth="200" damage="10" damage_type="slash" range="17" min_range="2" radius="15" sight="400"/></class>)",
         R"(<class id="Military" parent="Unit" cpp_class="CVXUnit"/>)",
         R"(<class id="Swordsman" parent="Military" cpp_class="CVXUnit"/>)",
+        R"(<class id="Axeman" parent="Military" cpp_class="CVXUnit"><properties defense_slash="26" defense_pierce="4"/></class>)",
         R"(<class id="Peasant" parent="Unit" cpp_class="CVXUnit"><properties damage="0" damage_type="none"/></class>)",
         R"(<class id="Arrow" parent="Object" cpp_class="CVXCatapultShot"/>)",
+        R"(<class id="Fire_Arrow" parent="Object" cpp_class="CVXScriptObj"/>)",
         R"(<class id="Gule" parent="Object" cpp_class="CVXCatapultShot"/>)",
         R"(<class id="Building" parent="Object" cpp_class="CVXBuilding"><properties maxhealth="3000" radius="100" can_be_attacked="1" target_priority="100"/></class>)",
         R"(<class id="House" parent="Building" cpp_class="CVXBuilding"/>)",
@@ -147,8 +149,9 @@ struct Bench {
         R"(<class id="Wall" parent="Building" cpp_class="CVXBuilding"><properties target_priority="300"/></class>)",
         R"(<class id="Outpost" parent="Building" cpp_class="CVXTownHall"><properties is_central_building="1"/></class>)",
         R"(<class id="BOutpost" parent="Outpost" cpp_class="CVXOutpost"/>)",
+        R"(<class id="LegacyTower" parent="Building" cpp_class="CVXBuilding"><properties minattack="12" maxattack="40" damage_type="pierce" projectile_class="Arrow"/></class>)",
         R"(<class id="FakeTower" parent="Building" cpp_class="CVXBuilding"><properties maxhealth="1500" radius="45" damage="40" damage_type="pierce" range="600" min_range="100" sight="600" attack_delay="400" projectile_class="Arrow" target_priority="150"/></class>)",
-        R"(<class id="CatapultTower" parent="FakeTower" cpp_class="CVXBuilding"><properties range="800" min_range="150" sight="0"/></class>)",
+        R"(<class id="CatapultTower" parent="FakeTower" cpp_class="CVXBuilding"><properties range="800" min_range="150" sight="0" building_projectile_class="Fire_Arrow"/></class>)",
         // A short-ranged tower, so that "in sight but out of range" exists.
         R"(<class id="WatchTower" parent="FakeTower" cpp_class="CVXBuilding"><properties range="300"/></class>)",
         R"(<class id="Catapult" parent="Building" cpp_class="CVXCatapult"><properties maxhealth="1000" radius="50" damage="120" damage_type="siege" range="800" min_range="301" sight="850" splash_radius="100" attack_delay="500" projectile_class="Gule" max_units="10" is_central_building="1" shot_height="100"/></class>)",
@@ -324,6 +327,7 @@ TEST(a_catapult_throws_at_a_point_and_the_ground_shot_hurts_whoever_stands_there
   const script::HostOutcome thrown = b.call("Attack", {Bench::obj(engine), pack_point(at)}, now);
   CHECK(thrown.status == script::HostStatus::suspend);
   CHECK(thrown.suspend_for == 1500);
+  CHECK(b.world.find(engine)->clock.slot == kAnimAttack);
   REQUIRE(b.combat.projectiles().size() == 1);
   CHECK(b.combat.projectiles()[0].launched == now + 300);
   CHECK(b.combat.projectiles()[0].ground);
@@ -414,6 +418,55 @@ TEST(attack_wait_takes_off_the_attack_animations_duration) {
   const script::HostOutcome out = b.call("AttackWait", {Bench::obj(engine)});
   REQUIRE(out.value.is_integer());
   CHECK(out.value.as_integer() == 13500);
+}
+
+TEST(a_built_catapult_collapses_when_its_last_crew_member_exits) {
+  Bench b;
+  const Point at{2000, 2000};
+  const ObjectId engine = b.engine("GCatapult", at, kUs, &b.engine_entity);
+  const auto* settlement = siege_settlement_of(b.world, engine);
+  REQUIRE(settlement != nullptr);
+  const auto town = settlement->id;
+  const ObjectId first = b.unit("Swordsman", at, kUs);
+  const ObjectId last = b.unit("Swordsman", at, kUs);
+  REQUIRE(garrison_enter(b.world, town, first, false));
+  REQUIRE(garrison_enter(b.world, town, last, false));
+  b.world.start();
+  b.run(1);
+
+  CHECK(garrison_exit(b.world, first, at, b.world.time()) == 0);
+  CHECK(b.combat.health(engine) == 1000);
+  CHECK(garrison_exit(b.world, last, at, b.world.time()) == 200);
+  CHECK(b.world.state(last)->is_held());
+  b.world.advance(200);
+  CHECK(garrison_exit(b.world, last, at, b.world.time()) == 0);
+  CHECK(b.combat.health(engine) == 0);
+  CHECK(!b.world.state(last)->is_held());
+  b.run(4);
+  CHECK(b.world.find(engine) == nullptr);
+  CHECK(b.combat.health(last) > 0);
+}
+
+TEST(abandoned_built_catapults_decay_after_the_grace_period_and_are_erased) {
+  Bench b;
+  const ObjectId engine = b.engine("GCatapult", Point{2000, 2000}, kUs, &b.engine_entity);
+  b.world.start();
+  b.run(50);
+  CHECK(b.combat.health(engine) == 1000);
+  REQUIRE(b.combat.find(engine) != nullptr);
+  CHECK(b.combat.find(engine)->siege_decay_at == 20500);
+
+  std::vector<std::byte> save;
+  b.combat.serialize(save);
+  CombatSystem restored;
+  REQUIRE(restored.deserialize(save).ok());
+  REQUIRE(restored.find(engine) != nullptr);
+  CHECK(restored.find(engine)->siege_decay_at == 20500);
+
+  b.run(2);
+  CHECK(b.combat.health(engine) == 950);
+  b.run(30);
+  CHECK(b.world.find(engine) == nullptr);
 }
 
 /// **`Catapult::InRange(point)`** (0x004e3230 -> 0x005a7940): the centre to
@@ -522,6 +575,52 @@ TEST(a_tower_fires_at_its_garrisons_rate_and_waits_out_both_clocks) {
   const ObjectId distant = b.unit("Swordsman", Point{8000, 9200}, kThem);
   b.run(1);
   CHECK(refused(attack(towers[0], distant, 20000)));
+}
+
+TEST(an_empty_city_tower_fires_at_baseline_rate) {
+  Bench b;
+  const ObjectId hall = b.spawn(NativeClass::town_hall, "Outpost", Point{8000, 8000}, kUs, 5000);
+  const SettlementId city = b.settle(hall, kUs);
+  b.economy.settlements().find(city)->kind = SettlementKind::stronghold;
+  const ObjectId tower = b.spawn(NativeClass::building, "WatchTower", Point{8000, 8000}, kUs, 1500);
+  REQUIRE(b.economy.add_building(b.world, city, tower, 1500));
+  const ObjectId enemy = b.unit("Swordsman", Point{8000, 8300}, kThem);
+  b.world.start();
+  b.run(1);
+
+  const auto shot = b.call("Attack", {Bench::obj(tower), Bench::obj(enemy)}, 10000);
+  CHECK(shot.status == script::HostStatus::ok);
+  REQUIRE(b.combat.projectiles().size() == 1);
+  CHECK(b.combat.projectiles()[0].target == enemy);
+}
+
+TEST(an_imperivm_ii_tower_arrow_rolls_damage_against_pierce_defense_at_launch) {
+  Bench b;
+  const ObjectId tower = b.spawn(NativeClass::building, "LegacyTower", Point{8000, 8000}, kUs, 1500);
+  const ObjectId axeman = b.unit("Axeman", Point{8400, 8000}, kThem);
+  b.world.start();
+  b.run(1);
+
+  REQUIRE(b.combat.fire_arrow(b.world, tower, axeman, b.world.time()));
+  REQUIRE(b.combat.projectiles().size() == 1);
+  CHECK(b.combat.projectiles().front().attack == 34);
+}
+
+TEST(a_roman_siege_towers_gun_uses_fire_arrows_against_buildings) {
+  Bench b;
+  const ObjectId tower = b.spawn(NativeClass::building, "CatapultTower", Point{8000, 8000},
+                                 kUs, 1500);
+  const ObjectId keep = b.spawn(NativeClass::building, "Keep", Point{8500, 8000}, kThem, 3000);
+  const ObjectId soldier = b.unit("Swordsman", Point{8000, 8500}, kThem);
+  b.world.start();
+  b.run(1);
+
+  REQUIRE(b.combat.fire_arrow(b.world, tower, keep, b.world.time()));
+  REQUIRE(b.combat.fire_arrow(b.world, tower, soldier, b.world.time()));
+  REQUIRE(b.combat.projectiles().size() == 2);
+  CHECK(b.combat.find(tower)->last_strike_time == b.world.time());
+  CHECK(b.combat.projectiles()[0].class_index == b.graph.find("Fire_Arrow"));
+  CHECK(b.combat.projectiles()[1].class_index == b.graph.find("Arrow"));
 }
 
 /// **The fire rate counts soldiers whole and the rest up to ten**

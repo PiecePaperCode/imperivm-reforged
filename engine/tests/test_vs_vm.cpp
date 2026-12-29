@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -80,7 +81,7 @@ class TestHost : public Host {
   }
 
   /// `point` is a value type. Handles are not, so only points clone.
-  Value clone_for_assign(const Value& value) override {
+  Value clone_for_assign(const Value& value, ScriptId) override {
     if (value.is_object() && value.as_object().type == kPoint) {
       const std::uint32_t id = value.as_object().id;
       return Value::object(kPoint, world_.make_point(world_.point_x[id], world_.point_y[id]));
@@ -753,8 +754,9 @@ TEST(vs_the_shipped_surface_is_wired_even_though_it_is_not_written) {
   // `StartPlayerScript`, `Run` in six free arities and the settlement's member
   // one, and the member `AIRun` in five arities. The free `AIRun` and
   // `AIBreakScript` are the AI's launcher and live with it (`sim/ai.cpp`).
+  // It also registers `StopPlayerScript` for Imperivm II research.
   register_scheduler_builtins(registry);
-  CHECK(registry.implemented() == 15);
+  CHECK(registry.implemented() == 16);
 }
 
 TEST(vs_a_runaway_loop_traps_instead_of_hanging) {
@@ -1230,9 +1232,18 @@ TEST(vs_start_player_script_starts_a_name_once_per_player) {
   Stage loaded;
   REQUIRE(loaded.add("// void, int player\nNote(player);\nwhile (1) Sleep(60000);\n",
                      "DATA\\SUBAI\\PLAYER_HEROES_WISDOM.VS"));
+  REQUIRE(loaded.add("// void\nStopPlayerScript(2, \"data/subai/player_heroes_wisdom.vs\");\n",
+                     "STOP_WISDOM.VS"));
   REQUIRE(loaded.scheduler.deserialize(saved).ok());
   CHECK(loaded.scheduler.start_player_script(2, "data/subai/player_heroes_wisdom.vs",
                                              Value::integer(2)) == kNoScript);
+  loaded.scheduler.spawn(1);
+  CHECK(loaded.scheduler.run_ready().failed == 0);
+  CHECK(loaded.scheduler.live_count() == 1);
+  CHECK(loaded.scheduler.start_player_script(2, "data/subai/player_heroes_wisdom.vs",
+                                             Value::integer(2)) != kNoScript);
+  CHECK(loaded.scheduler.start_player_script(3, "data/subai/player_heroes_wisdom.vs",
+                                             Value::integer(3)) == kNoScript);
 }
 
 /// `Run(name[, ints])` is a **call**: 0x004c6e30 and its five siblings compile
@@ -1275,6 +1286,12 @@ TEST(vs_a_script_name_matches_however_it_is_spelled) {
   CHECK(stage.scheduler.find_chunk("data/subai/deer_idle.vs") == 0);
   CHECK(stage.scheduler.find_chunk("Deer_Idle.vs") == 0);
   CHECK(stage.scheduler.find_chunk("wolf_idle.vs") == kNoChunk);
+  REQUIRE(stage.add("// void\nTick();\n", "map/deer_idle.vs"));
+  REQUIRE(stage.add("// void\nTick();\n", "MAP/DEER_IDLE.VS"));
+  CHECK(stage.scheduler.find_chunk("MAP\\deer_idle.vs") == 1);
+  CHECK(stage.scheduler.find_chunk_exact("map/deer_idle.vs") == 1);
+  CHECK(stage.scheduler.find_chunk_exact("deer_idle.vs") == kNoChunk);
+  CHECK(stage.scheduler.find_chunk("other/deer_idle.vs") == 0);
 }
 
 TEST(vs_a_trapping_script_is_reported_and_removed) {

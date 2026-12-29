@@ -297,11 +297,9 @@ inline constexpr std::int32_t kGateRubbleReach = 1500;
 /// onto that axis and the axis is shifted by the perpendicular offset from the
 /// projection to the mean, then translated to the gate. The markers are used
 /// as the entity stores them, where `Building::GetPoint` scales `y` by
-/// 1448/1024: the original does not scale them here. **With no type-10 marker
-/// the original returns the two markers untranslated** -- an offset from the
-/// map origin -- and that quirk is kept; every shipped gate carries type-10
-/// markers, so it is unreachable on retail data. Fewer than two type-7
-/// markers is no axis.
+/// 1448/1024: the original does not scale them here. Imperivm II gates
+/// without a type-10 marker use the gate's position as their origin. Fewer
+/// than two type-7 markers is no axis.
 [[nodiscard]] bool gate_axis(const WorldObject& gate, Point& a, Point& b);
 
 /// A collision cell: `ObstructionGrid`'s 16-unit coordinates.

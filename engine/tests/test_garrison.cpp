@@ -233,6 +233,26 @@ TEST(a_garrisoned_unit_steps_out_one_per_exit_interval_with_its_food) {
   CHECK(g.world.find(g.theirs)->state.holder == g.town);
 }
 
+TEST(a_teuton_tent_spaces_out_defenders_with_simultaneous_exit_orders) {
+  Garrison g;
+  Settlement* camp = g.economy.settlements().find(g.town_id);
+  REQUIRE(camp != nullptr);
+  camp->kind = SettlementKind::teuton_tent;
+  camp->exit_interval = 0;
+  const ObjectId second = g.world.spawn(NativeClass::unit, nullptr, g.graph.find("Soldier"));
+  REQUIRE(garrison_enter(g.world, g.town_id, g.mine, /*force=*/true));
+  REQUIRE(garrison_enter(g.world, g.town_id, second, /*force=*/true));
+
+  const Point outside{4000, 3000};
+  const GameTime now = 5000;
+  CHECK(garrison_exit(g.world, g.mine, outside, now) == 0);
+  CHECK(garrison_exit(g.world, second, outside, now) == 200);
+  CHECK(garrison_exit(g.world, second, outside, now + 199) == 1);
+  CHECK(g.world.find(second)->state.is_held());
+  CHECK(garrison_exit(g.world, second, outside, now + 200) == 0);
+  CHECK(!g.world.find(second)->state.is_held());
+}
+
 TEST(goto_erase_and_exitholder_take_a_unit_out_of_the_garrison) {
   Garrison g;
   MovementSystem movement;

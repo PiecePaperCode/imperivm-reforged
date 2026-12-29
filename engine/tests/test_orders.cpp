@@ -51,6 +51,7 @@
 #include "imperivm/core/sim/env.hpp"
 #include "imperivm/core/sim/feedback.hpp"
 #include "imperivm/core/sim/objlist.hpp"
+#include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/orders.hpp"
 #include "imperivm/core/sim/squad.hpp"
@@ -149,6 +150,10 @@ ClassGraph fixture_graph() {
 
   graph.add(bytes(R"(<class id="Military" cpp_class="CVXUnit" parent="Unit"/>)"),
             "military.sc.xml");
+  graph.add(bytes(R"(<class id="Peaceful" cpp_class="CVXUnit" parent="Unit">
+      <method sig="attack" vs="data/subai/peaceful_attack.vs"/>
+      <method sig="attack" vs="data/subai/peaceful_move.vs"/>
+    </class>)"), "peaceful.sc.xml");
 
   // `HERO.SC.XML`: two `target="Unit"` blocks, eight lines apart, and no
   // `approach` in either -- the fallback comes from `Unit`.
@@ -868,6 +873,19 @@ TEST(a_unit_enters_its_own_building_and_captures_an_enemys) {
   CHECK(enemy.asked.size() == 2);  // attack_independent, then capture
 }
 
+TEST(a_peaceful_unit_enters_a_friendly_building_and_keeps_its_unit_approach) {
+  Fixture f;
+  const auto peaceful = f.spawn(f.graph.find("Peaceful"));
+  const auto hall = f.spawn(f.building);
+  const auto soldier = f.spawn(f.unit);
+  TableVerifier verifier;
+  verifier.pass = {"data/subai/unit_enter_verify.vs"};
+  CHECK(resolve_default_order(f.world, f.table, peaceful, {Point{}, hall}, false, &verifier)
+            .verb == "enter");
+  CHECK(resolve_default_order(f.world, f.table, peaceful, {Point{}, soldier}, false, &verifier)
+            .verb == "attack");
+}
+
 TEST(bare_ground_is_move_and_ctrl_ground_is_advance) {
   Fixture f;
   const ObjectId soldier = f.spawn(f.unit);
@@ -1002,6 +1020,41 @@ TEST(a_shift_click_on_a_resting_unit_runs_rather_than_queueing_behind_idle) {
   CHECK(issue_order(f.world, soldier, *move, OrderTarget{Point{30, 40}}, OrderMode::append) != 0);
   CHECK((f.verbs(soldier) == std::vector<std::string>{"move"}));
   CHECK(f.commands.find(soldier)->entries[0].user);
+}
+
+TEST(capture_approaches_the_clicked_house_instead_of_the_settlement_center) {
+  for (const auto kind : {SettlementKind::village, SettlementKind::stronghold}) {
+    EconomySystem economy;
+    Fixture f;
+    REQUIRE(f.world.add_system(&economy));
+    const auto hall = f.spawn(f.building, 2, Point{5000, 5000});
+    const auto house = f.spawn(f.building, 2, Point{1000, 1000});
+    const auto ids = f.world.spawn_settlement(2);
+    SettlementInit init;
+    init.kind = kind;
+    init.owner = 2;
+    init.anchor = hall;
+    init.settlement_object = ids.settlement;
+    init.holder_object = ids.holder;
+    init.warehouse_object = ids.warehouse;
+    init.can_be_captured = true;
+    const auto town = economy.create(f.world, init);
+    REQUIRE(economy.add_building(f.world, town, house, 100));
+    REQUIRE(f.world.players().is_enemy(1, 2));
+    const std::vector<ObjectId> actors{f.spawn(f.unit), f.spawn(f.unit)};
+    TableVerifier verifier;
+    verifier.pass = {"data/subai/unit_capture_verify.vs"};
+    const auto report = issue_default_order(f.world, f.table, actors, OrderTarget{Point{1000, 1000}, house},
+                                            OrderMode::replace, false, 1, &verifier);
+    REQUIRE(report.issued == 2);
+    for (auto soldier : actors) {
+      CHECK((f.verbs(soldier) == std::vector<std::string>{"capture"}));
+      const auto* queue = f.commands.find(soldier);
+      REQUIRE(queue && !queue->entries.empty());
+      CHECK(queue->entries.front().object == house);
+      CHECK(f.world.find(queue->entries.front().object)->settlement == ids.settlement);
+    }
+  }
 }
 
 TEST(the_object_argument_wins_over_the_point_and_the_row_supplies_costs) {

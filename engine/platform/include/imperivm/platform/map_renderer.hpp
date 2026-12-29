@@ -16,6 +16,7 @@
 #include "imperivm/core/ui/image.hpp"
 #include "imperivm/core/sim/fog_light.hpp"
 #include "imperivm/core/world/map.hpp"
+#include "imperivm/platform/simulation_workers.hpp"
 #include "imperivm/platform/sprite_atlas.hpp"
 #include "imperivm/platform/sprite_renderer.hpp"
 #include "imperivm/platform/vfs.hpp"
@@ -39,10 +40,9 @@ namespace imperivm::platform {
 /// alternating by row (`core::terrain_tile`); `Terrain.trans.grid` is zero in
 /// every cell of every shipped map and is not read. So a cell is a small
 /// composite of one to four texture samples and it never changes; caching the
-/// finished 64 x 46 cell makes
-/// panning a row copy, and the finished viewport goes to the GPU as one texture
-/// and one blit. A shader could do this, but not without an atlas of every
-/// terrain texture and every mask bound at once, and the cache is a dozen lines.
+/// finished 64 x 46 cell avoids reblending the textures. The projected,
+/// lit cells are cached in screen-space chunks so scrolling can reuse the
+/// same GPU textures.
 ///
 /// **The sprites go through the existing index atlas**, which already does the
 /// palette indirection and team colour. What this class adds is placement (the
@@ -92,6 +92,9 @@ class MapRenderer {
   /// at its own world point, bilinear over the 16-unit light grid, as the
   /// original's ground draw does (0x00604a40). `generation` says when the
   /// grid has changed so the shade is redone; null clears the fog.
+#ifndef __EMSCRIPTEN__
+  void set_workers(SimulationWorkers& workers) { workers_ = &workers; }
+#endif
   void set_fog(const core::sim::FogLight* fog, std::uint64_t generation) noexcept;
 
   /// The height under a world point, bilinear over the map's layer; zero
@@ -112,8 +115,8 @@ class MapRenderer {
 
   // -- drawing -----------------------------------------------------------
 
-  /// Composites the ground for the current view and blits it into `target`.
-  /// Must precede the sprite render pass, which loads rather than clears.
+  /// Copies the ground into the RGBA render target before the sprite pass,
+  /// which loads the result.
   bool draw_terrain(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* target,
                     std::uint32_t width, std::uint32_t height);
 
@@ -144,7 +147,8 @@ class MapRenderer {
   /// and the C and D masks beside it -- blended by the terrain vertices at
   /// twice the scale, lit, and halved. So a road is drawn wherever its
   /// vertices are, one vertex wide or not.
-  ZoomStats compose_zoom(std::uint32_t divisor, core::ui::Image& out);
+  // A detailed overview can keep the terrain samples the standard map averages.
+  ZoomStats compose_zoom(std::uint32_t divisor, core::ui::Image& out, bool keep_samples = false);
 
   struct Stats {
     std::size_t classes = 0;
@@ -216,11 +220,26 @@ class MapRenderer {
 
   // the ground
   [[nodiscard]] const std::vector<std::uint8_t>* cell_tile(std::int32_t cx, std::int32_t cy);
-  /// Recomposites `frame_` when the view or the size has moved under it.
-  /// Returns true when it did, which is what tells `draw_terrain` the GPU copy
-  /// of the ground is out of date.
-  bool compose_ground(std::uint32_t width, std::uint32_t height);
-  bool ensure_ground_texture(std::uint32_t width, std::uint32_t height);
+  struct GroundChunk {
+    std::vector<std::uint8_t> pixels;
+    // Interleaved world x and y for fog sampling on the lifted ground.
+    std::vector<std::uint16_t> world;
+    std::vector<std::uint16_t> fog_words;
+    SDL_GPUTexture* texture = nullptr;
+    std::uint64_t fog_generation = 0;
+    bool uploaded = false;
+    bool shaded = false;
+  };
+  void clear_ground_chunks();
+  void compose_ground(GroundChunk& chunk, std::int32_t x, std::int32_t y);
+  bool ground_fog_changed(GroundChunk& chunk, std::int32_t x, std::int32_t y);
+#ifndef __EMSCRIPTEN__
+  SimulationWorkers* workers_ = nullptr;
+#endif
+  void shade_ground(const GroundChunk& chunk);
+  void shade_pixels(const GroundChunk& chunk, std::size_t first, std::size_t last);
+  bool upload_ground(SDL_GPUCommandBuffer* commands, GroundChunk& chunk);
+  bool prepare_ground(SDL_GPUCommandBuffer* commands, std::int32_t cx, std::int32_t cy);
 
   void add_sprite(const EntityArt& art, std::int32_t world_x, std::int32_t world_y,
                   std::int32_t player, std::int32_t width, std::int32_t height);
@@ -250,31 +269,12 @@ class MapRenderer {
   std::map<std::uint16_t, std::vector<std::uint8_t>> masks_;  ///< by style << 8 | code
   std::map<std::uint64_t, std::vector<std::uint8_t>> tiles_;
 
-  std::vector<std::uint8_t> frame_;  ///< the composited ground, RGBA
-  /// The world point under each pixel of `frame_`, x then y, 16 bits each:
-  /// what the fog shade reads to darken a pixel by the fog at its own point.
-  std::vector<std::uint16_t> frame_world_;
-  /// `frame_` darkened by the fog, when a fog is set; what is uploaded then.
-  std::vector<std::uint8_t> frame_shaded_;
+  std::map<std::pair<std::int32_t, std::int32_t>, GroundChunk> ground_chunks_;
+  std::vector<std::uint8_t> shaded_ground_;  ///< Scratch for one chunk upload.
   const core::sim::FogLight* fog_ = nullptr;
   std::uint64_t fog_generation_ = 0;
-  std::uint64_t shaded_generation_ = ~0ull;
-  bool shade_ground();
-  std::uint32_t frame_width_ = 0;
-  std::uint32_t frame_height_ = 0;
-  std::int32_t frame_view_x_ = 0;
-  std::int32_t frame_view_y_ = 0;
-  bool frame_valid_ = false;
-
-  SDL_GPUTexture* ground_texture_ = nullptr;
-  std::uint32_t ground_texture_width_ = 0;
-  std::uint32_t ground_texture_height_ = 0;
-  /// Whether `ground_texture_` already holds `frame_`. The composite only
-  /// changes when the camera or the window does, so re-uploading a screen of
-  /// RGBA every frame was paying the cost of a pan on every frame that was not
-  /// one -- at 1100x850 that is 3.7 MB of transfer buffer, allocated, filled
-  /// and copied, and it was the largest single item in the frame.
-  bool ground_uploaded_ = false;
+  std::int32_t last_ground_view_x_ = 0;
+  std::int32_t last_ground_view_y_ = 0;
 
   std::vector<DrawItem> items_;
 

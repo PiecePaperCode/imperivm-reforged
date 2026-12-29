@@ -106,7 +106,7 @@ constexpr std::int32_t kRefused = -424242;
 
 TEST(engine_constants_are_sorted_and_searchable) {
   const std::span<const GlobalConstant> table = engine_constants();
-  CHECK(table.size() == 109);
+  CHECK(table.size() == 110);
   for (std::size_t i = 1; i < table.size(); ++i) {
     CHECK(table[i - 1].name < table[i].name);
   }

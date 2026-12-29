@@ -352,6 +352,8 @@ SiegeReport run_siege_plan(World& world, std::span<const ObjectId> members, Obje
   const WorldObject* first = world.find(units.front());
   const WorldObject* target_slot = world.find(target);
   if (first == nullptr || target_slot == nullptr) return report;
+  // Placing a catapult can move the world's object storage.
+  const Point target_at = target_slot->state.position;
   const ClassGraph* graph = world.class_graph();
   CommandSystem* commands = command_system(world);
   HeroSystem* heroes = hero_system_of(world);
@@ -568,7 +570,6 @@ SiegeReport run_siege_plan(World& world, std::span<const ObjectId> members, Obje
   }
 
   const MapRect rect = map_rect_of(world);
-  const Point target_at = target_slot->state.position;
   const auto push_out = [&](Point from, std::int32_t by) {
     const std::int64_t dx = static_cast<std::int64_t>(from.x) - target_at.x;
     const std::int64_t dy = static_cast<std::int64_t>(from.y) - target_at.y;

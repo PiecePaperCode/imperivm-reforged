@@ -38,6 +38,10 @@ option(IMPERIVM_BUILD_TESTS "Build the core test binary" ON)
 option(IMPERIVM_BUILD_APP   "Build the windowed application" ON)
 option(IMPERIVM_BUILD_TOOLS "Build imcheck, the cross-validation harness" ON)
 
+if(IMPERIVM_BUILD_TESTS)
+  enable_testing()
+endif()
+
 # Determinism: the simulation must behave identically everywhere. Fast-math and
 # x87 excess precision are the two classic ways that silently stops being true.
 add_library(imperivm_determinism INTERFACE)
@@ -61,6 +65,5 @@ if(IMPERIVM_BUILD_TOOLS)
   add_subdirectory(engine/tools)
 endif()
 if(IMPERIVM_BUILD_TESTS)
-  enable_testing()
   add_subdirectory(engine/tests)
 endif()

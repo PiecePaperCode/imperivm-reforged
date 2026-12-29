@@ -3,6 +3,8 @@
 
 #include "imperivm/core/sim/session.hpp"
 
+#include "imperivm/core/sim/reforged_ai.hpp"
+
 #include "imperivm/core/sim/anim.hpp"
 #include "imperivm/core/sim/fog.hpp"
 
@@ -114,6 +116,8 @@ struct GameSession::Impl : ScriptLibrary, ClassHookRunner, ObjectStarter {
   FogSystem fog;
 
   AiProfile profile;
+  std::map<std::string, AiProfile> ai_overlays;
+  bool legacy_game = false;
   game::TranslationTable translations;
   /// `SessionInputs::items`, parsed once; the hero system's store points at it.
   ItemCatalog items;
@@ -218,6 +222,7 @@ struct GameSession::Impl : ScriptLibrary, ClassHookRunner, ObjectStarter {
   /// it: `RunAIHelper` names a file no manifest lists, so it has to be able to
   /// ask for one by path. See `sim/host_context.hpp`.
   std::uint32_t chunk_for(std::string_view path) override;
+  void prime_ai_scripts();
 
   /// And the whole of `ClassHookRunner`, for the same reason one layer down:
   /// `CombatSystem::advance` has to start a script and holds no scheduler.
@@ -278,15 +283,21 @@ void GameSession::Impl::seed_economy(const MapObjectList* map,
     const MapSettlement* declared = declared_of(slot.id);
     if (declared != nullptr) init.name = declared->name;
 
-    // The anchor is the first object the loader linked back to this
-    // settlement, in ascending id order -- which is map document order, so it
-    // is the settlement's first building, and what `GetCentralBuilding`
-    // returns.
+    // Some older maps list wall pieces before the town hall. Resolve the
+    // declared central building among this settlement's loaded members.
+    // Keep the first loaded member as a fallback for maps without a match.
+    const ClassIndex anchor_class = declared != nullptr && !declared->class_of_first_building.empty()
+                                        ? classes->lookup(declared->class_of_first_building)
+                                        : kNoClass;
     for (const WorldObject& candidate : world.objects()) {
       if (candidate.internal != InternalKind::none) continue;
       if (candidate.settlement != slot.id) continue;
-      init.anchor = candidate.id;
-      break;
+      if (init.anchor == kNoObject) init.anchor = candidate.id;
+      if (anchor_class == kNoClass) break;
+      if (candidate.class_index == anchor_class) {
+        init.anchor = candidate.id;
+        break;
+      }
     }
 
     const WorldObject* anchor = init.anchor == kNoObject ? nullptr : world.find(init.anchor);
@@ -369,12 +380,45 @@ std::uint32_t GameSession::Impl::chunk_for(std::string_view path) {
   if (broken.find(path) != broken.end()) return script::kNoChunk;
   if (scripts == nullptr) return script::kNoChunk;
 
-  const std::span<const std::byte> source = scripts->source(path);
+  std::span<const std::byte> source = scripts->source(path);
   if (source.empty()) {
     // Not an error. Four `<behavior script=...>` bindings in the shipped class
     // tree name files that are not in `data.pak`, and the original runs anyway.
     broken.emplace(std::string(path), "no source");
     return script::kNoChunk;
+  }
+
+  std::string adjusted;
+  if (path == "DATA/AI/GS_Capture.vs" || path == "data/ai/gs_capture.vs") {
+    // The shipped crew loop resets the enclosing catapult index to 1.
+    // A third catapult with one operator then repeats forever. Give the
+    // outer walk its own counter using the now-dead percentage scratch
+    // slot (recomputed at the start of every siege pass). This preserves
+    // the local layout and instruction offsets of suspended scripts.
+    const std::string_view text(reinterpret_cast<const char*>(source.data()), source.size());
+    constexpr std::string_view outer = "for (i = 0; i < ol.count; i += 1)";
+    constexpr std::string_view select = "cat = ol[i].AsCatapult";
+    constexpr std::string_view inner = "for (i = 1; i < nCount && nMilInCats > nMaxCatsUnits; i += 1)";
+    const auto loop = text.find(outer);
+    const auto pick = text.find(select, loop);
+    if (text.find("int  nEnemyInPer = 0;") < loop && pick != std::string_view::npos &&
+        text.find(inner, pick) != std::string_view::npos) {
+      adjusted = text;
+      adjusted.replace(pick, select.size(), "cat = ol[nEnemyInPer].AsCatapult");
+      adjusted.replace(loop, outer.size(), "for (nEnemyInPer = 0; nEnemyInPer < ol.count; nEnemyInPer += 1)");
+      source = std::as_bytes(std::span(adjusted));
+    }
+  } else if (path == "data/subai/outpost_idle.vs") {
+    const std::string_view text(reinterpret_cast<const char*>(source.data()), source.size());
+    constexpr std::string_view guard = ".gold > required_gold && .gold - required_gold < 1000";
+    if (const auto at = text.find(guard); at != std::string_view::npos) {
+      // The outer check already requires gold > min_resource. Calculate the
+      // surplus even below the interest threshold so the next check skips gold
+      // and lets food ship. Swapping a local operand keeps saved VM positions.
+      adjusted = text;
+      adjusted.replace(at, guard.size(), ".gold > min_resource && .gold - required_gold < 1000");
+      source = std::as_bytes(std::span(adjusted));
+    }
   }
 
   const Result<script::Script> parsed = script::parse(source, path);
@@ -474,6 +518,7 @@ GameSession::~GameSession() = default;
 
 World& GameSession::world() noexcept { return impl_->world; }
 script::Scheduler& GameSession::scheduler() noexcept { return impl_->scheduler; }
+ReforgedAi& GameSession::reforged_ai() noexcept { return *reforged_ai_; }
 
 void GameSession::set_debug_sink(DebugSink* sink) noexcept { impl_->context.debug = sink; }
 
@@ -552,6 +597,14 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
     const Result<IniDocument> ini = IniDocument::parse(inputs.constants);
     if (!ini.ok()) return ini.error();
     impl.env.load_constants(ini.value());
+    // II has IndependentVillagePop and predates III's LoyaltySettlementsInitial.
+    std::int32_t edition_constant = 0;
+    if (impl.env.constant("IndependentVillagePop", edition_constant) &&
+        !impl.env.constant("LoyaltySettlementsInitial", edition_constant)) {
+      impl.legacy_game = true;
+      impl.economy.enable_imperivm_ii_capture_rules();
+      impl.economy.enable_legacy_repair();
+    }
     // The four `[GamePlay]` keys that tier a building's damage. `gbr.exe`
     // reads them by name (0x004db730) and refuses to start without them; this
     // keeps its compiled defaults for a session with no `CONST.INI` and takes
@@ -563,6 +616,12 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
       std::int32_t value = 0;
       if (impl.env.constant(key, value)) into = value;
     };
+    if (impl.legacy_game) {
+      FeederRules feeding = impl.feeder.rules();
+      read("HealthInHolderFactor", feeding.health_in_holder_factor);
+      read("HealthDecrease", feeding.health_decrease_step);
+      impl.feeder.set_rules(feeding);
+    }
     read("BuildingStateThreshold0", tiers.threshold0);
     read("BuildingStateThreshold1", tiers.threshold1);
     read("BuildingStateThreshold2", tiers.threshold2);
@@ -585,7 +644,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
   // means `GiveNote` would silently give nothing for the whole mission, which
   // is a mission with no objectives on the list and no diagnostic anywhere.
   for (const std::span<const std::byte> document : {inputs.map_notes, inputs.notes}) {
-    const Result<std::size_t> added = impl.campaign.notes().add(document);
+    const Result<std::size_t> added = impl.campaign.notes().add(document, impl.legacy_game);
     if (!added.ok()) return added.error();
   }
   // And the conversation catalogue, on the same terms and for the same reason:
@@ -609,23 +668,6 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
   // of a match and has only the world to resolve its art through.
   impl.world.set_entity_resolver(inputs.entities);
 
-  std::optional<MapObjectList> map_objects;
-  std::optional<World::PopulateReport> map_loaded;
-  if (!inputs.map_objects.empty()) {
-    Result<MapObjectList> objects = MapObjectList::parse(inputs.map_objects);
-    if (!objects.ok()) return objects.error();
-    map_objects = std::move(objects.value());
-    map_loaded = impl.world.populate_from_map(*map_objects, *inputs.classes, inputs.entities);
-    impl.populated = *map_loaded;
-    // The trigger regions, after the loader has bound the alias names they are
-    // reached by: `load_areas` resolves each area through `NamedObjectTable`
-    // rather than reproducing the loader's `num` -> id numbering. See
-    // `sim/area.hpp`. Without this every `AreaCenter("Ruins")` in the
-    // installation answers (-1, -1) -- a complete subsystem nothing reaches,
-    // which is the failure mode this project has hit twice already.
-    (void)load_areas(*map_objects, impl.world, impl.areas.areas());
-  }
-
   // Systems in `kSystemOrder`, resolved by name so that the order is read from
   // the one place that states it rather than from the sequence of calls here.
   for (const std::string_view name : kSystemOrder) {
@@ -646,6 +688,23 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
     // not a system with nothing to do.
     if (system == nullptr) return FormatError::malformed;
     impl.world.add_system(system);
+  }
+
+  std::optional<MapObjectList> map_objects;
+  std::optional<World::PopulateReport> map_loaded;
+  if (!inputs.map_objects.empty()) {
+    Result<MapObjectList> objects = MapObjectList::parse(inputs.map_objects);
+    if (!objects.ok()) return objects.error();
+    map_objects = std::move(objects.value());
+    map_loaded = impl.world.populate_from_map(*map_objects, *inputs.classes, inputs.entities);
+    impl.populated = *map_loaded;
+    // The trigger regions, after the loader has bound the alias names they are
+    // reached by: `load_areas` resolves each area through `NamedObjectTable`
+    // rather than reproducing the loader's `num` -> id numbering. See
+    // `sim/area.hpp`. Without this every `AreaCenter("Ruins")` in the
+    // installation answers (-1, -1) -- a complete subsystem nothing reaches,
+    // which is the failure mode this project has hit twice already.
+    (void)load_areas(*map_objects, impl.world, impl.areas.areas());
   }
 
   // Two systems hold a pointer to something outside themselves, and neither
@@ -687,6 +746,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
   // to the world makes `start` and every `advance` reconcile the population
   // against `World::objects()`, which is ascending id order, which is map order.
   impl.combat.set_world_bound(true);
+  if (impl.legacy_game) impl.combat.enable_central_building_share();
 
   // And the fifth. `MovementSystem::set_grid` had no caller either, so A* ran
   // over an empty `ObstructionGrid` and units walked through walls and water.
@@ -751,7 +811,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
     if (loaded) impl.hero.items().set_catalog(&impl.items);
   }
 
-  impl.env.units() = shipped_unit_catalog();
+  impl.env.units() = shipped_unit_catalog(impl.legacy_game);
   for (std::size_t index = 0; index < kPlayerCount; ++index) {
     const PlayerId id = static_cast<PlayerId>(index);
     const PlayerSetup& setup = impl.world.players().setup(id);
@@ -779,6 +839,16 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
   // The AI reaches its scripts through this table, keyed by the profile name a
   // `playerdata/@AI` names. The empty name is the root `data/ai/`.
   impl.ai.add_profile("", &impl.profile);
+  for (const std::string_view name : inputs.inherited_ai_profiles) {
+    impl.ai.add_profile(name, &impl.profile);
+  }
+
+  for (const auto& [name, bytes] : inputs.ai_overlays) {
+    auto overlay = AiProfile::parse(bytes, &impl.profile);
+    if (!overlay.ok()) continue;
+    auto& profile = impl.ai_overlays.emplace(name, std::move(overlay.value())).first->second;
+    impl.ai.add_profile(name, &profile, "DATA/AI/" + std::string(name) + "/");
+  }
 
   impl.context.world = &impl.world;
   impl.context.object_type = kTypeObj;
@@ -820,6 +890,7 @@ Result<std::unique_ptr<GameSession>> GameSession::create(const script::HostRegis
   if (map_objects.has_value() && map_loaded.has_value()) {
     impl.apply_authored_attributes(*map_objects, map_loaded->object_ids);
   }
+  session->reforged_ai_ = std::make_unique<ReforgedAi>(*session);
   return session;
 }
 
@@ -1012,6 +1083,14 @@ std::size_t GameSession::start_match(const MatchOptions& options) {
       rules.map_size = geometry.value().size_x;
     }
   }
+  if (impl.legacy_game) {
+    for (PlayerId player = 0; player < 8; ++player) {
+      auto& setup = impl.world.players().setup(player);
+      if (setup.allowed_races.empty() || setup.allowed_races == "All") {
+        setup.allowed_races = "Gaul,Roman,Carthage,Iberia";
+      }
+    }
+  }
   (void)setup_match(impl.world, impl.match, rules, options);
 
   // The placeholders, now that every player has a race. The library is parsed
@@ -1109,15 +1188,30 @@ const GroundReport& GameSession::ground() const noexcept { return impl_->ground;
 const Grid& GameSession::decor() const noexcept { return impl_->decor_grid; }
 const World::PopulateReport& GameSession::populated() const noexcept { return impl_->populated; }
 
-std::size_t GameSession::start_ai() {
-  Impl& impl = *impl_;
+void GameSession::Impl::prime_ai_scripts() {
+  if (scripts == nullptr) return;
   // `AIRun` looks a script up, it does not compile one, so every file the AI
   // can reach must already be a chunk. The profile's `[Scripts]` table is that
   // manifest -- 65 files, `Main.vs` among them.
-  for (const AiScriptDeclaration& declaration : impl.profile.scripts()) {
-    (void)impl.chunk_for("DATA/AI/" + declaration.file);
+  for (const AiScriptDeclaration& declaration : profile.scripts()) {
+    (void)chunk_for("DATA/AI/" + declaration.file);
   }
-  return ai_start_players(impl.world, impl.scheduler);
+  for (const auto& [name, overlay] : ai_overlays) {
+    for (const auto& declaration : overlay.scripts()) {
+      const std::string path = "DATA/AI/" + name + "/" + declaration.file;
+      if (!scripts->source(path).empty()) (void)chunk_for(path);
+    }
+  }
+}
+
+std::size_t GameSession::start_ai() {
+  Impl& impl = *impl_;
+  impl.prime_ai_scripts();
+  if (impl.legacy_game && impl.match.rules().map_name == "Senate") return 0;
+  // Imperivm II camp scripts control the independent faction and recall its defenders.
+  const std::size_t reforged = reforged_ai_ == nullptr ? 0 : reforged_ai_->start();
+  return reforged + ai_start_players(impl.world, impl.scheduler, nullptr,
+                                      impl.legacy_game ? 14 : kPlayerCount);
 }
 
 std::size_t GameSession::start_bonuses(std::span<const std::string> scripts) {
@@ -1334,6 +1428,7 @@ void GameSession::advance(std::uint64_t turns, std::int32_t turn_length) {
     // see `AiOrderQueue`.
     (void)run_ai_orders(impl.world, impl.scheduler, &impl, impl.world.time());
     const script::RunReport report = impl.scheduler.advance(turn_length);
+    if (reforged_ai_ != nullptr) reforged_ai_->tick(impl.world.time(), turn_length);
     // Whichever sequences ended this pass are `"Finished"` now. The original
     // does it from a completion callback (0x005b9f50) that matches the ended
     // thread against each sequence's recorded id; this is the only place that
@@ -1558,9 +1653,7 @@ void GameSession::Impl::prime_library(std::span<const std::byte> script_section)
   const std::string victory = victory_script_path(match.rules().condition);
   if (!victory.empty()) (void)chunk_for(victory);
 
-  for (const AiScriptDeclaration& declaration : profile.scripts()) {
-    (void)chunk_for("DATA/AI/" + declaration.file);
-  }
+  prime_ai_scripts();
 
   if (classes == nullptr) return;
   // Object order, which is ascending id order. A class's `idle` is compiled

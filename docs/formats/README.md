@@ -18,6 +18,7 @@ standard of evidence they are held to.
 | interface `.ini` | [interface-ini.md](interface-ini.md) | the command bar, the info bar, the menus, the editor |
 | `.ini` | [ini.md](ini.md) | configuration: the interface, the AI profiles, the tuning constants |
 | `AI.INI` | [ai-ini.md](ai-ini.md) | AI profiles, and the script constants they declare |
+| Reforged AI | [reforged-ai.md](reforged-ai.md) | the deterministic native computer player, selectable levels, and the embedded neural player |
 | `.sc.xml` | [sc-xml.md](sc-xml.md) | the game class graph |
 | `.ent.xml` | [ent-xml.md](ent-xml.md) | entity, sprite and animation definitions |
 | `.vs` | [vs-language.md](vs-language.md), [vs-host-api.md](vs-host-api.md) | the scripting language and its host API |

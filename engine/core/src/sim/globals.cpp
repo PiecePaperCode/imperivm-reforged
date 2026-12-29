@@ -72,7 +72,7 @@ constexpr GlobalConstant kEngineConstants[] = {
     {"hsTeamDefense", 2}, {"hsVigor", 11}, {"hsWisdom", 15}, {"invisibility", 27},
     {"keen_sight", 33}, {"learning", 28}, {"life_steal", 6}, {"offensive_tactics", 10},
     {"parry", 0}, {"penetration", 12}, {"power_strike", 18}, {"rage", 22},
-    {"regeneration", 21}, {"revenge", 23}, {"sneak", 26}, {"spike_armor", 13},
+    {"regeneration", 21}, {"revenge", 23}, {"sneak", 26}, {"spec_charge", 0x40}, {"spike_armor", 13},
     {"teaching", 29}, {"toughness", 9}, {"trample", 34}, {"triple_strike", 3},
     {"triumph", 24}, {"tsDisabled", 2}, {"tsEnemy", 0}, {"tsOwned", 1},
 };

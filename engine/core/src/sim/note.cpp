@@ -34,7 +34,7 @@ void mix(std::uint64_t& accumulator, std::string_view text) noexcept {
 // the catalogue
 // --------------------------------------------------------------------------
 
-Result<std::size_t> NoteCatalogue::add(std::span<const std::byte> xml) {
+Result<std::size_t> NoteCatalogue::add(std::span<const std::byte> xml, bool legacy_location_pins) {
   // Empty is not an error: 36 of the installation's 50 note documents declare
   // nothing at all, and a container with no notes is ordinary.
   if (xml.empty()) return std::size_t{0};
@@ -60,7 +60,7 @@ Result<std::size_t> NoteCatalogue::add(std::span<const std::byte> xml) {
     note.text = std::string(doc->attribute(i, "text"));
     note.icon = std::string(doc->attribute(i, "icon"));
     note.map = std::string(doc->attribute(i, "map"));
-    note.show_on_minimap = doc->attribute_int(i, "show_on_minimap", 0) != 0;
+    note.show_on_minimap = doc->attribute_int(i, "show_on_minimap", legacy_location_pins ? 1 : 0) != 0;
     note.location.x = doc->attribute_int(i, "locationx", -1);
     note.location.y = doc->attribute_int(i, "locationy", -1);
     notes_.push_back(std::move(note));

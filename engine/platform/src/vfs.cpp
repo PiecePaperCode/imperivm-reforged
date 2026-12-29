@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <span>
 #include <unordered_map>
 #include <utility>
 
@@ -17,6 +18,8 @@
 
 #include <SDL3/SDL.h>
 
+#include "imperivm/core/formats/lzis.hpp"
+
 namespace imperivm::platform {
 namespace {
 
@@ -27,6 +30,22 @@ constexpr const char* kRootPacks[] = {
     "Minimap.pak",       "Outlines.pak",  "Sounds.pak", "Terrain.pak",
     "UI.pak",            "Units.pak",     "Visuals.pak", "data.pak",
 };
+
+constexpr std::uint32_t kMaxDecodedPackSize = 512u * 1024u * 1024u;
+
+const char* format_error_name(core::FormatError error) {
+  switch (error) {
+    case core::FormatError::none: return "no error";
+    case core::FormatError::bad_magic: return "bad magic";
+    case core::FormatError::truncated: return "truncated input";
+    case core::FormatError::malformed: return "malformed data";
+    case core::FormatError::out_of_range: return "offset out of range";
+    case core::FormatError::unsupported: return "unsupported data";
+    case core::FormatError::buffer_too_small: return "output buffer too small";
+    case core::FormatError::not_found: return "entry not found";
+  }
+  return "unknown format error";
+}
 
 class PackProvider final : public Vfs::Provider {
  public:
@@ -60,7 +79,7 @@ class DirectoryProvider final : public Vfs::Provider {
     auto it = cache_.find(std::string(name));
     if (it != cache_.end()) return {it->second.data(), it->second.size()};
 
-    const auto path = to_path(name);
+    const auto path = resolve_path(dir_, name);
     if (path.empty()) return {};
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
@@ -71,17 +90,17 @@ class DirectoryProvider final : public Vfs::Provider {
   }
 
   [[nodiscard]] bool contains(std::string_view name) const override {
-    const auto path = to_path(name);
+    const auto path = resolve_path(dir_, name);
     return !path.empty() && std::filesystem::is_regular_file(path);
   }
 
   [[nodiscard]] std::vector<std::string> list() const override { return {}; }
 
- private:
   /// Case-insensitive resolution, because the shipped data is uppercase with
   /// backslashes and the host filesystem may be neither.
-  [[nodiscard]] std::filesystem::path to_path(std::string_view name) const {
-    std::filesystem::path path = dir_;
+  [[nodiscard]] static std::filesystem::path resolve_path(
+      const std::filesystem::path& root, std::string_view name) {
+    std::filesystem::path path = root;
     std::string component;
     auto descend = [&]() -> bool {
       if (component.empty() || component == "." || component == "..") return false;
@@ -119,6 +138,7 @@ class DirectoryProvider final : public Vfs::Provider {
     return path;
   }
 
+ private:
   std::filesystem::path dir_;
   mutable std::unordered_map<std::string, std::vector<std::uint8_t>> cache_;
 };
@@ -227,14 +247,52 @@ ByteSpan MappedFile::slice(std::size_t offset, std::size_t length) const noexcep
 
 bool Pack::open(const std::filesystem::path& path, std::string* error) {
   path_ = path;
+  directory_ = core::PakDirectory{};
+  decoded_file_.clear();
   if (!file_.open(path, error)) return false;
 
-  auto parsed = core::PakDirectory::parse(as_core_bytes(file_.bytes()));
+  auto pack_bytes = as_core_bytes(file_.bytes());
+  if (pack_bytes.size() >= core::kLzisMagic.size() &&
+      std::memcmp(pack_bytes.data(), core::kLzisMagic.data(), core::kLzisMagic.size()) == 0) {
+    const auto header = core::parse_lzis_header(pack_bytes);
+    if (!header) {
+      if (error != nullptr) {
+        *error = path.string() + ": invalid LZIS header: " + format_error_name(header.error());
+      }
+      file_.close();
+      return false;
+    }
+    if (header->uncompressed_size > kMaxDecodedPackSize) {
+      if (error != nullptr) {
+        *error = path.string() + ": LZIS output exceeds the 512 MiB pack limit (" +
+                 std::to_string(header->uncompressed_size) + " bytes)";
+      }
+      file_.close();
+      return false;
+    }
+
+    decoded_file_.resize(header->uncompressed_size);
+    const std::span<std::byte> output{
+        reinterpret_cast<std::byte*>(decoded_file_.data()), decoded_file_.size()};
+    const auto decoded = core::lzis_decompress(pack_bytes, output);
+    if (!decoded) {
+      if (error != nullptr) {
+        *error = path.string() + ": invalid LZIS stream: " + format_error_name(decoded.error());
+      }
+      decoded_file_.clear();
+      file_.close();
+      return false;
+    }
+    pack_bytes = as_core_bytes(ByteSpan{decoded_file_.data(), decoded_file_.size()});
+  }
+
+  auto parsed = core::PakDirectory::parse(pack_bytes);
   if (!parsed) {
     if (error != nullptr) {
-      *error = path.string() + ": not a readable HMMSYS pack (" +
-               std::to_string(static_cast<int>(parsed.error())) + ")";
+      *error = path.string() + ": not a readable HMMSYS pack: " +
+               format_error_name(parsed.error());
     }
+    decoded_file_.clear();
     file_.close();
     return false;
   }
@@ -330,9 +388,20 @@ bool Vfs::mount_installation(const std::filesystem::path& root, std::string* err
   return true;
 }
 
-void Vfs::mount_provider(std::string_view prefix, std::unique_ptr<Provider> provider) {
+std::filesystem::path Vfs::installation_path(std::string_view name) const {
+  if (root_.empty()) return {};
+  return DirectoryProvider::resolve_path(root_, name);
+}
+
+void Vfs::mount_provider(std::string_view prefix, std::unique_ptr<Provider> provider,
+                         MountPriority priority) {
   if (provider == nullptr) return;
-  mounts_.push_back(Mount{normalise(prefix), std::move(provider)});
+  Mount mount{normalise(prefix), std::move(provider)};
+  if (priority == MountPriority::kOverlay) {
+    mounts_.insert(mounts_.begin(), std::move(mount));
+  } else {
+    mounts_.push_back(std::move(mount));
+  }
   // Longest prefix wins, so that `CurrentMap\` beats `CurrentGame\`'s parent
   // and the root mount is always the last resort.
   std::stable_sort(mounts_.begin(), mounts_.end(), [](const Mount& a, const Mount& b) {
@@ -340,8 +409,8 @@ void Vfs::mount_provider(std::string_view prefix, std::unique_ptr<Provider> prov
   });
 }
 
-void Vfs::mount_pack(std::string_view prefix, std::unique_ptr<Pack> pack) {
-  mount_provider(prefix, std::make_unique<PackProvider>(std::move(pack)));
+void Vfs::mount_pack(std::string_view prefix, std::unique_ptr<Pack> pack, MountPriority priority) {
+  mount_provider(prefix, std::make_unique<PackProvider>(std::move(pack)), priority);
 }
 
 void Vfs::mount_directory(std::string_view prefix, const std::filesystem::path& dir) {

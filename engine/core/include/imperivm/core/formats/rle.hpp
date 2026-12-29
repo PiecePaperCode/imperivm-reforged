@@ -21,6 +21,7 @@
 // and hands the caller the raw payload — and `rle_decode_rgba` is the
 // convenience built on it for callers that just want a texture.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -42,9 +43,32 @@ inline constexpr std::size_t kRleHeaderSize = 26;
 inline constexpr std::size_t kRleFrameRecordSize = 54;
 inline constexpr std::size_t kRleLutSize = 512;
 
-/// Palette slots 0..63 are the remappable team-colour block; the shipped copy
-/// of 64..127 is only a neutral default so the sprite reads correctly untinted.
+/// Palette slots 0..63 are the remappable team-colour block.
 inline constexpr std::size_t kRlePlayerColorSlots = 64;
+
+/// Class-2 team colors. The high three index bits select value and the low
+/// three select saturation, both relative to the team's RGB555 color.
+std::array<Rgb888, kRlePlayerColorSlots> rle_player_ramp(Rgb888 team);
+
+/// Class-2 files mirror unrelated palette entries into the team block.
+/// Unowned objects use the same brightness bands with zero saturation.
+inline const auto& rle_neutral_ramp() {
+  static const auto ramp = rle_player_ramp(expand_x1r5g5b5(0x56b5));
+  return ramp;
+}
+
+enum class VeteranTint : std::uint8_t { none, silver, bronze, gold };
+
+[[nodiscard]] constexpr VeteranTint veteran_tint_for_level(int level) noexcept {
+  if (level >= 18) return VeteranTint::gold;
+  if (level >= 12) return VeteranTint::bronze;
+  if (level >= 6) return VeteranTint::silver;
+  return VeteranTint::none;
+}
+
+[[nodiscard]] Rgb888 rle_selection_color(Rgb888 color, int brightness) noexcept;
+[[nodiscard]] Rgb888 rle_veteran_color(Rgb888 color, VeteranTint tint,
+                                      bool imperivm_ii) noexcept;
 
 /// Storage strategy of a whole image. Correlates with the `drawmode` attribute
 /// of the entity XML, but the XML disagrees with the bytes a few hundred times
@@ -107,7 +131,7 @@ struct RleFrame {
 /// access is impossible without one pass.
 class RleImage {
  public:
-  static Result<RleImage> parse(std::span<const std::byte> table);
+  static Result<RleImage> parse(std::span<const std::byte> table, bool inline_pixels = false);
 
   RleImageClass image_class() const noexcept { return static_cast<RleImageClass>(image_class_); }
   std::uint32_t raw_image_class() const noexcept { return image_class_; }
@@ -215,7 +239,7 @@ Status rle_for_each_span(const RleFrame& frame, std::span<const std::byte> blob,
 ///
 /// `player_colors`, when supplied, must hold 64 entries and replaces palette
 /// slots 0..63 — this is how the engine tints a unit for its owner. Pass an
-/// empty span to keep the neutral colours shipped in the file.
+/// empty span for neutral shading on class-2 images and raw colours elsewhere.
 Status rle_decode_rgba(const RleImage& image, const RleFrame& frame,
                        std::span<const std::byte> blob, std::span<std::byte> out,
                        std::span<const Rgb888> player_colors = {},

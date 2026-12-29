@@ -159,6 +159,44 @@ HostOutcome fn_rollover_desc_3(CallContext& ctx) {
   return context == nullptr ? nullptr : context->view;
 }
 
+HostOutcome fn_change_map(CallContext& ctx) {
+  ViewState* view = view_of(ctx);
+  if (view == nullptr) return HostOutcome::end_script();
+  if (!view->adventure) return HostOutcome::failed("ChangeMap requires an adventure");
+  if (!ctx.arg(0).is_string() || !ctx.arg(1).is_string() || ctx.arg(0).as_string().empty()) {
+    return HostOutcome::failed("ChangeMap requires a map name and an entry area");
+  }
+  view->next_map = ctx.arg(0).as_string();
+  view->next_map_entry = ctx.arg(1).as_string();
+  return HostOutcome::end_script();
+}
+
+HostOutcome fn_wait_for_map_change(CallContext& ctx) {
+  const ViewState* view = view_of(ctx);
+  if (view != nullptr && ctx.scratch != nullptr) {
+    if (ctx.first_call) *ctx.scratch = view->map_activation;
+    else if (*ctx.scratch != view->map_activation) return HostOutcome::ok_void();
+  }
+  return {script::HostStatus::retry, script::Value::nil(), 1000, nullptr};
+}
+
+HostOutcome fn_save_adventure(CallContext& ctx) {
+  ViewState* view = view_of(ctx);
+  if (view == nullptr) return HostOutcome::ok_void();
+  if (!view->adventure || !ctx.arg(0).is_string()) {
+    return HostOutcome::failed("SaveAdventure requires an adventure and a save name");
+  }
+  const auto name = ctx.arg(0).as_string();
+  if (!name.empty() && name.find_first_of("/\\") == std::string_view::npos) {
+    view->adventure_save = name;
+  }
+  return HostOutcome::ok_void();
+}
+
+HostOutcome fn_render(CallContext&) {
+  return HostOutcome::sleep_for(1);
+}
+
 [[nodiscard]] ShortcutTable* shortcuts_of(CallContext& ctx) noexcept {
   auto* context = static_cast<HostContext*>(ctx.user);
   return context == nullptr ? nullptr : context->shortcuts;
@@ -217,14 +255,16 @@ HostOutcome fn_set_view_lock(CallContext& ctx) {
 /// per-player exploration state `IsExplored` reads; lifting the fog for a
 /// cutscene does not explore anything, and putting it back does not un-explore
 /// anything. See `ViewState::fog`.
-///
-/// `ToggleFog/0` is registered in `gbr.exe` and is **not** bound: no script in
-/// the installation writes it, and there is no fog getter for it to be the
-/// setter of. `ShowNotes`'s precedent.
 HostOutcome fn_set_fog(CallContext& ctx) {
   if (ViewState* view = view_of(ctx); view != nullptr) {
     view->fog = ctx.count() >= 1 && ctx.arg(0).truthy_scalar();
   }
+  return HostOutcome::ok_void();
+}
+
+// Imperivm II's Punic Wars sequences toggle the visibility of the fog overlay.
+HostOutcome fn_toggle_fog(CallContext& ctx) {
+  if (ViewState* view = view_of(ctx); view != nullptr) view->fog = !view->fog;
   return HostOutcome::ok_void();
 }
 
@@ -261,33 +301,13 @@ HostOutcome fn_zoom_map_last_shown(CallContext& ctx) {
   return HostOutcome::ok_with(Value::integer(static_cast<std::int32_t>(when)));
 }
 
-/// `UserNotification(key, detail, where, player)` -- 14 sites, and a correct
-/// no-op rather than a stub.
-///
-/// **The gate is what makes it correct.** After popping its four arguments,
-/// `0x0055dc00` reads the local player's record out of the globals block and
-/// compares its number against `player - 1`; **if they differ the body does
-/// nothing at all**. Everything past that comparison builds a notification
-/// panel out of the two strings and the point. So this is a per-screen effect
-/// that a peer running the same script for somebody else's player skips
-/// entirely -- it cannot reach the simulation, and a headless core is the
-/// permanent "they differ" case.
-///
-/// The fourth argument is a **1-based** player id, as the comparison against
-/// `player - 1` says and as the call sites confirm: `HERO_CAPTURE.VS` passes
-/// `b.player`.
-///
-/// The first string is a **key**, not a message -- `"location message"`,
-/// `"building attacked"`, `"unit attacked"`, `"cannot train"`, `"inn spotted"`,
-/// `"item cannot use in holder"`, `"friendly target only"` -- and the second is
-/// a detail line, often empty. Six of the fourteen sites are `SQUADMONITOR.VS`
-/// using it as the AI author's debug channel, several of them commented out.
-///
-/// Nothing is stored. There is no registered reader, no shipped script asks
-/// what was last notified, and a queue nobody drains is state with no consumer:
-/// the test `ObjectState::user` passes and this fails.
+// The original posts the marker only on the addressed player's screen.
 HostOutcome fn_user_notification(CallContext& ctx) {
-  (void)ctx;
+  const auto* host = static_cast<const HostContext*>(ctx.user);
+  if (host != nullptr && host->view != nullptr && ctx.arg(0).is_string() &&
+      host->local_player != kNoPlayer && ctx.arg(3).is_integer() && player_from_script(ctx.arg(3).as_integer()) == host->local_player) {
+    host->view->notifications.push_back({ctx.arg(0).as_string(), unpack_point(ctx.arg(2))});
+  }
   return HostOutcome::ok_void();
 }
 
@@ -448,7 +468,7 @@ HostOutcome m_play_sound(CallContext& ctx) {
   return HostOutcome::ok_void();
 }
 
-constexpr std::size_t kEntryCount = 28;
+constexpr std::size_t kEntryCount = 33;
 
 }  // namespace
 
@@ -521,6 +541,10 @@ std::size_t register_feedback_host(HostRegistry& registry) {
   free_fn("rollover", 0, &fn_rollover_0);             //  0 -- see below
 
   // -- the camera, the chrome and the control groups, same ordering ---------
+  free_fn("ChangeMap", 2, &fn_change_map);
+  free_fn("WaitForMapChange", 0, &fn_wait_for_map_change);
+  free_fn("Render", 0, &fn_render);
+  free_fn("SaveAdventure", 1, &fn_save_adventure);
   free_fn("View", 2, &fn_view);                          // 35
   free_fn("ShowHint", 3, &fn_show_hint);                 // 26
   free_fn("SetShortcutSel", 3, &fn_set_shortcut_sel);    // 24
@@ -530,6 +554,7 @@ std::size_t register_feedback_host(HostRegistry& registry) {
   free_fn("UserNotification", 4, &fn_user_notification);      // 14
   free_fn("cls", 0, &fn_cls);                                 //  3
   free_fn("ShowAnnouncement", 2, &fn_announcement);      // 11
+  free_fn("ToggleFog", 0, &fn_toggle_fog);
   free_fn("SetFog", 1, &fn_set_fog);                      // 20
   free_fn("HideZoomMap", 0, &fn_zoom_map<false>);         //  8
   free_fn("ViewPos", 0, &fn_view_pos);                   //  7
@@ -547,7 +572,7 @@ std::size_t register_feedback_host(HostRegistry& registry) {
   // Likewise: the getter that makes the lock worth storing.
   free_fn("IsViewLocked", 0, &fn_is_view_locked);        //  0
   // And the pair the zoom map needs: one shipped reader, and the setter it
-  // reads. `ToggleZoomMap/0`, `ToggleFog/0`, `BlockMiniMap/1`, `MiniMap/0`,
+  // reads. `ToggleZoomMap/0`, `BlockMiniMap/1`, `MiniMap/0`,
   // `SetMiniMapRect/1` and `BuildMiniMap/1` are all registered in `gbr.exe`
   // with **zero** sites and no getter that needs them, and stay unbound.
   free_fn("_ZoomMapLastShownTime", 0, &fn_zoom_map_last_shown);  //  1

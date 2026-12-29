@@ -764,6 +764,8 @@ struct DefaultOrder {
   /// than because a verifier said so: `approach`, `move` and the other
   /// unconditional rows.
   std::size_t unverified = 0;
+
+  [[nodiscard]] bool shows_move_feedback(const World& world, const OrderTarget& target) const;
 };
 
 /// Which command one actor would run against one target.
@@ -794,12 +796,15 @@ struct DefaultOrder {
 /// the script form, which the original issues as player "nobody" -- see
 /// `ExecDefaultCmd` below.
 std::uint32_t issue_order(World& world, ObjectId actor, const CommandDef& def,
-                          const OrderTarget& target, OrderMode mode, bool user = true);
+                          const OrderTarget& target, OrderMode mode, bool user = true,
+                          std::int32_t player_arg = 0);
 
 /// What one player order did.
 struct OrderReport {
   /// Commands queued.
   std::size_t issued = 0;
+  /// At least one queued move was aimed at a point on the ground.
+  bool ground_move = false;
   /// Actors whose resolution found nothing to do.
   std::size_t unresolved = 0;
   /// Actors whose resolution hit an unverifiable candidate.

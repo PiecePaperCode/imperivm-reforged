@@ -9,6 +9,7 @@
 // share so that the two cannot drift apart. `sim/save.hpp` includes this
 // header, not the other way round, so there is no cycle.
 #include "imperivm/core/sim/anim.hpp"
+#include "imperivm/core/sim/movement.hpp"
 #include "imperivm/core/sim/save.hpp"
 // `isqrt`, for a stale sight query's one-object test.
 #include "imperivm/core/sim/path.hpp"
@@ -159,7 +160,8 @@ std::int32_t advance_elapsed(std::int32_t cycle_ms, std::int32_t elapsed, GameTi
       (flags.towers_posted ? 0x8000000u : 0u) | (flags.has_towers ? 0x10000000u : 0u) |
       (flags.force_idle ? 0x20000000u : 0u) | (flags.ai_registered ? 0x40000000u : 0u) |
       (flags.sacrifice_stopped ? 0x80000000u : 0u)) |
-         (flags.strikes_anyone ? 0x100000000ull : 0ull);
+         (flags.strikes_anyone ? 0x100000000ull : 0ull) |
+         (flags.blind ? 0x200000000ull : 0ull);
 }
 
 [[nodiscard]] ObjectFlags unpack_object_flags(std::uint64_t bits) noexcept {
@@ -197,12 +199,14 @@ std::int32_t advance_elapsed(std::int32_t cycle_ms, std::int32_t elapsed, GameTi
   flags.ai_registered = (bits & 0x40000000u) != 0;
   flags.sacrifice_stopped = (bits & 0x80000000u) != 0;
   flags.strikes_anyone = (bits & 0x100000000ull) != 0;
+  flags.blind = (bits & 0x200000000ull) != 0;
   return flags;
 }
 
 std::uint32_t pack_sync_flags(const ObjectState& state) noexcept {
   std::uint32_t word = kSyncLive;
   if (state.flags.is_unit) word |= kSyncUnit;
+  if (state.flags.blind) word |= 0x40000000u;
   if (state.flags.is_building) word |= kSyncBuilding;
   if (state.flags.is_hero) word |= kSyncHero;
   if (state.flags.has_active_path) word |= kSyncHasPath;
@@ -236,6 +240,7 @@ PlayerId unpack_owner(std::uint32_t sync_flags) noexcept {
 ObjectFlags unpack_flags(std::uint32_t sync_flags) noexcept {
   ObjectFlags flags;
   flags.hidden = (sync_flags & kSyncHidden) != 0;
+  flags.blind = (sync_flags & 0x40000000u) != 0;
   flags.in_party = (sync_flags & kSyncParty) != 0;
   flags.unspawned = (sync_flags & kSyncUnspawned) != 0;
   flags.is_unit = (sync_flags & kSyncUnit) != 0;
@@ -510,6 +515,7 @@ ObjectId World::allocate(InternalKind kind, std::unique_ptr<NativeObject> object
   }
   const ObjectId assigned = slot.id;
   objects_.push_back(std::move(slot));
+  index_object_ids(objects_.size() - 1);
   reindex(objects_.back());
   // **A sentry is born out of the AI's hands.** The `CVXUnit` constructor
   // (0x005d3170) zeroes the second flag word `[unit+0x194]` and then, for a
@@ -600,6 +606,12 @@ ObjectId World::spawn_from_template(ObjectId templ, ObjectId holder, bool file) 
   fresh->settlement = settlement;
   fresh->display_name = display_name;
   fresh->sight = sight;
+  if (MovementSystem* movement = movement_system(*this); movement != nullptr) {
+    if (const MoveState* original = movement->find(templ); original != nullptr) {
+      const Point heading = original->facing;
+      movement->set_facing(*this, copy, movement->state(copy), heading);
+    }
+  }
   if (observer_ != nullptr && state.owner != kNoPlayer) observer_->owner_set(*this, copy, kNoPlayer, state.owner);
 
   if (holder != kNoObject) {
@@ -693,6 +705,12 @@ bool World::mutate_class(ObjectId id, ClassIndex to) {
   fresh.flags.in_party = carried.flags.in_party;
   fresh.flags.messenger = carried.flags.messenger;
   slot->state = fresh;
+  if (fresh.flags.is_building != carried.flags.is_building) {
+    const auto index = static_cast<std::size_t>(slot - objects_.data());
+    const auto pos = std::lower_bound(building_slots_.begin(), building_slots_.end(), index);
+    if (fresh.flags.is_building) building_slots_.insert(pos, index);
+    else if (pos != building_slots_.end() && *pos == index) building_slots_.erase(pos);
+  }
   reindex(*slot);  // position and holder carried, so a no-op; kept for the invariant
 
   slot->sight = sight_for_class(to);
@@ -705,8 +723,9 @@ bool World::mutate_class(ObjectId id, ClassIndex to) {
 }
 
 bool World::despawn(ObjectId id) {
-  for (auto it = objects_.begin(); it != objects_.end(); ++it) {
-    if (it->id != id) continue;
+  if (const auto* slot = find(id)) {
+    const auto offset = slot - objects_.data();
+    const auto it = objects_.begin() + offset;
     if (observer_ != nullptr) observer_->despawning(*this, *it);
     if (it->object != nullptr) it->object->on_destroy();
     index_.drop(*it);
@@ -715,6 +734,8 @@ bool World::despawn(ObjectId id) {
       timers_.erase(std::make_tuple(it->clock.timer_at, it->clock.timer_seq, it->id));
     }
     objects_.erase(it);  // stable: the survivors keep their relative order
+    if (id < slots_by_id_.size()) slots_by_id_[id] = 0;
+    index_object_ids(static_cast<std::size_t>(offset));
     // Out of every group it was in. Ids are never reused, so a stale membership
     // could not alias a later object and leaving it would be *safe* -- but it
     // would also be unbounded growth in a hashed table, and it would make
@@ -739,16 +760,14 @@ bool World::despawn(ObjectId id) {
 }
 
 const WorldObject* World::find(ObjectId id) const noexcept {
-  // `objects_` is in spawn order, ids are monotonic, and `despawn` only erases,
-  // so the vector is always sorted by id and this is a binary search rather
-  // than the scan it used to be. That matters: a query evaluating over 1,542
-  // objects resolves holders per candidate, and a linear find would make the
-  // whole thing quadratic.
-  if (id == kNoObject) return nullptr;
+  if (id < slots_by_id_.size()) {
+    const auto slot = slots_by_id_[id];
+    return slot == 0 ? nullptr : &objects_[slot - 1];
+  }
+  if (id < kIndexedObjectIds) return nullptr;
   const auto it = std::lower_bound(objects_.begin(), objects_.end(), id,
                                    [](const WorldObject& slot, ObjectId key) { return slot.id < key; });
-  if (it == objects_.end() || it->id != id) return nullptr;
-  return &*it;
+  return it == objects_.end() || it->id != id ? nullptr : &*it;
 }
 
 WorldObject* World::find(ObjectId id) noexcept {
@@ -1044,6 +1063,20 @@ constexpr SpatialBox kEverywhere{INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX};
 
 }  // namespace
 
+void World::index_object_ids(std::size_t first) {
+  if (!building_slots_.empty() && building_slots_.back() >= first) {
+    building_slots_.erase(std::lower_bound(building_slots_.begin(), building_slots_.end(), first),
+                          building_slots_.end());
+  }
+  for (auto i = first; i < objects_.size(); ++i) {
+    if (objects_[i].state.flags.is_building) building_slots_.push_back(i);
+    const ObjectId id = objects_[i].id;
+    if (id >= kIndexedObjectIds) continue;
+    if (id >= slots_by_id_.size()) slots_by_id_.resize(id + 1);
+    slots_by_id_[id] = static_cast<std::uint32_t>(i + 1);
+  }
+}
+
 void World::rebuild_index(std::uint64_t next_arrival) {
   // Each object keeps the arrival stamp it was saved with, so each cell's list
   // comes back in the order it had (`sim/spatial_index.hpp`).
@@ -1090,15 +1123,13 @@ std::size_t World::sweep(const SpatialBox& box, const ClassFilter& filter, bool 
     // Back into spawn order, which is ascending id order. Each object is filed
     // exactly once, so there is nothing to deduplicate.
     std::sort(out.begin(), out.end());
-    auto cursor = objects_.begin();
     for (const ObjectId id : out) {
-      cursor = std::lower_bound(cursor, objects_.end(), id,
-                                [](const WorldObject& slot, ObjectId key) { return slot.id < key; });
-      const WorldObject& slot = *cursor;
-      const Point at = slot.state.position;
-      if (!test(slot, at)) continue;
+      const auto* slot = find(id);
+      if (slot == nullptr) continue;
+      const Point at = slot->state.position;
+      if (!test(*slot, at)) continue;
       // `collect`'s own tests, applied in place.
-      if (filtered && (slot.state.flags.unspawned || !matches_filter(slot, filter))) continue;
+      if (filtered && (slot->state.flags.unspawned || !matches_filter(*slot, filter))) continue;
       out[kept++] = id;
     }
   }
@@ -1244,35 +1275,42 @@ std::size_t World::objects_by_relation(const ClassFilter& filter, PlayerId viewe
   // asks the viewer's row and never the transpose.
   out.clear();
   const PlayerTable& diplomacy = players();
-  for (const WorldObject& slot : objects_) {
-    if (slot.internal != InternalKind::none) continue;
-    const PlayerId owner = slot.state.owner;
-    if (owner == kNoPlayer) continue;
-
-    bool wanted = false;
-    switch (flags_type) {
-      case 1:  // FriendlyObjs: everyone the viewer is not at war with, itself
-               // included. The complement of `enemyflags`, which `SetRelation`
-               // maintains as the exact complement of relation bit 0.
-        wanted = owner == viewer || !diplomacy.is_enemy(viewer, owner);
-        break;
-      case 2:  // EnemyObjs.
-        wanted = diplomacy.is_enemy(viewer, owner);
-        break;
-      case 3:  // ControllableObjs: the viewer's own, plus anyone who has granted
-               // it share-control. No shipped map grants that off-diagonal, so
-               // the second half is exercised by nothing.
-        wanted = owner == viewer ||
-                 diplomacy.has(owner, viewer, Relation::share_control);
-        break;
-      default:
-        // An unknown type selects nothing rather than everything. A query that
-        // silently widened would be the harder failure to notice.
-        wanted = false;
-        break;
+  // The relation depends on the owner, so evaluate it once per player
+  // before walking the objects in their original order.
+  std::array<bool, kNoPlayer + 1> wanted{};
+  if (flags_type == 1) {
+    wanted.fill(true);
+    for (PlayerId owner = 0; owner < kPlayerCount; ++owner) {
+      wanted[owner] = owner == viewer || !diplomacy.is_enemy(viewer, owner);
     }
-    if (!wanted) continue;
-    collect(slot, filter, out);
+  } else if (flags_type == 2) {
+    for (PlayerId owner = 0; owner < kPlayerCount; ++owner) {
+      wanted[owner] = diplomacy.is_enemy(viewer, owner);
+    }
+  } else if (flags_type == 3) {
+    wanted[viewer] = true;
+    for (PlayerId owner = 0; owner < kPlayerCount; ++owner) {
+      wanted[owner] = owner == viewer || diplomacy.has(owner, viewer, Relation::share_control);
+    }
+  } else {
+    return 0;
+  }
+  wanted[kNoPlayer] = false;
+  // A large army has many instances of the same few classes. Resolve
+  // inheritance once per class in this sweep. Read owner and spawn flags
+  // live for every unit, even when a script mutated it earlier this turn.
+  std::array<std::int8_t, 2048> matches{};
+  for (const WorldObject& slot : objects_) {
+    if (!wanted[slot.state.owner] || slot.internal != InternalKind::none ||
+        slot.state.flags.unspawned) continue;
+    if (!filter.match_all) {
+      if (slot.class_index < matches.size()) {
+        auto& entry = matches[slot.class_index];
+        if (!entry) entry = matches_filter(slot, filter) ? 1 : -1;
+        if (entry < 0) continue;
+      } else if (!matches_filter(slot, filter)) continue;
+    }
+    out.push_back(slot.id);
   }
   return out.size();
 }
@@ -1394,8 +1432,8 @@ std::size_t World::buildings_in_settlement(ObjectId settlement, const ClassFilte
                                            std::vector<ObjectId>& out) const {
   out.clear();
   if (settlement == kNoObject) return 0;
-  for (const WorldObject& slot : objects_) {
-    if (slot.internal != InternalKind::none) continue;
+  for (const auto index : building_slots_) {
+    const WorldObject& slot = objects_[index];
     if (slot.settlement != settlement) continue;
     if (!slot.state.flags.is_building) continue;
     collect(slot, filter, out);
@@ -1557,6 +1595,8 @@ std::size_t World::collect_queries(std::span<const ObjectId> roots) {
                                          slot.query < keep.size() && keep[slot.query] == 0;
                                 }),
                  objects_.end());
+  slots_by_id_.clear();
+  index_object_ids(0);
   return doomed;
 }
 
@@ -2114,6 +2154,13 @@ ObjectId World::spawn_map_object(const MapObject& placed, Point at, ObjectId set
 
   slot->state.position = at;
   reindex(*slot);
+  const Point heading{placed.dir_x, placed.dir_y};
+  if ((slot->state.flags.is_unit || *native == NativeClass::ship) &&
+      heading != Point{0, 1} && heading != Point{}) {
+    if (MovementSystem* movement = movement_system(*this); movement != nullptr) {
+      movement->set_facing(*this, id, movement->state(id), heading);
+    }
+  }
   slot->state.owner = player > 0 ? static_cast<PlayerId>(player - 1) : kNoPlayer;
   // A spawn template: placed, handled, and not in play until `SpawnGroup`
   // mints a copy of it. 10,610 of the 27,070 objects across the 29 shipped
@@ -2122,6 +2169,9 @@ ObjectId World::spawn_map_object(const MapObject& placed, Point at, ObjectId set
   // reinforcement schedule already standing on the field. See
   // `kSyncUnspawned` in `sim/world.hpp`.
   slot->state.flags.unspawned = (placed.flags & kSyncUnspawned) != 0;
+  slot->state.flags.blind = (placed.flags & 0x40000000u) != 0;
+  slot->state.flags.in_party = (placed.flags & kSyncParty) != 0;
+  slot->state.flags.messenger = (placed.flags & kSyncMessenger) != 0;
   // The two bits of the map's `UnitFlags` this engine can name. Both are on
   // the *second* flag word, `[obj+0x194]`, which is a different attribute
   // from `flags` above and was not read here at all until `Unit::GetFlags`
@@ -2165,6 +2215,10 @@ ObjectId World::spawn_map_object(const MapObject& placed, Point at, ObjectId set
     const std::int32_t scaled = static_cast<std::int32_t>(
         static_cast<std::int64_t>(max_health) * placed.health_percent / 100);
     slot->state.health = scaled > 0 ? scaled : (max_health > 0 ? 1 : 0);
+  }
+  if (slot->state.flags.is_building) {
+    slot->state.damage_state =
+        next_building_state(0, slot->state.health, max_health, building_states_);
   }
   // `stamina`, as authored. **This used to be left alone**, because the
   // class graph's `maxstamina` (10 for units, 0 for buildings) and the map's
@@ -2903,24 +2957,28 @@ void World::advance_turns(std::uint64_t count) {
 }
 
 void World::run_turn(std::int32_t length) {
-  // Objects in spawn order, never in any other. See the header.
-  for (WorldObject& slot : objects_) {
-    if (slot.object == nullptr) continue;  // internal objects do not animate
-    slot.object->on_tick(static_cast<std::uint32_t>(clock_.turns()));
-    // An animation the clock started is shown at the clock's phase, not
-    // advanced: its transition, then itself, then its end state's pose.
-    if (slot.clock_drives) {
-      show_clock(slot, clock_.time());
-      continue;
-    }
-    if (!slot.animating || !slot.timeline.valid()) continue;
+  // Each object owns its pose and timeline. Entity definitions are immutable.
+  // Join the entire pass before gates, systems or scripts observe these poses.
+  const auto animate = [&](std::size_t first, std::size_t last) {
+    for (auto& slot : std::span(objects_).subspan(first, last - first)) {
+      if (slot.object == nullptr) continue;  // internal objects do not animate
+      slot.object->on_tick(static_cast<std::uint32_t>(clock_.turns()));
+      // An animation the clock started is shown at the clock's phase, not
+      // advanced: its transition, then itself, then its end state's pose.
+      if (slot.clock_drives) {
+        show_clock(slot, clock_.time());
+        continue;
+      }
+      if (!slot.animating || !slot.timeline.valid()) continue;
 
-    AnimCursor& cursor = slot.object->anim;
-    cursor.elapsed_ms = advance_elapsed(slot.timeline, cursor.elapsed_ms, length, slot.repeat);
-    const AnimSample sample = slot.timeline.sample(cursor.elapsed_ms, slot.repeat);
-    cursor.step = sample.step;
-    if (sample.finished) slot.animating = false;
-  }
+      AnimCursor& cursor = slot.object->anim;
+      cursor.elapsed_ms = advance_elapsed(slot.timeline, cursor.elapsed_ms, length, slot.repeat);
+      const AnimSample sample = slot.timeline.sample(cursor.elapsed_ms, slot.repeat);
+      cursor.step = sample.step;
+      if (sample.finished) slot.animating = false;
+    }
+  };
+  run_ranges(objects_.size(), 2048, animate);
 
   // Every gate's line, learnt as gates appear and dropped as they go. A
   // route's search lays the ones that bar its mover; see `sim/gate.hpp`.
@@ -3174,7 +3232,7 @@ constexpr std::uint8_t kNoNativeClass = 0xFFu;
 /// spots that only bite together: the mask is only reachable through a saved
 /// world that actually carries the bit. See
 /// `save_the_fixture_sets_and_clears_every_writable_flag`.
-constexpr std::uint64_t kObjectFlagMask = 0x1FFFFFFFFull;  // 33 bits since `strikes_anyone`
+constexpr std::uint64_t kObjectFlagMask = 0x3FFFFFFFFull;
 
 void put_query_spec(std::vector<std::byte>& out, const QuerySpec& spec) {
   bytes::put_u8(out, static_cast<std::uint32_t>(spec.kind));
@@ -3930,6 +3988,8 @@ Status World::deserialize(std::span<const std::byte> data, EntityResolver* entit
   next_command_id_ = next_command_id;
   next_id_ = next_id;
   objects_ = std::move(objects);
+  slots_by_id_.clear();
+  index_object_ids(0);
   rebuild_index(next_arrival);  // the cells derived, their lists' order kept: rebuilt from what was
   gate_lines_.forget();  // derived too: learnt again from the gates restored
   queries_ = std::move(queries);

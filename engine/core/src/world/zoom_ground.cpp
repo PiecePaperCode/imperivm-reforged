@@ -55,7 +55,7 @@ TerrainTile zoom_terrain_tile(const Grid& terrain, std::int32_t cx, std::int32_t
 
 ZoomGroundStats compose_zoom_ground(const Grid& terrain, const Grid& light,
                                     std::uint32_t divisor, const ZoomGroundArt& art,
-                                    ui::Image& out, std::span<const bool> counted) {
+                                    ui::Image& out, std::span<const bool> counted, bool downsample) {
   ZoomGroundStats stats;
   out = ui::Image{};
   if (divisor == 0 || terrain.cell_size() == 0) return stats;
@@ -73,7 +73,7 @@ ZoomGroundStats compose_zoom_ground(const Grid& terrain, const Grid& light,
   // Composed at twice the picture's scale -- the original builds the zoom
   // at level `L - 1` and halves it (0x0061710e, 0x00617188) -- unless the
   // divisor is odd or one, when there is no half to compose at.
-  const std::int32_t factor = divisor >= 2 && divisor % 2 == 0 ? 2 : 1;
+  const std::int32_t factor = downsample && divisor >= 2 && divisor % 2 == 0 ? 2 : 1;
   const std::int32_t scale = static_cast<std::int32_t>(divisor) / factor;
   const std::int32_t big_cell_w = cell_w * factor;
   const std::int32_t big_w = static_cast<std::int32_t>(out.width) * factor;

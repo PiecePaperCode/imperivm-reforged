@@ -58,6 +58,8 @@ struct NetPlayOptions {
   /// slot after the host's.
   std::vector<core::PlayerId> seats;
   std::string name = "player";
+  /// The CLI carries names in seat rows but keeps the map's player settings.
+  bool map_roster = false;
   std::uint32_t delay = core::sim::kDefaultInputDelay;
   /// Datagrams in a thousand to lose on purpose. For testing the link layer
   /// against a real socket; a real match leaves it at zero.
@@ -102,7 +104,9 @@ class NetPlay {
   /// Whether the start carries the players' screen's rows. Without them --
   /// the command line's `--host` -- the map's own setup is played, every seat
   /// human.
-  [[nodiscard]] bool has_rows() const noexcept { return !lobby_.start.rows.empty(); }
+  [[nodiscard]] bool has_rows() const noexcept {
+    return !options_.map_roster && !lobby_.start.rows.empty();
+  }
 
   [[nodiscard]] const NetPlayOptions& options() const noexcept { return options_; }
   [[nodiscard]] const core::sim::Start& start() const noexcept { return lobby_.start; }

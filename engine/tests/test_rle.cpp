@@ -105,6 +105,26 @@ TEST(rle_addresses_payloads_in_the_pixel_store) {
   CHECK(none->empty());
 }
 
+TEST(rle_decodes_inline_notification_frames) {
+  const Builder table = frame_table();
+  const Builder store = pixel_store();
+  constexpr std::size_t header_end = 26 + 46;
+  std::vector<std::byte> embedded(table.span().begin(), table.span().begin() + header_end);
+  embedded.insert(embedded.end(), store.span().begin() + kStorePrefix, store.span().end());
+  embedded.insert(embedded.end(), table.span().begin() + header_end + 8, table.span().end());
+
+  const auto image = RleImage::parse(embedded, /*inline_pixels=*/true);
+  REQUIRE(image.ok());
+  CHECK(image->frames()[0].data_offset == header_end);
+  CHECK(image->frames()[1].empty);
+  const auto payload = rle_frame_payload(image->frames()[0], embedded);
+  REQUIRE(payload.ok());
+  std::vector<std::byte> pixels(4 * 2 * 4);
+  CHECK(rle_decode_rgba(*image, image->frames()[0], *payload, pixels).ok());
+  CHECK(at(pixels, 1, 0, 0) == 0x30);
+  CHECK(at(pixels, 0, 0, 3) == 0);
+}
+
 TEST(rle_walks_covered_spans) {
   const Builder table = frame_table();
   const Builder store = pixel_store();
@@ -173,6 +193,53 @@ TEST(rle_substitutes_player_colors) {
         FormatError::malformed);
 }
 
+TEST(rle_player_ramp_matches_original_rgb555_samples) {
+  // Samples from Imperivm II's palette routine. Consecutive slots in a band
+  // vary saturation, while the same slot in the next band is brighter.
+  const auto red = rle_player_ramp(expand_x1r5g5b5(0x7c00));
+  CHECK(red[0] == expand_x1r5g5b5(0x0421));
+  CHECK(red[7] == expand_x1r5g5b5(0x0400));
+  CHECK(red[8] == expand_x1r5g5b5(0x14a5));
+  CHECK(red[63] == expand_x1r5g5b5(0x7800));
+
+  const auto cyan = rle_player_ramp(expand_x1r5g5b5(0x03ff));
+  CHECK(cyan[31] == expand_x1r5g5b5(0x01ce));
+  CHECK(cyan[56] == expand_x1r5g5b5(0x73de));
+
+  const auto violet = rle_player_ramp(expand_x1r5g5b5(0x645f));
+  CHECK(violet[31] == expand_x1r5g5b5(0x2c2e));
+  CHECK(violet[63] == expand_x1r5g5b5(0x605e));
+
+  const auto grey = rle_player_ramp(expand_x1r5g5b5(0x56b5));
+  CHECK(grey[56] == expand_x1r5g5b5(0x5294));
+  CHECK(grey[56] == grey[63]);
+}
+
+TEST(selected_gate_brightness_lifts_dark_palette_channels_and_preserves_white) {
+  CHECK(rle_selection_color(expand_x1r5g5b5(0), 4) == expand_x1r5g5b5(0x18c6));
+  CHECK(rle_selection_color(expand_x1r5g5b5(0x7fff), 4) == expand_x1r5g5b5(0x7fff));
+  CHECK(rle_selection_color(expand_x1r5g5b5(0x5294), 4) == expand_x1r5g5b5(0x5ad6));
+}
+
+TEST(rle_veteran_tint_changes_light_metal_at_the_original_levels) {
+  const auto steel = expand_x1r5g5b5(0x5294);  // (20, 20, 20)
+  CHECK(veteran_tint_for_level(5) == VeteranTint::none);
+  CHECK(veteran_tint_for_level(6) == VeteranTint::silver);
+  CHECK(veteran_tint_for_level(11) == VeteranTint::silver);
+  CHECK(veteran_tint_for_level(12) == VeteranTint::bronze);
+  CHECK(veteran_tint_for_level(17) == VeteranTint::bronze);
+  CHECK(veteran_tint_for_level(18) == VeteranTint::gold);
+  CHECK(rle_veteran_color(steel, VeteranTint::none, true) == steel);
+  CHECK(rle_veteran_color(steel, VeteranTint::silver, true) == expand_x1r5g5b5(0x73bf));
+  CHECK(rle_veteran_color(steel, VeteranTint::bronze, true) == expand_x1r5g5b5(0x664c));
+  CHECK(rle_veteran_color(steel, VeteranTint::gold, true) == expand_x1r5g5b5(0x6aec));
+  CHECK(rle_veteran_color(steel, VeteranTint::gold, false) == expand_x1r5g5b5(0x6aea));
+  const auto dark = expand_x1r5g5b5(0x2108);
+  const auto red = expand_x1r5g5b5(0x7c00);
+  CHECK(rle_veteran_color(dark, VeteranTint::gold, true) == dark);
+  CHECK(rle_veteran_color(red, VeteranTint::gold, true) == red);
+}
+
 TEST(rle_decoding_an_empty_frame_produces_nothing) {
   const Builder table = frame_table();
   const auto image = RleImage::parse(table.span());
@@ -216,6 +283,27 @@ TEST(rle_accepts_the_class_two_lookup_table) {
   CHECK(image.ok());
   CHECK(image->has_lut());
   CHECK(image->image_class() == RleImageClass::player_color);
+}
+
+TEST(neutral_team_pixels_follow_brightness_without_palette_speckles) {
+  Builder table = frame_table(2);
+  table.zeros(kRleLutSize);
+  const auto image = RleImage::parse(table.span());
+  REQUIRE(image.ok());
+  const Builder store = pixel_store();
+  const auto payload = rle_frame_payload(image->frames()[0], store.span());
+  REQUIRE(payload.ok());
+  std::vector<std::byte> rgba(4 * 2 * 4);
+  REQUIRE(rle_decode_rgba(*image, image->frames()[0], *payload, rgba).ok());
+  CHECK(at(rgba, 0, 0, 3) == 0);
+  CHECK(at(rgba, 1, 0, 3) == 255);
+  CHECK(at(rgba, 1, 0, 0) == rle_neutral_ramp()[1].red);
+  const auto& ramp = rle_neutral_ramp();
+  for (std::size_t i = 0; i < ramp.size(); ++i) {
+    CHECK(ramp[i].red == ramp[i].green && ramp[i].green == ramp[i].blue);
+    CHECK(ramp[i] == ramp[i / 8 * 8]);
+    if (i >= 8) CHECK(ramp[i].red > ramp[i - 8].red);
+  }
 }
 
 TEST(rle_validate_rejects_class_two_without_mirrored_slots) {

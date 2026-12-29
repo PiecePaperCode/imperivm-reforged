@@ -381,6 +381,23 @@ TEST(match_end_game_records_the_first_report_and_keeps_it) {
   CHECK(w.match.outcome(7) == MatchOutcome::undecided);
 }
 
+TEST(elimination_countdown_clears_on_recapture_or_defeat) {
+  MatchWorld w(1);
+  w.enable(3, "Gaul", PlayerControl::computer);
+  (void)setup_match(w.world, w.match, elimination_rules(), MatchOptions{});
+  const auto scope = EnvScope::for_player(player_to_script(1));
+  CHECK(elimination_countdown(w.world, 1) == 0);
+  w.env.env().write_int(scope, "elimination", 180);
+  CHECK(elimination_countdown(w.world, 1) == 180);
+  CHECK(elimination_countdown(w.world, 0) == 0);
+  w.env.env().write_int(scope, "elimination", 0);
+  CHECK(elimination_countdown(w.world, 1) == 0);
+  w.env.env().write_int(scope, "elimination", 1);
+  w.match.end_game(w.world, 1, true);
+  CHECK(elimination_countdown(w.world, 1) == 0);
+  CHECK(!w.match.over(w.world));
+}
+
 TEST(match_is_over_when_one_side_is_left_standing) {
   MatchWorld w(1);
   w.enable(3, "Gaul", PlayerControl::computer);
@@ -401,6 +418,22 @@ TEST(match_is_over_when_one_side_is_left_standing) {
   // The one side left is declared won by the last loss (0x00524090 ->
   // 0x005651e0 -> 0x00523260), though no script reported it.
   CHECK(w.match.human_outcome() == MatchOutcome::won);
+}
+
+TEST(elimination_ignores_script_slots_after_the_last_playable_opponent_loses) {
+  MatchWorld w(1);
+  w.enable(2, "Gaul", PlayerControl::computer);
+  w.world.players().setup(8).control = PlayerControl::computer;
+  MatchOptions options;
+  options.all_computer = true;
+  (void)setup_match(w.world, w.match, elimination_rules(), options);
+  CHECK(w.match.human() == kNoPlayer);
+  CHECK(w.match.player(0).control == PlayerControl::computer);
+  CHECK(w.match.player(8).participates);
+  CHECK(!w.match.over(w.world));
+  w.match.end_game(w.world, 1, true);
+  CHECK(w.match.over(w.world));
+  CHECK(w.match.winner(w.world) == 0);
 }
 
 TEST(match_is_over_the_moment_the_human_reports) {
@@ -1620,6 +1653,30 @@ struct CensusWorld {
     return economy.settlements().create(init);
   }
 };
+
+TEST(league_progress_requires_confirmed_defeat_and_deduplicates_objectives) {
+  CensusWorld f;
+  MatchPlayer participant;
+  participant.participates = true;
+  f.match.set_player(1, participant);
+  const ObjectId ram = f.soldier("BigRam", 0, 4000);
+  const ObjectId gate = f.spawn_as(NativeClass::gate, "Heavy", 1, 4000);
+  f.match.record_city_transfer(f.world, gate, 1, 0);
+  f.match.record_city_transfer(f.world, gate, 0, 1);
+  f.match.record_city_transfer(f.world, gate, 1, 0);
+  CHECK(match_holdings(f.world)[0].captures == 1);
+  CHECK(match_holdings(f.world)[0].eliminations == 0);
+  participant.outcome = MatchOutcome::lost;
+  f.match.set_player(1, participant);
+  CHECK(match_holdings(f.world)[0].eliminations == 1);
+  (void)f.combat.apply_damage(f.world, gate, 3500, ram);
+  f.world.mutable_state(gate)->damage_state = 3;
+  f.match.advance(f.world, Turn{});
+  f.match.advance(f.world, Turn{});
+  CHECK(match_holdings(f.world)[0].breaches == 1);
+  f.match.record_city_transfer(f.world, gate, 0, 1);
+  CHECK(match_holdings(f.world)[0].eliminations == 0);
+}
 
 /// The formula, written out here so the test measures the arithmetic rather
 /// than agreeing with whatever the implementation does.

@@ -31,16 +31,29 @@ from conftest import requires_game
 
 pytestmark = requires_game
 
-CROSSROADS = "Scenarios/Crossroads.BFHP"
 SIZE = ["--width", "1024", "--height", "768"]
 # The options screen opened at start: flip one check, OK (which writes the
 # settings), then F5 (which writes the quick save) and F9 (which reads it back).
 FLIP_AND_SAVE = ("wait:10;press:TurnOffWaterCheck;wait:2;press:OkButton;wait:5;"
                  "key:F5;wait:5;key:F9;wait:5")
+# The cloned dropdown shares the retail resolution row in the 1024 x 768
+# options screen; these points open it and choose the named row.
+SELECT_FULLSCREEN = "click:750,245;wait:1;click:750,286"
+SELECT_WINDOWED = "click:750,245;wait:1;click:750,266"
+SELECT_ENGLISH = "click:600,289;wait:1;click:600,320"
+SELECT_SPANISH = "click:600,289;wait:1;click:600,300"
 
 
 @pytest.fixture(scope="module")
-def app(game_dir) -> Path:
+def scenario(game_dir) -> str:
+    for name in ("Scenarios/Crossroads.BFHP", "Scenarios/Arena of Sorrow.BFHP"):
+        if (game_dir / name).is_file():
+            return name
+    pytest.skip("no supported test scenario in this installation")
+
+
+@pytest.fixture(scope="module")
+def app() -> Path:
     candidates = [
         path
         for directory in corpus.tool_directories()
@@ -48,8 +61,6 @@ def app(game_dir) -> Path:
     ]
     if not candidates:
         pytest.skip("the app is not built")
-    if not (game_dir / CROSSROADS).is_file():
-        pytest.skip(f"{CROSSROADS} is not in this installation")
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
@@ -95,8 +106,8 @@ def launch(app: Path, root: Path, *extra: str, user_dir: Path | None,
     return done.stdout
 
 
-def flip_and_save(app: Path, root: Path, **where) -> str:
-    return launch(app, root, "--map", CROSSROADS, "--play", "--frames", "80", "--menu", "options",
+def flip_and_save(app: Path, root: Path, scenario: str, **where) -> str:
+    return launch(app, root, "--map", scenario, "--play", "--frames", "80", "--menu", "options",
                   "--input", FLIP_AND_SAVE, **where)
 
 
@@ -106,10 +117,34 @@ def no_water_animation(settings: Path) -> str:
     return found.group(1)
 
 
-def test_f5_and_an_option_go_to_the_user_dir_and_not_the_installation(app, shadow, tmp_path):
+def fullscreen_option(settings: Path) -> str:
+    found = re.search(r"^Fullscreen=(\d)", settings.read_text(), re.MULTILINE)
+    assert found, settings.read_text()
+    return found.group(1)
+
+
+def text_language_option(settings: Path) -> str:
+    found = re.search(r"^TextLanguage=(.+)$", settings.read_text(), re.MULTILINE)
+    assert found, settings.read_text()
+    return found.group(1)
+
+
+def test_selected_profile_display_name_is_used_for_the_local_player(app, shadow, scenario, tmp_path):
+    user = tmp_path / "user"
+    profile_dir = user / "Profiles" / "profile-folder-key"
+    profile_dir.mkdir(parents=True)
+    (profile_dir / "player.ini").write_text("[Player]\nname=Mario\n")
+    (user / "settings.ini").write_text("[Profiles]\ndefault=profile-folder-key\n")
+
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "3", user_dir=user)
+
+    assert "player name:   Mario" in out, out
+
+
+def test_f5_and_an_option_go_to_the_user_dir_and_not_the_installation(app, shadow, scenario, tmp_path):
     user = tmp_path / "user"
     before = listing(shadow / "Saves")
-    out = flip_and_save(app, shadow, user_dir=None, env_user_dir=user)
+    out = flip_and_save(app, shadow, scenario, user_dir=None, env_user_dir=user)
     assert listing(shadow / "Saves") == before, out
     assert f"user data:    {user}" in out, out
     assert f"saved: {user / 'quicksave.bfhp'}" in out, out
@@ -119,32 +154,73 @@ def test_f5_and_an_option_go_to_the_user_dir_and_not_the_installation(app, shado
     assert (user / "settings.ini").is_file(), out
 
 
-def test_the_settings_are_read_back_from_the_user_dir(app, shadow, tmp_path):
+def test_the_settings_are_read_back_from_the_user_dir(app, shadow, scenario, tmp_path):
     # The first run flips a check from the installation's default; the
     # second only presses OK, and writes back what it read -- which is the
     # first run's flip only if it read the user directory's file.
     user = tmp_path / "user"
-    flip_and_save(app, shadow, user_dir=None, env_user_dir=user)
+    flip_and_save(app, shadow, scenario, user_dir=None, env_user_dir=user)
     first = no_water_animation(user / "settings.ini")
     before = listing(shadow / "Saves")
-    out = launch(app, shadow, "--map", CROSSROADS, "--play", "--frames", "40", "--menu", "options",
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "40", "--menu", "options",
                  "--input", "wait:10;press:OkButton;wait:2", user_dir=None, env_user_dir=user)
     assert no_water_animation(user / "settings.ini") == first, out
     assert listing(shadow / "Saves") == before, out
 
 
-def test_the_flag_wins_over_the_environment(app, shadow, tmp_path):
+def test_fullscreen_is_saved_read_back_cancelled_and_overridden_by_windowed(app, shadow, scenario, tmp_path):
+    user = tmp_path / "user"
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "80", "--menu", "options",
+                 "--input", f"wait:10;{SELECT_FULLSCREEN};wait:2;press:OkButton",
+                 user_dir=user)
+    assert fullscreen_option(user / "settings.ini") == "1", out
+
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "40", "--menu", "options",
+                 "--input", "wait:10;press:OkButton", user_dir=user)
+    assert fullscreen_option(user / "settings.ini") == "1", out
+
+    # Select Windowed, then cancel. If Cancel does not close the dialog, the
+    # following OK commits the draft and exposes that failure.
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "80", "--menu", "options",
+                 "--input", f"wait:10;{SELECT_WINDOWED};wait:2;press:CancelButton;"
+                          "wait:2;press:OkButton",
+                 user_dir=user)
+    assert fullscreen_option(user / "settings.ini") == "1", out
+
+    # The explicit command-line windowed choice wins over that saved value.
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "80", "--windowed",
+                 "--menu", "options", "--input", "wait:10;press:OkButton", user_dir=user)
+    assert fullscreen_option(user / "settings.ini") == "0", out
+
+
+def test_text_language_is_saved_read_back_and_cancelled_without_changing_the_pack(app, shadow, scenario, tmp_path):
+    user = tmp_path / "user"
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "80", "--menu", "options",
+                 "--input", f"wait:10;{SELECT_ENGLISH};wait:2;press:OkButton", user_dir=user)
+    assert text_language_option(user / "settings.ini") == "English", out
+    assert "language:     Spanish (" in out, out
+    assert "text language: English" in out, out
+
+    out = launch(app, shadow, "--map", scenario, "--play", "--frames", "80", "--menu", "options",
+                 "--input", f"wait:10;{SELECT_SPANISH};wait:2;press:CancelButton;"
+                          "wait:2;press:OkButton",
+                 user_dir=user)
+    assert text_language_option(user / "settings.ini") == "English", out
+    assert "text language: English" in out, out
+
+
+def test_the_flag_wins_over_the_environment(app, shadow, scenario, tmp_path):
     flag, env = tmp_path / "flag", tmp_path / "env"
     before = listing(shadow / "Saves")
-    out = flip_and_save(app, shadow, user_dir=flag, env_user_dir=env)
+    out = flip_and_save(app, shadow, scenario, user_dir=flag, env_user_dir=env)
     assert listing(shadow / "Saves") == before, out
     assert (flag / "quicksave.bfhp").is_file() and (flag / "settings.ini").is_file(), out
     assert not (env / "quicksave.bfhp").exists(), out
 
 
-def test_headless_with_no_user_dir_writes_to_a_temporary_one_it_removes(app, shadow):
+def test_headless_with_no_user_dir_writes_to_a_temporary_one_it_removes(app, shadow, scenario):
     before = listing(shadow / "Saves")
-    out = flip_and_save(app, shadow, user_dir=None, env_user_dir=None)
+    out = flip_and_save(app, shadow, scenario, user_dir=None, env_user_dir=None)
     assert listing(shadow / "Saves") == before, out
     said = re.search(r"^user data:\s+(\S.*?) \(headless with no --user-dir", out, re.MULTILINE)
     assert said, out

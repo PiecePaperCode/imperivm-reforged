@@ -29,12 +29,14 @@
 #include "imperivm/core/formats/ini.hpp"
 #include "imperivm/core/game/class_graph.hpp"
 #include "imperivm/core/sim/player_host.hpp"
+#include "imperivm/core/sim/reforged_ai.hpp"
 #include "imperivm/core/sim/squad.hpp"
 #include "imperivm/core/sim/objlist.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -2329,6 +2331,24 @@ HostOutcome m_set_sight(CallContext& ctx) {
   return HostOutcome::ok_void();
 }
 
+
+// Imperivm II 0x004ff200 toggles the flag used by object sight.
+HostOutcome m_set_blind(CallContext& ctx) {
+  World* world = world_of(ctx);
+  if (world == nullptr) return HostOutcome::failed("SetBlind: no world");
+  const auto* found = object_of(*world, ctx.arg(0));
+  if (found == nullptr) return HostOutcome::ok_void();
+  auto* slot = world->find(found->id);
+  const bool blind = ctx.arg(1).truthy_scalar();
+  if (slot->state.flags.blind == blind) return HostOutcome::ok_void();
+  slot->state.flags.blind = blind;
+  if (!blind) {
+    if (auto* fog = fog_system_of(*world); fog != nullptr) {
+      fog->stamp_now(*world, slot->id, slot->sight);
+    }
+  }
+  return HostOutcome::ok_void();
+}
 /// `b.RRepair()` -- 3 sites, and the sole blocker of `BUILDING_REPAIR.VS` and
 /// `VILLAGE_REPOPULATE.VS` between them.
 ///
@@ -2384,7 +2404,14 @@ HostOutcome m_rrepair(CallContext& ctx) {
   const BuildingStateRules& rules = world->building_state_rules();
   const std::int64_t percent = static_cast<std::int64_t>(rules.threshold2) + rules.hysteresis + 1;
   const std::int64_t full = class_int(*world, *found, "maxhealth");
-  world->set_health(id, static_cast<std::int32_t>(percent * full / 100));
+  const auto health = static_cast<std::int32_t>(percent * full / 100);
+  // `SetHealth` writes the one health store the original has. Here a
+  // combatant's is the combat system's, which the world's copy follows, so
+  // writing the world's alone was undone on the next tick and the ruin stood.
+  if (CombatSystem* combat = combat_system_of(*world); combat != nullptr) {
+    if (Combatant* unit = combat->find(id); unit != nullptr) unit->health = health;
+  }
+  world->set_health(id, health);
   return HostOutcome::ok_void();
 }
 
@@ -3457,8 +3484,12 @@ HostOutcome m_set_built(CallContext& ctx) {
   const WorldObject* found = object_of(*world, ctx.arg(0));
   WorldObject* slot = found == nullptr ? nullptr : world->find(found->id);
   if (slot == nullptr) return HostOutcome::ok_void();
+  if (slot->state.flags.built) return HostOutcome::ok_void();
   slot->state.flags.built = true;
   slot->build_frame = -1;
+  const ObjectId id = slot->id;
+  world->stop_animation(id, ctx.now);
+  (void)world->enter_state(id, 1);
   return HostOutcome::ok_void();
 }
 
@@ -3471,12 +3502,6 @@ HostOutcome m_set_built(CallContext& ctx) {
 /// at `[0x00996ff4]`, the free entry point `Party()` and the engine's own
 /// `"Party unit of class %s"` diagnostic.
 ///
-/// **Nothing in this engine sets the bit yet**, because `SetParty` is not
-/// written, so this answers false for every object a map loads. That is not a
-/// stub: it is what the original answers too, since `<scriptobj flags>` bits
-/// 16..21 are clear on all 27,070 shipped map objects and the only writers are
-/// `Unit::SetParty` and `Query::SetParty`.
-///
 /// An unresolvable receiver reports and pushes 0 in the original
 /// (`0x005d7b33`-`0x005d7b4d`, message at `0x007d15c0`), so false here.
 HostOutcome m_get_party(CallContext& ctx) {
@@ -3484,6 +3509,16 @@ HostOutcome m_get_party(CallContext& ctx) {
   if (world == nullptr) return HostOutcome::failed("GetParty: no world");
   const WorldObject* slot = object_of(*world, ctx.arg(0));
   return HostOutcome::ok_with(Value::boolean(slot != nullptr && slot->state.flags.in_party));
+}
+
+HostOutcome m_set_party(CallContext& ctx) {
+  World* world = world_of(ctx);
+  if (world == nullptr) return HostOutcome::failed("SetParty: no world");
+  const WorldObject* member = object_of(*world, ctx.arg(0));
+  if (member != nullptr && member->state.flags.is_unit) {
+    world->find(member->id)->state.flags.in_party = ctx.arg(1).truthy_scalar();
+  }
+  return HostOutcome::ok_void();
 }
 
 /// `ship.UnitsMax` -- how many units this ship can carry.
@@ -5208,8 +5243,15 @@ HostOutcome m_get_flags(CallContext& ctx) {
       ctx.count() > 1 && ctx.arg(1).is_integer()
           ? static_cast<std::uint32_t>(static_cast<std::uint64_t>(ctx.arg(1).as_integer()))
           : 0u;
+  auto flags = pack_unit_flags(found->state, world->time());
+  // Imperivm II registers spec_charge as bit 6 at 0x51be4f.
+  const auto* graph = world->class_graph();
+  if (graph != nullptr && found->class_index != kNoClass &&
+      graph->property(found->class_index, "speciality") == "charge") {
+    flags |= 0x40u;
+  }
   return HostOutcome::ok_with(
-      Value::boolean((pack_unit_flags(found->state, world->time()) & mask) != 0));
+      Value::boolean((flags & mask) != 0));
 }
 
 /// `Unit::SetNoselectFlag(bool)` -- 6 sites, every one of them passing `true`,
@@ -6054,6 +6096,7 @@ HostOutcome m_apply_ai_transport(CallContext& ctx) {
   AiSystem* ai = ai_system_of(*world);
   if (ship == nullptr || ai == nullptr) return HostOutcome::ok_void();
   const ObjectId ship_id = ship->id;
+  if (apply_reforged_transport(*world, ship_id)) return HostOutcome::ok_void();
   // The order is read before the clear, and the passengers before the drop.
   const AiSystem::ShipTransport order = ai->ship_transport(ship_id);
   const std::vector<ObjectId> aboard = passengers_of(*world, ship_id);
@@ -6259,11 +6302,7 @@ HostOutcome m_gate_set(CallContext& ctx) {
   if (gate == nullptr) return HostOutcome::ok_void();
   WorldObject* slot = world->find(gate->id);
   if (slot == nullptr) return HostOutcome::ok_void();
-  // The original refuses while the gate's building mode is 3 -- destroyed --
-  // and this engine has no building mode; a destroyed gate here is one whose
-  // health has reached zero, which is the nearest thing it can test and is
-  // named as an inference rather than a transcription.
-  if (slot->state.health <= 0) return HostOutcome::ok_void();
+  if (slot->state.damage_state == 3 || slot->state.health <= 0) return HostOutcome::ok_void();
   // Already the target: nothing is written and the move in progress runs on.
   if (slot->state.flags.gate_open == kOpen) return HostOutcome::ok_void();
   // The target, and the portcullis's move towards it from wherever it stands
@@ -6434,6 +6473,28 @@ void erase_one(CallContext& ctx, World& world, ObjectId id) {
     return;
   }
   perform_erase(ctx.scheduler, world, id);
+}
+
+// Imperivm II 0x4cbfd0 removes the first eligible members according to
+// difficulty, skipping heroes. Select them before erasing mutates the group.
+HostOutcome fn_reduce_group(CallContext& ctx) {
+  World* world = world_of(ctx);
+  if (world == nullptr || !ctx.arg(0).is_string()) {
+    return HostOutcome::failed("ReduceGroup: expected a group name");
+  }
+  const MatchSystem* match = match_system_of(*world);
+  const int difficulty = match == nullptr ? 0 : match->difficulty();
+  if (difficulty >= 2) return HostOutcome::ok_void();
+  const auto members = world->groups().members(world->groups().find(ctx.arg(0).as_string()));
+  const std::size_t count = members.size() * (difficulty == 0 ? 2 : 1) / 3;
+  std::vector<ObjectId> remove;
+  for (const ObjectId id : members) {
+    if (remove.size() == count) break;
+    const WorldObject* member = world->find(id);
+    if (member != nullptr && !member->state.flags.is_hero) remove.push_back(id);
+  }
+  for (const ObjectId id : remove) erase_one(ctx, *world, id);
+  return HostOutcome::ok_void();
 }
 
 HostOutcome m_erase(CallContext& ctx) {
@@ -7366,17 +7427,13 @@ bool is_point(const script::Value& value) noexcept {
 
 std::int64_t isqrt(std::int64_t value) noexcept {
   if (value <= 0) return 0;
-  // Newton's method on integers, converging from above. Exact: the loop leaves
-  // the largest r with r*r <= value, and it terminates because the sequence is
-  // strictly decreasing until it does. No floating point, and therefore the
-  // same answer on every compiler and architecture -- which is the whole point.
-  std::int64_t r = value;
-  std::int64_t next = (r + 1) / 2;
-  while (next < r) {
-    r = next;
-    next = (r + value / r) / 2;
-  }
-  return r;
+  // Use the hardware estimate, then compare integer squares for the exact
+  // floor even when converting to double rounds across a square boundary.
+  const auto square = static_cast<std::uint64_t>(value);
+  auto root = static_cast<std::uint64_t>(std::sqrt(static_cast<double>(square)));  // imperivm: allow-float: estimate only, corrected with exact integer squares
+  while (root * root > square) --root;
+  while ((root + 1) * (root + 1) <= square) ++root;
+  return static_cast<std::int64_t>(root);
 }
 
 // --------------------------------------------------------------------------
@@ -7461,19 +7518,18 @@ script::Value WorldHost::default_value(std::string_view type_name, DeclarationSi
   return default_value(type_name);
 }
 
-script::Value WorldHost::clone_for_assign(const script::Value& value) {
-  // Nothing here needs cloning, and that is a property of the representation
-  // rather than an omission: a point is packed into the value itself, so
-  // assignment already copies it, and object handles are references that must
-  // *not* be cloned.
-  //
-  // `ObjList` is the case that would be a silent disaster, and the corpus says
-  // so out loud. `DATA\AI\TSH_RECRUITARMY.VS` opens with "BE CAREFUL NOT TO
-  // DIRECTLY ASSIGN TO ol ... ASSIGNING TO IT WILL NOT CHANGE THE ORIGINAL LIST
-  // ... ol MUST BE CHANGED USEING ONLY THE Add/Remove METHODS": mutation is
-  // shared, assignment rebinds. Cloning here would break the first half and
-  // make that script a no-op for its caller.
-  return value;
+script::Value WorldHost::clone_for_assign(const script::Value& value, script::ScriptId owner) {
+  if (!is_objlist(value)) return value;
+  auto& pool = objlist_pool_of(*world_);
+  if (!pool.contains(objlist_of(value))) return value;
+
+  // The town hall's training script assigns a roster to a work list, then
+  // subtracts from both lists in turn. The work list needs its own members.
+  const auto items = pool.items(objlist_of(value));
+  std::vector<ObjectId> snapshot(items.begin(), items.end());
+  const ObjListId copy = pool.acquire_temporary(owner);
+  *pool.mutable_items(copy) = std::move(snapshot);
+  return make_objlist_value(copy);
 }
 
 Result<bool> WorldHost::truthy(const script::Value& value) {
@@ -7655,6 +7711,7 @@ std::size_t register_world_host(script::HostRegistry& registry) {
   // The campaign's way of bringing a map's reinforcement schedule into play.
   // Both are container-only: 0 sites in `data.pak`, 314 across the 24
   // containers.
+  def(kFree, "ReduceGroup", 1, &fn_reduce_group);
   def(kFree, "SpawnGroup", 1, &fn_spawn_group);              // 187
   def(kFree, "SpawnGroupInHolder", 2, &fn_spawn_group_in_holder);  // 127
   // Three sites, and it is the sole blocker of `Tutorial` map 1 sequence 0 --
@@ -7758,6 +7815,7 @@ std::size_t register_world_host(script::HostRegistry& registry) {
   def(kMember, "SetDebug", 1, &f_presentation_void);                    // 1
   def(kMember, "IsPeasantAmbient", 0, &m_is_peasant_ambient);           // 1
   def(kMember, "SetSight", 1, &m_set_sight);                            // 4
+  def(kMember, "SetBlind", 1, &m_set_blind);                            // Imperivm II WatchEye
   def(kMember, "RRepair", 0, &m_rrepair);                               // 3
   def(kMember, "SetJupiterAngerTarget", 1, &m_set_jupiter_target);      // 1
   def(kMember, "GetJupiterAngerTarget", 0, &m_get_jupiter_target);      // 1
@@ -7774,6 +7832,7 @@ std::size_t register_world_host(script::HostRegistry& registry) {
   // engine has no boarding to count. `UNIT_TRANSPORT_VERIFY.VS` still needs
   // `GetInnState/1` and `class/0` beside `GetParty`.
   def(kMember, "UnitsMax", 0, &m_units_max);                            // 3
+  def(kMember, "SetParty", 1, &m_set_party);
   def(kMember, "GetParty", 0, &m_get_party);                            // 1
   def(kMember, "IsDead", 0, &m_is_dead);        // 69
   // Two registrations in `gbr.exe` -- `Obj` and `Query`, and deliberately not

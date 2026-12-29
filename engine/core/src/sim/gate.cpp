@@ -49,7 +49,7 @@ void gate_retarget(WorldObject& slot, bool open, GameTime now) noexcept {
 
 bool gate_lets_through(const WorldObject& slot, GameTime now) noexcept {
   if (slot.object == nullptr || !slot.object->is_a(NativeClass::gate)) return false;
-  if (slot.state.health <= 0) return true;
+  if (slot.state.damage_state == 3 || slot.state.health <= 0) return true;
   return gate_raise(slot, now) > kGatePassableAbove;
 }
 
@@ -83,7 +83,13 @@ bool gate_axis(const WorldObject& gate, Point& a, Point& b) {
     }
   }
   if (!second) return false;
-  if (tens == 0) return true;
+  if (tens == 0) {
+    a.x += gate.state.position.x;
+    a.y += gate.state.position.y;
+    b.x += gate.state.position.x;
+    b.y += gate.state.position.y;
+    return a != b;
+  }
   const std::int64_t mean_x = sum_x / tens;
   const std::int64_t mean_y = sum_y / tens;
   const std::int64_t dx = static_cast<std::int64_t>(b.x) - a.x;
@@ -307,7 +313,8 @@ void GateLines::enemy_gates(const World& world, PlayerId owner, Point from, Game
     if (gate == nullptr || !line.has_axis || !gate_bars(world, *gate, owner)) continue;
     // A broken gate near the mover is a way in; farther off it is laid
     // like any other (`isqrt` against 1,500, inclusive).
-    if (gate->state.health <= 0 && distance(from, gate->state.position) <= rubble) continue;
+    if ((gate->state.damage_state == 3 || gate->state.health <= 0) &&
+        distance(from, gate->state.position) <= rubble) continue;
     if (gate_fully_open(*gate, now)) continue;
     out.push_back(&line);
   }

@@ -14,7 +14,9 @@
 #include <utility>
 
 #include "imperivm/core/formats/ini.hpp"
+#include "imperivm/core/sim/fog.hpp"
 #include "imperivm/core/sim/host_context.hpp"
+#include "imperivm/core/sim/match.hpp"
 #include "imperivm/core/sim/world.hpp"
 #include "imperivm/core/xml.hpp"
 
@@ -754,25 +756,23 @@ HostOutcome fn_sequence_is(CallContext& ctx) {
 /// registration at 0x00558c40, and an id that is not declared, is already
 /// given, or is not a string at all leaves the board exactly as it was.
 ///
-/// **Not reproduced: the pin's reveal.** A newly given note whose declaration
-/// carries a location (`+0x5c`, `+0x60` both not -1), names the current map
-/// (`+0x68` against the game's `+0x198`, 0x0041ff40) and shows on the minimap
-/// (`+0x64`) explores a 300-unit circle at that location for the **local
-/// player only** -- the stamp 0x00517ad0 with the mask `1 << local index`
-/// (0x00420b40) -- and may add a minimap marker (0x005582c0, presentation).
-/// The game's `+0x198` map string has no traced writer (`MapName` records the
-/// same gap), and a write keyed on the local player is one this engine keeps
-/// out of the simulation (`HostContext::local_player`). What it changes is the
-/// local player's explored map around the pin. The rest -- the interface
-/// message (0x0055da00) and the display list at `+0x18` -- is presentation.
+/// Imperivm II 0x005c02d0 reveals the current-map pin on first grant:
+/// a 300-unit sight stamp (0x0053b750) for the human slot alone. Use the
+/// match's shared human seat, independent of the current viewport.
 HostOutcome fn_give_note(CallContext& ctx) {
   World* world = world_of(ctx);
   if (world == nullptr) return HostOutcome::failed("GiveNote: no world");
   CampaignSystem* campaign = campaign_system_of(*world);
   if (campaign == nullptr || !ctx.arg(0).is_string()) return HostOutcome::ok_void();
   const std::string_view id = ctx.arg(0).as_string();
-  if (campaign->notes().find(id) == nullptr) return HostOutcome::ok_void();
-  (void)campaign->note_board().give(id);
+  const NoteDefinition* note = campaign->notes().find(id);
+  if (note == nullptr || !campaign->note_board().give(id)) return HostOutcome::ok_void();
+  const MatchSystem* match = match_system_of(*world);
+  FogSystem* fog = fog_system_of(*world);
+  if (note->show_on_minimap && match != nullptr && fog != nullptr &&
+      PlayerTable::is_valid(match->human()) && note->on_map(match->rules().map_name)) {
+    fog->map().explore_sight(note->location, 300, 1u << match->human());
+  }
   return HostOutcome::ok_void();
 }
 

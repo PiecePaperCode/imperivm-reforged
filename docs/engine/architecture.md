@@ -73,12 +73,13 @@ needs to know where bytes came from or where pixels go, it is in the wrong layer
 
 | Target | Status |
 |---|---|
-| macOS, Linux, Windows (SDL3) | building |
-| WebAssembly (Emscripten) | wired into CI from the start |
+| macOS, Linux, Windows (SDL3) | native app build configured in CI |
+| WebAssembly (Emscripten) | experimental single-player app with WebGL 2; no multiplayer |
 | iOS, Android | no work done, no work needed yet — the boundary keeps the door open |
 
-The web target is in CI from the first commit deliberately. A build that is green from the
-beginning never bit-rots; one retrofitted in year two usually cannot be.
+See [platform support](platform-support.md) for build instructions and browser limitations.
+The browser reuses the game and renderers through a WebGL 2 adapter, but it cannot use the
+native UDP multiplayer transport.
 
 ## Building
 

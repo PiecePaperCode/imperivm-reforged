@@ -370,6 +370,13 @@ Path PathFinder::find(const ObstructionGrid& grid, const PathRequest& request) {
   view.barrier = request.barrier != nullptr && !request.barrier->empty() ? request.barrier : nullptr;
   Path out = smart_ != nullptr ? smart_->search(*grid_, view, request, *goals_)
                                : grid_->run(view, request, *goals_, /*both_ways=*/false);
+  // A partial route can repeatedly lead a caravan back to the same wall.
+  // Only replace it with a complete detour. Never bypass smart gate closures.
+  if (request.wagon_detour && out.status == PathStatus::partial && closed_.empty() &&
+      (smart_ || out.expanded >= GridSearch::kBudget)) {
+    Path detour = grid_->run(view, request, *goals_, false, 4 * GridSearch::kBudget);
+    if (detour.status == PathStatus::found) out = std::move(detour);
+  }
   // A route that goes nowhere is no route: the original answers whether the
   // length is non-zero, and a caller that sees one point lays nothing.
   if (out.waypoints.size() >= 2 && out.length == 0) {

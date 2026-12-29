@@ -26,6 +26,7 @@
 //      they are absent from `data.pak`; a test that only called them through
 //      C++ would not notice if the arity were wrong.
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <span>
@@ -1514,6 +1515,24 @@ TEST(campaign_givenote_refuses_an_id_the_container_never_declared) {
   // Giving one twice leaves one.
   CHECK(s.call("GiveNote", {script::Value::string("GOAL")}).status == script::HostStatus::ok);
   CHECK(s.campaign()->note_board().size() == 1);
+}
+
+TEST(imperivm_ii_located_notes_default_to_overview_pins) {
+  NoteCatalogue catalogue;
+  const auto added = catalogue.add(bytes_of(R"(<notes>
+    <note id="port" map="Sicily" locationx="400" locationy="300"/>
+    <note id="hidden" map="Sicily" locationx="500" locationy="300" show_on_minimap="0"/>
+    <note id="survive" map="Sicily"/>
+  </notes>)"), true);
+  REQUIRE(added.ok());
+  REQUIRE(catalogue.find("port") != nullptr);
+  CHECK(catalogue.find("port")->show_on_minimap);
+  CHECK(catalogue.find("port")->on_map("Sicily"));
+  CHECK(!catalogue.find("port")->on_map("Rome"));
+  REQUIRE(catalogue.find("hidden") != nullptr);
+  CHECK(!catalogue.find("hidden")->show_on_minimap);
+  REQUIRE(catalogue.find("survive") != nullptr);
+  CHECK(!catalogue.find("survive")->on_map("Sicily"));
 }
 
 /// `RemoveNote` has **no** catalogue gate, which is the asymmetry with

@@ -514,6 +514,22 @@ the commented ones, and one of those two is half the evidence.
 `Local/<lang>/**/notes.xml` is the translated copy: the same ids with `title` and `text` in
 another language. It is not a second catalogue and must not be added as one.
 
+### Imperivm II overview
+
+REA traced the Spanish 1.02 `GiveNote` handler at `0x005c0b90` into
+`0x005c02d0`. On the first grant, the helper checks for a location and compares
+the note's `map` string to the map's internal name. It loads the authored
+`icon` and creates the marker through `0x005bfe20` when the resource resolves.
+It also passes the coordinates, radius 300 and the local player's bit to the
+sight stamp at `0x0053b750`, including when the icon is absent. These shipped
+II notes do not carry III's `show_on_minimap` attribute.
+
+Reforged draws pins from the current active note board. A removed objective's
+pin goes away and its explored terrain remains. Notes without a location
+remain in the Notes panel. For a located note without artwork, Reforged uses
+the installed `UI/Icons/Notifications/Note.rle` as a fallback. Hover and click
+expose the note text and take the player to its exact location.
+
 ### What is still unknown
 
 - **Which of the two documents wins a duplicate id.** `0x00557df0` searches
@@ -522,8 +538,6 @@ another language. It is not a second catalogue and must not be added as one.
   fact **all 122 declarations are in a map's document** — every one of the 25 container-root
   `Notes.xml` files is an empty `<notes></notes>`, and 36 of the 50 documents in total declare
   nothing at all.
-- **What the engine does with `map`, `icon` and the minimap pin.** They are display, and no
-  script reads any of them.
 
 `Maps/<n>/labels.xml` and `Maps/<n>/Sequences/sequences.xml` are per-map documents and belong to
 [map.md](map.md), which specifies both. Neither is campaign structure: a label is a place name

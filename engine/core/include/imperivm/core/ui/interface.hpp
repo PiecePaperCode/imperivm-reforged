@@ -154,6 +154,7 @@ enum class Style : std::uint32_t {
   kAutoHide = 1u << 27,
   kEdit = 1u << 28,        ///< `Combobox`: the text is editable
   kNoList = 1u << 29,
+  kAlignBottom = 1u << 30,  ///< bitmap art sits on the widget's bottom edge
 };
 
 [[nodiscard]] constexpr Style operator|(Style a, Style b) noexcept {
@@ -250,6 +251,9 @@ enum class SelectionTag : std::uint32_t {
   kHolder = 1u << 5,
   kItems = 1u << 6,
   kQueue = 1u << 7,
+  kThumbnail = 1u << 8,
+  kHealth = 1u << 9,
+  kArmyHealth = 1u << 10,
 };
 
 [[nodiscard]] constexpr SelectionTag operator|(SelectionTag a, SelectionTag b) noexcept {
@@ -288,6 +292,8 @@ constexpr ShowFor& operator|=(ShowFor& a, ShowFor b) noexcept { return a = a | b
 struct Attribute {
   std::string key;
   std::string value;
+  /// The INI section that supplied this attribute, before template merging.
+  std::string source_section;
 };
 
 /// One widget.
@@ -414,6 +420,10 @@ struct Screen {
   std::vector<std::string> warnings;
 
   [[nodiscard]] const Widget* find(std::string_view widget) const noexcept;
+  /// Legacy menu translations key labels by their source section in
+  /// `<screen> Params:<section>`, not by the modern widget context.
+  [[nodiscard]] std::string legacy_translation_context(std::string_view widget,
+                                                       std::string_view attribute) const;
 };
 
 /// The translation context of a widget's text: `/Menu/gamemenu.ini:Quit:Text`

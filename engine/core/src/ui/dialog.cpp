@@ -20,7 +20,8 @@ bool iequal(std::string_view a, std::string_view b) noexcept {
 
 bool is_button(const Widget& widget) noexcept {
   return widget.kind == WidgetType::kButton || widget.kind == WidgetType::kImageButton ||
-         widget.kind == WidgetType::kActiveButton || widget.kind == WidgetType::kSwitch;
+         widget.kind == WidgetType::kActiveButton || widget.kind == WidgetType::kSwitch ||
+         (widget.kind == WidgetType::kBackground && widget.name.starts_with("Color_P"));
 }
 
 bool is_combobox(const Widget& widget) noexcept {
@@ -121,9 +122,23 @@ void Dialog::fit_to_images() {
     if (placed.rect.width <= 0) placed.rect.width = static_cast<std::int32_t>(image->width / columns);
     if (placed.rect.height <= 0) placed.rect.height = static_cast<std::int32_t>(image->height / rows);
   }
+  // The multiplayer address combo includes its dropdown in the authored
+  // height. Center Refresh on the visible field after each layout pass.
+  if (const auto* host = screen_.find("InetHostCombo"); host && is_combobox(*host)) {
+    auto refresh = widget_rect("Refresh");
+    if (refresh.height > 0) {
+      refresh.y = widget_rect(host->name).y + (combobox_closed_height(*cache_, *host) - refresh.height) / 2;
+      set_widget_rect("Refresh", refresh);
+    }
+  }
 }
 
 // -- state --------------------------------------------------------------------
+
+void Dialog::set_bitmap(std::string_view widget, const Image* bitmap) {
+  content_.state(widget).bitmap = bitmap;
+  dirty_ = true;
+}
 
 void Dialog::set_text(std::string_view widget, std::string_view text) {
   WidgetState& state = content_.state(widget);
@@ -151,6 +166,14 @@ void Dialog::set_hidden(std::string_view widget, bool hidden) {
   state.has_hidden = true;
   state.hidden = hidden;
   dirty_ = true;
+}
+
+void Dialog::raise_widget(std::string_view widget) {
+  const auto it = std::find_if(screen_.widgets.begin(), screen_.widgets.end(),
+                               [widget](const Widget& entry) { return entry.name == widget; });
+  if (it == screen_.widgets.end()) return;
+  std::rotate(it, it + 1, screen_.widgets.end());
+  resize(rect_.width, rect_.height);
 }
 
 void Dialog::set_row(std::string_view widget, std::int32_t row) {
@@ -199,7 +222,7 @@ void Dialog::select(std::string_view widget, std::int32_t index) {
       state.has_text = false;
     }
     // Scrolled into view.
-    if (const Widget* declared = screen_.find(widget)) {
+    if (const Widget* declared = screen_.find(widget); declared && !is_combobox(*declared)) {
       if (index < state.scroll) state.scroll = index;
       const Rect rect = widget_rect(widget);
       while (state.scroll < index &&
@@ -267,7 +290,18 @@ Rect Dialog::widget_rect(std::string_view widget) const {
   return Rect{};
 }
 
+void Dialog::set_widget_rect(std::string_view name, Rect rect) {
+  for (auto& placed : layout_.widgets) {
+    if (placed.widget != nullptr && iequal(placed.widget->name, name)) {
+      placed.rect = rect;
+      dirty_ = true;
+      return;
+    }
+  }
+}
+
 const Widget* Dialog::bitmap_widget_at(std::int32_t x, std::int32_t y) const {
+  if (!visible_) return nullptr;
   const std::int32_t local_x = x - rect_.x;
   const std::int32_t local_y = y - rect_.y;
   for (std::size_t i = layout_.widgets.size(); i-- > 0;) {
@@ -320,6 +354,7 @@ bool Dialog::takes_input(const Widget& widget) const noexcept {
   }
   if (hidden) return false;
   if (has(widget.style, Style::kDisabled)) return false;
+  if (is_button(widget)) return true;
   switch (widget.kind) {
     case WidgetType::kButton:
     case WidgetType::kImageButton:
@@ -342,6 +377,7 @@ bool Dialog::takes_input(const Widget& widget) const noexcept {
 }
 
 const Widget* Dialog::widget_at(std::int32_t x, std::int32_t y) const {
+  if (!visible_) return nullptr;
   const std::int32_t local_x = x - rect_.x;
   const std::int32_t local_y = y - rect_.y;
   // An open combobox's list lies over whatever is declared after it, and
@@ -390,8 +426,10 @@ DialogEvent Dialog::mouse_move(std::int32_t x, std::int32_t y) {
   // A slider being dragged follows the pointer wherever it goes.
   if (!content_.pressed.empty()) {
     if (const Widget* held = screen_.find(content_.pressed);
-        held != nullptr && held->kind == WidgetType::kScroll && held->attribute("TargetId").empty()) {
-      if (slide(*held, x - rect_.x, y - rect_.y)) {
+        held != nullptr && held->kind == WidgetType::kScroll) {
+      if (!held->attribute("TargetId").empty()) {
+        drag_scroll(*held, x - rect_.x, y - rect_.y);
+      } else if (slide(*held, x - rect_.x, y - rect_.y)) {
         event.kind = DialogEvent::Kind::kChange;
         event.widget = held->name;
         event.index = content_.state(held->name).value;
@@ -442,8 +480,12 @@ DialogEvent Dialog::mouse_down(std::int32_t x, std::int32_t y) {
     dirty_ = true;
     return event;
   }
-  if (hit->kind == WidgetType::kScroll && hit->attribute("TargetId").empty()) {
+  if (hit->kind == WidgetType::kScroll) {
     content_.pressed = hit->name;
+    if (!hit->attribute("TargetId").empty()) {
+      drag_scroll(*hit, local_x, local_y);
+      return event;
+    }
     (void)slide(*hit, local_x, local_y);
     event.kind = DialogEvent::Kind::kChange;
     event.widget = hit->name;
@@ -527,11 +569,12 @@ DialogEvent Dialog::mouse_down(std::int32_t x, std::int32_t y) {
       const Font* font = nullptr;
       if (const std::string_view path = hit->attribute("Font"); !path.empty()) font = cache_->font(path);
       const std::int32_t row_height = font != nullptr ? font->height() + 2 : 16;
-      const std::int32_t row = state.scroll + (local_y - rect.y - closed - 1) / row_height;
+      const std::int32_t offset = local_y - rect.y - closed - 1;
+      const std::int32_t row = state.scroll + offset / row_height;
       const std::int32_t rows = has(hit->style, Style::kAutosize)
                                     ? static_cast<std::int32_t>(state.items.size())
                                     : std::max(1, (rect.height - closed) / row_height);
-      if (row >= 0 && row < rows && static_cast<std::size_t>(row) < state.items.size()) {
+      if (offset >= 0 && row - state.scroll < rows && static_cast<std::size_t>(row) < state.items.size()) {
         state.selected = row;
         state.has_text = false;
         event.kind = DialogEvent::Kind::kChange;
@@ -610,7 +653,22 @@ DialogEvent Dialog::press_named(std::string_view name) {
   return press(*widget);
 }
 
-void Dialog::scroll_list(std::string_view list, std::int32_t by) {
+void Dialog::mouse_wheel(std::int32_t x, std::int32_t y, std::int32_t steps) {
+  const Widget* hit = widget_at(x, y);
+  if (hit == nullptr || steps == 0) return;
+  if (acts_as_list(*hit, content_.state_of(hit->name))) {
+    scroll_list(hit->name, -steps);
+  } else {
+    scroll_list(hit->attribute("TargetId"), -steps);
+  }
+}
+
+void Dialog::drag_scroll(const Widget& widget, std::int32_t x, std::int32_t y) {
+  (void)slide(widget, x, y);
+  scroll_list(widget.attribute("TargetId"), content_.state(widget.name).value, true);
+}
+
+void Dialog::scroll_list(std::string_view list, std::int32_t by, bool percentage) {
   const Widget* widget = screen_.find(list);
   if (widget == nullptr) return;
   WidgetState& state = content_.state(list);
@@ -624,7 +682,7 @@ void Dialog::scroll_list(std::string_view list, std::int32_t by) {
     if (from + list_visible_rows(*cache_, *widget, rect, &probe) < count) break;
     last = from;
   }
-  state.scroll = std::clamp(state.scroll + by, 0, last);
+  state.scroll = percentage ? (last * by + 50) / 100 : std::clamp(state.scroll + by, 0, last);
   dirty_ = true;
 }
 

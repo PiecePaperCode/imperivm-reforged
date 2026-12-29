@@ -133,7 +133,7 @@ std::size_t Selection::prune(const World& world) {
   const std::size_t before = ids_.size();
   const auto at = std::remove_if(ids_.begin(), ids_.end(), [&](ObjectId id) {
     const WorldObject* slot = world.find(id);
-    return slot == nullptr || slot->state.health <= 0;
+    return slot == nullptr || (slot->state.health <= 0 && !is_selectable(world, id));
   });
   ids_.erase(at, ids_.end());
   return before - ids_.size();
@@ -285,7 +285,11 @@ Status SelectionTable::deserialize(std::span<const std::byte> bytes) {
 bool is_selectable(const World& world, ObjectId id) noexcept {
   const WorldObject* slot = world.find(id);
   if (slot == nullptr) return false;
-  if (slot->state.health <= 0) return false;
+  // Gates remain in the world as selectable ruins.
+  if (slot->state.health <= 0 &&
+      (slot->object == nullptr || !slot->object->is_a(NativeClass::gate))) {
+    return false;
+  }
   if (slot->state.is_held()) return false;
   const ClassGraph* graph = world.class_graph();
   if (graph == nullptr || slot->class_index == kNoClass) return true;
@@ -300,6 +304,10 @@ bool is_commandable(const World& world, ObjectId id, PlayerId issuer) noexcept {
   // `ObjectFlags::commands_disabled`.
   if (slot->state.flags.commands_disabled) return false;
   if (!PlayerTable::is_valid(issuer) || !PlayerTable::is_valid(slot->state.owner)) return false;
+  if (const auto* match = match_system_of(world); match != nullptr &&
+      (match->outcome(issuer) == MatchOutcome::lost || match->outcome(slot->state.owner) == MatchOutcome::lost)) {
+    return false;
+  }
   return world.players().has(slot->state.owner, issuer, Relation::share_control);
 }
 
@@ -552,6 +560,13 @@ OrderVerdict ScriptOrderVerifier::verify(std::string_view vs_path, ObjectId acto
 // resolution
 // --------------------------------------------------------------------------
 
+bool DefaultOrder::shows_move_feedback(const World& world, const OrderTarget& target) const {
+  if (status != DefaultOrderStatus::resolved) return false;
+  if (verb == "move" || verb == "form_move") return true;
+  const auto* clicked = world.find(target.object);
+  return verb == "approach" && clicked != nullptr && !clicked->state.flags.is_unit;
+}
+
 DefaultOrder resolve_default_order(const World& world, const CommandTable& commands,
                                    ObjectId actor, const OrderTarget& target, bool modifier,
                                    OrderVerifier* verifier) {
@@ -564,8 +579,17 @@ DefaultOrder resolve_default_order(const World& world, const CommandTable& comma
 
   // A target that is not in the world is a click on the ground where it used
   // to be: the point half of the order is still good.
-  ClassIndex target_class = kNoClass;
-  if (target.is_object()) target_class = class_of(world, target.object);
+  // UNIT_CAPTURE walks to and faces the clicked building. Its settlement
+  // supplies the shared loyalty and ownership, not the approach point.
+  OrderTarget aimed = target;
+  const auto* actor_object = world.find(actor);
+  if (actor_object != nullptr && actor_object->object != nullptr &&
+      actor_object->object->is_a(NativeClass::catapult)) {
+    const bool ground_weapon = find_method(*graph, actor_class, "attack_ground") != nullptr;
+    if (ground_weapon && modifier) aimed.object = kNoObject;
+    if (ground_weapon && !aimed.is_object() && !actor_object->state.flags.built) return order;
+  }
+  const ClassIndex target_class = aimed.is_object() ? class_of(world, aimed.object) : kNoClass;
 
   std::vector<OrderCandidate> candidates;
   default_command_candidates(*graph, actor_class, target_class, modifier, candidates);
@@ -583,13 +607,17 @@ DefaultOrder resolve_default_order(const World& world, const CommandTable& comma
     const std::string_view sig = def->method.empty() ? def->name : def->method;
     const ClassMethod* method = find_method(*graph, actor_class, sig);
     if (method == nullptr) continue;  // the class binds no script for it at all
+    // A peaceful unit's attack script only approaches a unit. Let building
+    // clicks reach the enter verifier, instead of showing an attack cursor.
+    if (method->vs == "data/subai/peaceful_attack.vs" &&
+        class_is_a(*graph, target_class, graph->find("Building"))) continue;
 
     if (method->verify.empty()) {
       ++order.unverified;
     } else {
       const OrderVerdict verdict =
           verifier == nullptr ? OrderVerdict::unknown
-                              : verifier->verify(method->verify, actor, target);
+                              : verifier->verify(method->verify, actor, aimed);
       if (verdict == OrderVerdict::fail) continue;
       if (verdict == OrderVerdict::unknown) {
         // Taking a later candidate would emit a verb the original might not.
@@ -614,7 +642,8 @@ DefaultOrder resolve_default_order(const World& world, const CommandTable& comma
 // --------------------------------------------------------------------------
 
 std::uint32_t issue_order(World& world, ObjectId actor, const CommandDef& def,
-                          const OrderTarget& target, OrderMode mode, bool user) {
+                          const OrderTarget& target, OrderMode mode, bool user,
+                          std::int32_t player_arg) {
   CommandSystem* system = command_system(world);
   if (system == nullptr) return 0;
   // The per-object issue every order reaches (0x004ef3d0, from the right
@@ -628,7 +657,7 @@ std::uint32_t issue_order(World& world, ObjectId actor, const CommandDef& def,
   const std::uint32_t before = world.command_id_seed();
   const std::size_t issued = system->issue(world, actors, def, target.point, object,
                                            mode == OrderMode::replace, /*modifier=*/false,
-                                           /*player_arg=*/0, user);
+                                           player_arg, user);
   if (issued == 0 || world.command_id_seed() == before) return 0;
   return world.command_id_seed() - 1;
 }
@@ -833,6 +862,7 @@ OrderReport issue_default_order(World& world, const CommandTable& commands,
         report.unknown_commands += order.unknown_commands;
 
         OrderTarget aimed = target;
+        if (order.verb == "attack_ground") aimed.object = kNoObject;
         if (order.def != nullptr && order.def->offset && !aimed_at_object) {
           const Point at = world.resolve_position(actor);
           if (army_of(world, actor) != kNoObject) {
@@ -862,8 +892,10 @@ OrderReport issue_default_order(World& world, const CommandTable& commands,
 
         switch (order.status) {
           case DefaultOrderStatus::resolved:
-            if (issue_order(world, actor, *order.def, aimed, mode, issuer != kNoPlayer) != 0) {
+            if (issue_order(world, actor, *order.def, aimed, mode, issuer != kNoPlayer,
+                            issuer == kNoPlayer ? 0 : issuer) != 0) {
               ++report.issued;
+              report.ground_move |= order.shows_move_feedback(world, target);
             } else {
               ++report.unresolved;
             }

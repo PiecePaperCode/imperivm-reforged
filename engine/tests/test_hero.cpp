@@ -25,6 +25,7 @@
 // five-second cadence and draws from the world RNG, so it is the one thing here
 // that could care how the turn length was negotiated. It must not.
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1846,6 +1847,30 @@ TEST(start_adopts_a_populated_world) {
   CHECK(heroes.attach(world, warrior, hero));
 }
 
+TEST(newly_recruited_hero_has_capacity_before_first_attachment) {
+  ClassGraph graph = fixture_graph();
+  World world;
+  world.set_class_graph(&graph);
+  HeroSystem heroes;
+  REQUIRE(world.add_system(&heroes));
+  world.start();
+
+  const ObjectId hero = world.spawn(NativeClass::hero, nullptr, graph.find("Hero"));
+  const ObjectId warrior = world.spawn(NativeClass::unit, nullptr, graph.find("Warrior"));
+  world.set_owner(hero, 0);
+  world.set_owner(warrior, 0);
+  world.set_health(hero, 1000);
+  world.set_health(warrior, 200);
+
+  CHECK(heroes.max_army(world, warrior) == 0);
+  CHECK(heroes.max_army(world, hero) == 50);
+  CHECK(heroes.army_size(hero) == 0);
+  CHECK(heroes.hero(hero) == nullptr);
+  REQUIRE(heroes.attach(world, warrior, hero));
+  CHECK(heroes.max_army(world, hero) == 50);
+  CHECK(heroes.army_size(hero) == 1);
+}
+
 /// `IncKills` adds, does not clamp, and refuses a dead receiver.
 ///
 /// `gbr.exe` 0x005d7810 is one `add` to the field the serialiser names `kills`,
@@ -2919,6 +2944,26 @@ TEST(hero_find_unit_to_revitalize_minimises_reach_and_parks_the_overtopped) {
   CHECK(b.found("FindUnitToRevitalize", druid) == near_fit);
   (void)blocker(b.mage_class, NativeClass::druid, 1);
   CHECK(b.found("FindUnitToRevitalize", druid) == near_fit);
+}
+
+TEST(imperivm_ii_spellcaster_selects_wounded_allies_and_experience_targets) {
+  CasterBench b;
+  const ObjectId caster = b.spawn(b.caster_class, Point{0, 0}, 1, 100);
+  const ObjectId enemy = b.spawn(b.plain_class, Point{20, 0}, 2, 10);
+  const ObjectId ally = b.spawn(b.plain_class, Point{40, 0}, 1, 100);
+  REQUIRE(b.heroes.set_experience(caster, 100));
+  REQUIRE(b.heroes.set_experience(enemy, 300));
+  REQUIRE(b.heroes.set_experience(ally, 200));
+
+  const auto find = [&](int mode) {
+    return b.found("FindUnit2HTL", caster, {script::Value::integer(mode)});
+  };
+  CHECK(find(1) == ally);
+  CHECK(find(3) == ally);
+  CHECK(find(2) == kNoObject);
+  REQUIRE(b.heroes.set_experience(ally, 40));
+  CHECK(find(2) == ally);
+  CHECK(find(3) == kNoObject);
 }
 
 /// `FindUnitToHeal`'s threshold is the caster's **level** (0x00511e90 reads

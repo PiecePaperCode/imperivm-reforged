@@ -596,6 +596,34 @@ TEST(ui_params_inherit_through_their_own_template_line) {
   CHECK(has(name->style, Style::kAlignLeft));
 }
 
+TEST(ui_legacy_translation_context_comes_from_the_ini_text_source) {
+  constexpr std::string_view menu = R"([MainMenu]
+RectWH = 0, 0, 320, 200
+
+[MainMenu Objects]
+MenuCaption
+
+[MenuCaption]
+Template = menuini/texts.ini, Credits
+)";
+  constexpr std::string_view texts = R"([Credits]
+Type = TextW
+Text = Credits
+)";
+  const FileProvider provider = [&](std::string_view path) -> std::span<const std::byte> {
+    if (path == "data/interface/menu/mainmenu.ini") return as_bytes(menu);
+    if (path == "data/interface/menu/texts.ini") return as_bytes(texts);
+    return {};
+  };
+  const Result<Screen> screen = load_screen("menuini/mainmenu.ini", "MainMenu", provider);
+  REQUIRE(screen.ok());
+
+  CHECK(screen->find("MenuCaption") != nullptr);
+  CHECK(screen->legacy_translation_context("MenuCaption", "Text") ==
+        "MainMenu Params:Credits");
+  CHECK(screen->legacy_translation_context("MenuCaption", "HelpText").empty());
+}
+
 TEST(ui_race_art_parameter_skins_the_same_layout) {
   const Result<Screen> screen = load_screen("gameini/infobar/infobar_rrome.ini", {}, fixtures);
   CHECK(screen.ok());
@@ -980,6 +1008,28 @@ TEST(ui_canvas_clips_to_the_widget_rectangle) {
   CHECK(canvas.at(3, 0).red == 0);
 }
 
+TEST(ui_opaque_map_scaling_blends_pixel_centres_and_keeps_the_edges) {
+  const Image image{2, 2, {0, 0, 0, 255, 255, 0, 0, 255,
+                           0, 255, 0, 255, 255, 255, 0, 255}};
+  Canvas canvas(6, 6);
+  canvas.blit_scaled_opaque(image, {1, 1, 4, 4}, {0, 0, 5, 5});
+  CHECK(canvas.at(1, 1) == (Color{0, 0, 0, 255}));
+  CHECK(canvas.at(2, 3) == (Color{64, 191, 0, 255}));
+  CHECK(canvas.at(4, 4) == (Color{255, 255, 0, 255}));
+  CHECK(canvas.at(5, 4).alpha == 0);
+}
+
+TEST(ui_circle_has_covered_diagonals_smooth_edges_and_clipped_corners) {
+  Canvas canvas(7, 7);
+  canvas.fill_circle(3, 3, 2, {255, 0, 0, 255}, {2, 1, 5, 5});
+  CHECK(canvas.at(3, 3).alpha == 255);
+  CHECK(canvas.at(4, 4).alpha == 255);
+  CHECK(canvas.at(5, 3).alpha > 0);
+  CHECK(canvas.at(5, 3).alpha < 255);
+  CHECK(canvas.at(5, 5).alpha == 0);
+  CHECK(canvas.at(1, 3).alpha == 0);
+}
+
 TEST(ui_text_colour_parses_as_the_files_write_it) {
   CHECK(parse_color("255, 255, 255") == (Color{255, 255, 255, 255}));
   CHECK(parse_color("0,0,255") == (Color{0, 0, 255, 255}));
@@ -994,6 +1044,11 @@ TEST(ui_cp1252_maps_the_high_window_to_unicode) {
   CHECK(cp1252_to_unicode(0x80) == 0x20AC);
   CHECK(cp1252_to_unicode('A') == 'A');
   CHECK(cp1252_to_unicode(0xE9) == 0xE9);
+}
+
+TEST(ui_cp1252_encodes_accented_language_names) {
+  CHECK(cp1252_from_utf8("Español") == std::string("Espa\xF1ol", 7));
+  CHECK(cp1252_from_utf8("Inglés") == std::string("Ingl\xE9s", 6));
 }
 
 // -- the faction table ------------------------------------------------------

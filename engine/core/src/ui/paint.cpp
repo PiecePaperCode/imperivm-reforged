@@ -182,6 +182,77 @@ void Canvas::fill_rect(const Rect& rect, Color color) {
   }
 }
 
+void Canvas::fill_circle(std::int32_t x, std::int32_t y, std::int32_t radius,
+                         Color color, const Rect& clip) {
+  if (radius <= 0) return;
+  const Rect bounds = intersect({x - radius, y - radius, 2 * radius + 1, 2 * radius + 1}, clip);
+  // Four coverage samples per axis, at odd eighths of a pixel from its edges.
+  const int squared_radius = 64 * radius * radius;
+  for (int py = bounds.y; py < bounds.bottom(); ++py) {
+    for (int px = bounds.x; px < bounds.right(); ++px) {
+      int coverage = 0;
+      for (int sy : {-3, -1, 1, 3}) {
+        for (int sx : {-3, -1, 1, 3}) {
+          const int dx = 8 * (px - x) + sx;
+          const int dy = 8 * (py - y) + sy;
+          coverage += (dx * dx + dy * dy <= squared_radius);
+        }
+      }
+      if (coverage == 0) continue;
+      Color ink = color;
+      ink.alpha = static_cast<std::uint8_t>((color.alpha * coverage + 8) / 16);
+      fill_rect({px, py, 1, 1}, ink);
+    }
+  }
+}
+
+void Canvas::blit_scaled_opaque(const Image& image, const Rect& target, const Rect& clip) {
+  if (image.empty() || target.width <= 0 || target.height <= 0) return;
+  if (image.width == static_cast<std::uint32_t>(target.width) &&
+      image.height == static_cast<std::uint32_t>(target.height)) {
+    blit(image, target.x, target.y, clip);
+    return;
+  }
+  const Rect bounds = intersect(intersect(target, clip),
+                                {0, 0, static_cast<int>(width_), static_cast<int>(height_)});
+  if (bounds.width <= 0 || bounds.height <= 0) return;
+
+  struct Sample {
+    std::uint32_t first;
+    std::uint32_t next;
+    std::uint32_t fraction;
+  };
+  // Map pixel centres to the source and clamp the taps at the image edge.
+  const auto sample = [](int at, int size, std::uint32_t source) -> Sample {
+    const auto position = std::clamp((2 * std::int64_t{at} + 1) * source * 128 / size - 128,
+                                     std::int64_t{0}, std::int64_t{source - 1} * 256);
+    const auto first = static_cast<std::uint32_t>(position / 256);
+    return {first, std::min(first + 1, source - 1), static_cast<std::uint32_t>(position % 256)};
+  };
+  std::vector<Sample> columns;
+  columns.reserve(static_cast<std::size_t>(bounds.width));
+  for (int x = bounds.x; x < bounds.right(); ++x) {
+    columns.push_back(sample(x - target.x, target.width, image.width));
+  }
+  for (int y = bounds.y; y < bounds.bottom(); ++y) {
+    const auto rows = sample(y - target.y, target.height, image.height);
+    const auto* top = image.pixel(0, rows.first);
+    const auto* bottom = image.pixel(0, rows.next);
+    auto* dest = rgba_.data() + (static_cast<std::size_t>(y) * width_ + bounds.x) * 4;
+    for (const auto& col : columns) {
+      for (int c = 0; c < 3; ++c) {
+        const auto left = 4 * col.first + c;
+        const auto right = 4 * col.next + c;
+        const auto a = top[left] * (256 - col.fraction) + top[right] * col.fraction;
+        const auto b = bottom[left] * (256 - col.fraction) + bottom[right] * col.fraction;
+        dest[c] = static_cast<std::uint8_t>((a * (256 - rows.fraction) + b * rows.fraction + 32768) >> 16);
+      }
+      dest[3] = 255;
+      dest += 4;
+    }
+  }
+}
+
 std::int32_t Canvas::draw_text(const Font& font, std::string_view text, std::int32_t x,
                                std::int32_t y, Color ink, const Rect& clip) {
   const Rect target = intersect(
@@ -279,7 +350,17 @@ const Image* ResourceCache::image_frame(const ImageRef& ref, std::uint32_t colum
   ImageEntry entry;
   entry.key = key;
   if (whole != nullptr) {
-    entry.image = sub_image(*whole, column, columns, row, rows);
+    // Imperivm II Help uses three 33-pixel states plus a padding column.
+    if (columns == 3 && column < 3 && rows == 1 && row == 0 &&
+        whole->width == 100 && whole->height == 31) {
+      entry.image.width = 33;
+      entry.image.height = 31;
+      entry.image.rgba.resize(33 * 31 * 4);
+      for (unsigned y = 0; y < 31; ++y)
+        std::copy_n(whole->pixel(column * 33, y), 33 * 4, entry.image.pixel(0, y));
+    } else {
+      entry.image = sub_image(*whole, column, columns, row, rows);
+    }
     entry.ok = !entry.image.empty();
   }
   images_.push_back(std::move(entry));
@@ -345,6 +426,47 @@ const Image* current_image(const Widget& widget, ResourceCache& cache,
   return cache.image_frame(widget.image, column, columns, row, rows);
 }
 
+bool is_left_anchored_hud_background(const Widget& widget, const Rect& rect) noexcept {
+  return (iequal(widget.name, "Background") || iequal(widget.name, "BackgroundEmpty")) &&
+         widget.design.x == 0 && rect.x == 0 && widget.halign.before == 0;
+}
+
+void draw_hud_background(Canvas& canvas, const Image& image, const Rect& rect,
+                         const Rect& screen) {
+  const std::int32_t image_width = static_cast<std::int32_t>(image.width);
+  const std::int32_t image_height = static_cast<std::int32_t>(image.height);
+  if (image_width <= 0 || image_height <= 0 || rect.height <= 0 || rect.x >= screen.right()) return;
+
+  const std::int32_t width = screen.right() - rect.x;
+  const Rect clip = intersect(Rect{rect.x, rect.y, width, rect.height}, screen);
+  if (width <= image_width) {
+    canvas.blit(image, rect.x, rect.y, clip);
+    return;
+  }
+
+  // The top bar has corner trim baked into the bitmap. Insert the extra
+  // texture before that trim so the right edge still appears only once.
+  const std::int32_t trim = std::min(16, image_width / 4);
+  const std::int32_t body = image_width - trim;
+  const std::int32_t height = std::min(image_height, rect.height);
+  canvas.blit_region(image, Rect{0, 0, body, height}, rect.x, rect.y, clip);
+
+  // Sample the right half, away from the fixed portrait and stat ornaments.
+  // Walk back and forward through the texture at native pixel size. Each
+  // pass starts and ends beside the trim, including a partial final pass.
+  const std::int32_t pass_width = std::max(2, body);
+  const std::int32_t right = screen.right() - trim;
+  for (std::int32_t x = rect.x + body; x < right;) {
+    const std::int32_t count = std::min(pass_width, right - x);
+    for (std::int32_t i = 0; i < count; ++i) {
+      const std::int32_t offset = std::min(i, count - 1 - i);
+      canvas.blit_region(image, Rect{body - 1 - offset, 0, 1, height}, x + i, rect.y, clip);
+    }
+    x += count;
+  }
+  canvas.blit_region(image, Rect{body, 0, trim, height}, right, rect.y, clip);
+}
+
 /// A bitmap by virtual path: a class icon, an item image, a skill icon.
 ///
 /// These are named without a colour-key probe -- the class XML's `icon=`
@@ -378,9 +500,8 @@ const Image* icon_image(ResourceCache& cache, const std::string& path) {
 /// zero and empty health the last one. Sampled the other way round, a full
 /// bar is red -- which is how it was drawn for as long as nothing put a
 /// selection in the bar.
-Color ramp_color(ResourceCache& cache, const ImageRef& gradient, std::int32_t percent) {
+Color ramp_color(const Image* ramp, std::int32_t percent) {
   Color bar{64, 200, 64, 255};
-  const Image* ramp = cache.image(gradient);
   if (ramp != nullptr && !ramp->empty()) {
     const std::int32_t width = static_cast<std::int32_t>(ramp->width);
     const std::int32_t missing = 100 - std::clamp<std::int32_t>(percent, 0, 100);
@@ -417,12 +538,16 @@ StripGeometry strip_geometry(const Widget& widget, const Rect& rect, std::size_t
   (void)widget.attribute_int("IconHeight", out.icon_height);
   (void)widget.attribute_int("MinIconSpace", min_space);
   (void)widget.attribute_int("MaxIconSpace", max_space);
-  out.reverse = widget.reverse_draw;
+  out.reverse = widget.kind != WidgetType::kBuildingQueue && widget.reverse_draw;
   out.space = max_space;
   const std::int32_t total = static_cast<std::int32_t>(cells);
   if (total > 1 && out.icon_width > 0) {
     const std::int32_t fitting = (rect.width - total * out.icon_width) / (total - 1);
     out.space = std::clamp(fitting, min_space, max_space);
+    if ((widget.kind == WidgetType::kUIHolder || widget.kind == WidgetType::kBuildingQueue) &&
+        fitting < out.space) {
+      out.space = std::max(fitting, 1 - out.icon_width);
+    }
   }
   return out;
 }
@@ -472,7 +597,10 @@ std::size_t draw_strip(Canvas& canvas, ResourceCache& cache, const Widget& widge
   const std::int32_t icon_width = geometry.icon_width;
   const std::int32_t icon_height = geometry.icon_height;
 
-  const ImageRef gradient = widget.attribute_image("GradientImage");
+  const Image* ramp = cache.image(widget.attribute_image("GradientImage"));
+  const std::int32_t ramp_height = ramp != nullptr && !ramp->empty()
+                                      ? static_cast<std::int32_t>(ramp->height) : 5;
+  const std::int32_t bar_height = std::min(icon_height - bar_y, ramp_height);
   const Image* back = cache.image(widget.attribute_image("BackImage"));
   const Image* glow = cache.image(widget.attribute_image("BackGlowImage"));
   const Image* frame_normal = cache.image(widget.attribute_image("NoSelFrameImage"));
@@ -481,10 +609,16 @@ std::size_t draw_strip(Canvas& canvas, ResourceCache& cache, const Widget& widge
   const Image* frame_wait = cache.image(widget.attribute_image("WaitFrameImage"));
   const Image* frame_only = cache.image(widget.attribute_image("Frame"));
 
+  Image backdrop;
+  std::optional<Color> backdrop_colour;
   std::size_t drawn = 0;
-  for (std::size_t i = 0; i < cells.size(); ++i) {
+  for (std::size_t n = 0; n < cells.size(); ++n) {
+    const std::size_t i = widget.kind == WidgetType::kBuildingQueue ? cells.size() - 1 - n : n;
     const Rect cell_rect = strip_slot_rect(geometry, rect, first + i);
-    if (cell_rect.width <= 0) break;
+    if (cell_rect.width <= 0) {
+      if (widget.kind == WidgetType::kBuildingQueue) continue;
+      break;
+    }
     const std::int32_t x = cell_rect.x;
     const std::int32_t y = cell_rect.y;
     const StripCell& cell = cells[i];
@@ -493,6 +627,29 @@ std::size_t draw_strip(Canvas& canvas, ResourceCache& cache, const Widget& widge
       canvas.blit(*glow, x, y, clip);
     } else if (back != nullptr) {
       canvas.blit(*back, x, y, clip);
+    }
+    auto team = cell.owner_colour;
+    if (!team && widget.kind == WidgetType::kBuildingQueue) team = Color{};
+    if (team && icon_width > 4 && icon_height > 4) {
+      if (team != backdrop_colour) {
+        backdrop_colour = team;
+        backdrop.width = icon_width - 4;
+        backdrop.height = icon_height - 4;
+        backdrop.rgba.clear();
+        backdrop.rgba.reserve(static_cast<std::size_t>(backdrop.width) * backdrop.height * 4);
+        for (unsigned row = 0; row < backdrop.height; ++row) {
+          for (unsigned col = 0; col < backdrop.width; ++col) {
+            const double dx = (2.0 * col + 1) / backdrop.width - 1;  // imperivm: allow-float: cosmetic portrait shading only
+            const double dy = (2.0 * row + 1) / backdrop.height - 1;  // imperivm: allow-float: cosmetic portrait shading only
+            const double light = 0.76 - 0.15 * (dx * dx + dy * dy);  // imperivm: allow-float: cosmetic portrait shading only
+            for (auto channel : {team->red, team->green, team->blue}) {
+              backdrop.rgba.push_back(static_cast<std::uint8_t>(channel * light));
+            }
+            backdrop.rgba.push_back(255);
+          }
+        }
+      }
+      canvas.blit(backdrop, x + 2, y + 2, clip);
     }
     if (const Image* icon = icon_image(cache, cell.icon)) {
       blit_centred(canvas, *icon, x, icon_width, y + icon_y, clip);
@@ -509,11 +666,15 @@ std::size_t draw_strip(Canvas& canvas, ResourceCache& cache, const Widget& widge
       const std::int32_t width = font->measure(cell.number);
       canvas.draw_text(*font, cell.number, x + (icon_width - width) / 2, y + number_y, ink, clip);
     }
-    if (cell.health >= 0 && bar_y >= 0 && bar_width > 0) {
-      const std::int32_t height = std::max(1, icon_height - bar_y);
+    if (widget.kind == WidgetType::kBuildingQueue && cell.health >= 0) {
+      const std::int32_t width = std::max(0, icon_width - 4);
+      const std::int32_t filled = width * std::clamp<std::int32_t>(cell.health, 0, 100) / 100;
+      canvas.fill_rect(intersect(Rect{x + 2, y, width, 3}, clip), Color{190, 0, 0, 255});
+      canvas.fill_rect(intersect(Rect{x + 2, y, filled, 3}, clip), Color{0, 255, 0, 255});
+    } else if (cell.health >= 0 && bar_y >= 0 && bar_width > 0 && bar_height > 0) {
       const std::int32_t filled = bar_width * std::clamp<std::int32_t>(cell.health, 0, 100) / 100;
-      canvas.fill_rect(intersect(Rect{x + (icon_width - bar_width) / 2, y + bar_y, filled, height}, clip),
-                       ramp_color(cache, gradient, cell.health));
+      canvas.fill_rect(intersect(Rect{x + (icon_width - bar_width) / 2, y + bar_y, filled, bar_height}, clip),
+                       ramp_color(ramp, cell.health));
     }
     ++drawn;
   }
@@ -614,6 +775,9 @@ const Slot* slot_of(const Widget& widget, const BarContent& content) {
 
 namespace {
 
+void draw_frame(Canvas& canvas, const Image& image, const Widget& widget, const Rect& rect,
+                const Rect& clip);
+
 /// Visit every cell a visible strip draws in `layout`, as `paint_screen`
 /// draws them: `visit(strip, index, rect)` with `strip` the strip whose cell
 /// it is -- a `Combiner`'s cells are its two strips' -- until it returns true.
@@ -670,9 +834,10 @@ StripCellHit strip_cell_at(const Layout& layout, const BarContent& content, std:
   StripCellHit hit;
   (void)for_each_strip_cell(layout, content, [&](const Widget& strip, std::size_t index, const Rect& cell) {
     if (x < cell.x || x >= cell.right() || y < cell.y || y >= cell.bottom()) return false;
+    if (strip.kind == WidgetType::kBuildingQueue && hit.strip == &strip) return false;
     hit.strip = &strip;
     hit.index = static_cast<std::int32_t>(index);
-    return true;
+    return false;
   });
   return hit;
 }
@@ -698,8 +863,7 @@ void paint_screen(Canvas& canvas, const Layout& layout, ResourceCache& cache,
     if (has(widget.style, Style::kHidden)) continue;
     if (!widget.visible_for(content.tags, content.tab)) continue;
 
-    // A widget clips to its own rectangle. The bars rely on it: every skin's
-    // `Background` is a 2048-wide bitmap in a rectangle the width of the screen.
+    // Widgets clip to their own rectangles. HUD backgrounds fill the viewport.
     const Rect clip = intersect(placed.rect, screen);
     if (clip.width <= 0 || clip.height <= 0) continue;
 
@@ -726,15 +890,30 @@ void paint_screen(Canvas& canvas, const Layout& layout, ResourceCache& cache,
         break;
       }
       case WidgetType::kSelectionHealth: {
-        if (content.health >= 0) {
+        std::int32_t army = 0;
+        (void)widget.attribute_int("ArmyHealthBar", army);
+        const auto health = army != 0 ? content.army_health : content.health;
+        if (health >= 0) {
           // The gradient bitmap is a ramp sampled by health; see `ramp_color`.
           // Without one the bar still reads, so a missing file degrades to a
           // flat fill rather than to nothing.
           const std::int32_t filled =
-              placed.rect.width * std::min<std::int32_t>(content.health, 100) / 100;
+              placed.rect.width * std::min<std::int32_t>(health, 100) / 100;
           canvas.fill_rect(Rect{placed.rect.x, placed.rect.y, filled, placed.rect.height},
-                           ramp_color(cache, widget.attribute_image("GradientImage"), content.health));
+                           ramp_color(cache.image(widget.attribute_image("GradientImage")), health));
         }
+        break;
+      }
+      case WidgetType::kSelectionHealthText: {
+        if (font == nullptr || content.max_health <= 0 || !content.show_health_text) break;
+        const std::string text = std::to_string(content.current_health) + "/" +
+                                 std::to_string(content.max_health);
+        const std::int32_t remaining = placed.rect.width - font->measure(text);
+        std::int32_t x = placed.rect.x;
+        if (has(widget.style, Style::kAlignCenter)) x += remaining / 2;
+        if (has(widget.style, Style::kAlignRight)) x += remaining;
+        const std::int32_t y = placed.rect.y + (placed.rect.height - font->height()) / 2;
+        canvas.draw_text(*font, text, x, y, ink, clip);
         break;
       }
       case WidgetType::kInfobarIcon: {
@@ -794,13 +973,31 @@ void paint_screen(Canvas& canvas, const Layout& layout, ResourceCache& cache,
       case WidgetType::kUnitSpecials:
         draw_specials(canvas, cache, widget, placed.rect, clip, content.specials, font, ink);
         break;
+      case WidgetType::kFrame: {
+        if (const Image* image = current_image(widget, cache, content)) {
+          // The legacy command bar is declared as a frame whose middle is
+          // only about 64 pixels wide, even though its bitmap is much wider.
+          if (is_left_anchored_hud_background(widget, placed.rect)) {
+            draw_hud_background(canvas, *image, placed.rect, screen);
+          } else {
+            draw_frame(canvas, *image, widget, placed.rect, clip);
+          }
+        }
+        break;
+      }
       case WidgetType::kButton:
       case WidgetType::kIcon:
       case WidgetType::kSwitch:
       case WidgetType::kUnknown:
       default: {
         const Image* image = current_image(widget, cache, content);
-        if (image != nullptr) canvas.blit(*image, placed.rect.x, placed.rect.y, clip);
+        if (image != nullptr) {
+          if (is_left_anchored_hud_background(widget, placed.rect)) {
+            draw_hud_background(canvas, *image, placed.rect, screen);
+          } else {
+            canvas.blit(*image, placed.rect.x, placed.rect.y, clip);
+          }
+        }
         if (font != nullptr && !widget.text.empty()) {
           const std::int32_t baseline = placed.rect.y + (placed.rect.height - font->height()) / 2;
           canvas.draw_text(*font, content.text_of(widget.text), placed.rect.x, baseline, ink, clip);
@@ -1111,6 +1308,9 @@ void draw_list(Canvas& canvas, ResourceCache& cache, const Widget& widget, const
   Color selected_back = parse_color(widget.attribute("SelectedBkColor"), Color{0, 0, 0, 0});
   std::int32_t icon_offset = 0;
   const bool with_icons = !state->icons.empty();
+  const bool tree = state->item_depths.size() == state->items.size();
+  const Color tree_line{93, 82, 57, 255};
+  const Color tree_box{224, 209, 166, 255};
   if (with_icons) {
     (void)widget.attribute_int("IconOffs", icon_offset);
     selected_back = Color{0, 0, 0, 0};
@@ -1125,7 +1325,49 @@ void draw_list(Canvas& canvas, ResourceCache& cache, const Widget& widget, const
     if (selected && selected_back.alpha != 0) {
       canvas.fill_rect(intersect(row, inner), selected_back);
     }
-    const std::int32_t text_offset = item_text_offset(cache, widget, *state, i);
+    std::int32_t text_offset = item_text_offset(cache, widget, *state, i);
+    if (tree) {
+      const auto depth = static_cast<std::int32_t>(state->item_depths[i]);
+      const std::uint8_t flags = i < state->item_tree_flags.size() ? state->item_tree_flags[i] : 0;
+      const std::uint32_t ancestors = i < state->item_tree_ancestor_lines.size()
+                                          ? state->item_tree_ancestor_lines[i]
+                                          : 0;
+      text_offset += (depth + 1) * 16;
+      const std::int32_t center_y = y + height / 2;
+      for (std::int32_t ancestor = 0; ancestor < depth && ancestor < 32; ++ancestor) {
+        if ((ancestors & (std::uint32_t{1} << ancestor)) == 0) continue;
+        const std::int32_t line_x = rect.x + ancestor * 16 + 8;
+        canvas.fill_rect(intersect(Rect{line_x, y, 1, height}, inner), tree_line);
+      }
+      if (depth > 0) {
+        const std::int32_t parent_x = rect.x + (depth - 1) * 16 + 8;
+        const std::int32_t node_left = rect.x + depth * 16 + 3;
+        canvas.fill_rect(intersect(Rect{parent_x, center_y, node_left - parent_x, 1}, inner), tree_line);
+        if ((flags & WidgetState::kItemTreePreviousSibling) != 0) {
+          canvas.fill_rect(intersect(Rect{node_left + 4, y, 1, center_y - y + 1}, inner), tree_line);
+        }
+        if ((flags & WidgetState::kItemTreeNextSibling) != 0) {
+          canvas.fill_rect(intersect(Rect{node_left + 4, center_y, 1, row.bottom() - center_y}, inner), tree_line);
+        }
+      }
+      if ((flags & (WidgetState::kItemTreeBranch | WidgetState::kItemTreeExpanded)) ==
+          (WidgetState::kItemTreeBranch | WidgetState::kItemTreeExpanded)) {
+        const std::int32_t child_x = rect.x + (depth + 1) * 16 + 8;
+        canvas.fill_rect(intersect(Rect{child_x, center_y, 1, row.bottom() - center_y}, inner), tree_line);
+      }
+      if ((flags & WidgetState::kItemTreeBranch) != 0) {
+        const Rect box{rect.x + depth * 16 + 3, center_y - 4, 9, 9};
+        canvas.fill_rect(intersect(box, inner), tree_box);
+        canvas.fill_rect(intersect(Rect{box.x, box.y, box.width, 1}, inner), tree_line);
+        canvas.fill_rect(intersect(Rect{box.x, box.bottom() - 1, box.width, 1}, inner), tree_line);
+        canvas.fill_rect(intersect(Rect{box.x, box.y, 1, box.height}, inner), tree_line);
+        canvas.fill_rect(intersect(Rect{box.right() - 1, box.y, 1, box.height}, inner), tree_line);
+        canvas.fill_rect(intersect(Rect{box.x + 2, center_y, 5, 1}, inner), tree_line);
+        if ((flags & WidgetState::kItemTreeExpanded) == 0) {
+          canvas.fill_rect(intersect(Rect{box.x + 4, box.y + 2, 1, 5}, inner), tree_line);
+        }
+      }
+    }
     const std::int32_t text_width = rect.width - text_offset - 2;
     if (with_icons && i < state->icons.size()) {
       if (const Image* icon = icon_image(cache, state->icons[i])) {
@@ -1226,7 +1468,9 @@ void draw_combobox(Canvas& canvas, ResourceCache& cache, const Widget& widget, c
     canvas.fill_rect(intersect(Rect{r.right() - 1, r.y, 1, r.height}, clip), line);
   };
   outline(box);
-  const Image* arrow = cache.image_frame(widget.attribute_image("ButtonImage"), 0, 3, 0, 1);
+  const bool fixed_field = state != nullptr && state->disabled &&
+                           (widget.name.starts_with("PlayerAIRace_P") || widget.name.starts_with("PlayerName_P"));
+  const Image* arrow = fixed_field ? nullptr : cache.image_frame(widget.attribute_image("ButtonImage"), 0, 3, 0, 1);
   std::int32_t arrow_width = 0;
   if (arrow != nullptr) {
     arrow_width = static_cast<std::int32_t>(arrow->width);
@@ -1282,6 +1526,9 @@ void draw_menu_back(Canvas& canvas, ResourceCache& cache, const Widget& widget, 
   const Rect grown{rect.x + left, rect.y + top, rect.width - left + right, rect.height - top + bottom};
   const Rect grown_clip = intersect(grown, Rect{0, 0, static_cast<std::int32_t>(canvas.width()),
                                                  static_cast<std::int32_t>(canvas.height())});
+  // Shade the panel like DarkFrame. Only the ornamental frame extends
+  // beyond the panel by the template offsets.
+  canvas.fill_rect(intersect(rect, clip), Color{0, 0, 0, 128});
   if (const Image* frame = cache.image(widget.image)) draw_frame(canvas, *frame, widget, grown, grown_clip);
   std::string_view title = widget.text;
   const bool declared = state == nullptr || !state->has_text;
@@ -1643,8 +1890,12 @@ void paint_dialog(Canvas& canvas, const Layout& layout, ResourceCache& cache,
         }
         const Image* image = dialog_image(widget, cache, control, state != nullptr ? state->row : -1);
         if (image != nullptr) {
-          const std::int32_t x = rect.x + (rect.width - static_cast<std::int32_t>(image->width)) / 2;
-          const std::int32_t y = rect.y + (rect.height - static_cast<std::int32_t>(image->height)) / 2;
+          const bool left = has(widget.style, Style::kTristate) && has(widget.style, Style::kAlignLeft);
+          const std::int32_t x = left ? rect.x :
+                                 rect.x + (rect.width - static_cast<std::int32_t>(image->width)) / 2;
+          const std::int32_t y = has(widget.style, Style::kAlignBottom)
+                                     ? rect.bottom() - static_cast<std::int32_t>(image->height)
+                                     : rect.y + (rect.height - static_cast<std::int32_t>(image->height)) / 2;
           canvas.blit(*image, x, y, clip);
         }
         if (font != nullptr && !text.empty()) {

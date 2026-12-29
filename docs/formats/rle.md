@@ -102,6 +102,35 @@ entries in the retail data, and all 45 exceptions are in the one corrupt file no
 Only 8-bit images carry a palette. `image_class` 2 always stores exactly 256 entries;
 `image_class` 1 stores between 1 and 256; classes 0, 4 and 5 store `palette_len == 0`.
 
+### Selected gates
+
+Imperivm II reads `[GamePlay] BuildingSelBright` at `0x004f830e` and
+adds effect 1 to the visual. The palette operation at `0x00473980` raises
+each five-bit channel `c` by `floor(floor((31 - c) * 40 / 100) * brightness / 8)`.
+The installed value is 4. Reforged applies this to the selected gate after
+the player colour ramp, leaving coverage and shadow masks unchanged.
+
+### Veteran palettes
+
+The game's sprite refresh passes the stored effective level to a palette effect
+for living non-hero units in the Military class lineage (II at `0x004f7cd2`,
+III at `0x005a82e0`). The effect follows team-color substitution and applies
+to RGB555 palette entries with lightness above 8 and RGB distance below 2 from
+that gray value. Lightness weights for red, green, and blue are 0.212, 0.715,
+and 0.0721. The integer comparison used here agrees with the original
+floating-point comparison across the 32,768 possible RGB555 colors.
+
+Levels 6, 12, and 18 select the silver, bronze, and gold variants. The channel
+multipliers below have a denominator of 256. Channels round down and saturate
+at 31. II's palette selector is at `0x00474460` and III's is at
+`0x00619e40`.
+
+| Effective level | Red | Green | Blue in II | Blue in III |
+| --- | ---: | ---: | ---: | ---: |
+| 6–11 | 360 | 380 | 400 | 400 |
+| 12–17 | 320 | 240 | 160 | 170 |
+| 18 and above | 340 | 300 | 160 | 140 |
+
 ### 15-bit lookup table
 
 `image_class` 2 files end with a further 512 bytes: 256 `u16` entries holding the palette
@@ -206,27 +235,17 @@ Every frame of a given file has the same `pixel_format`.
 ### `drawmode="player_color"` — class 2
 
 The 256-entry palette of a class 2 image is not 256 independent colours. **Entries 0..63 are
-a byte-identical copy of entries 64..127.** This holds for all 1,668 class 2 files and for no
-class 1 file.
+a byte-identical copy of entries 64..127 in the shipped files. For an owned sprite the
+renderer replaces these 64 placeholder values with a palette generated from the owner's
+RGB555 color. Pixels in slots 64..255 use the normal image palette.
 
-Slots 0..63 are the team-colour block. Pixels whose index falls below 64 are the parts of the
-sprite that belong to the owning player — a tunic, a sash, a banner — and the shipped copy of
-64..127 is only a neutral default so the sprite still reads correctly untinted. At runtime the
-engine substitutes a 64-entry ramp for the owning player, which is exactly why the shipped
-15-bit lookup table leaves its first 64 slots blank.
-
-Decoding is therefore: build the palette, optionally overwrite entries 0..63 with the player's
-ramp, then index it normally. Substituting a red ramp and a blue ramp into
-`UNITS\BBOWMAN\ATTACK.RLE.MMP` recolours precisely the archer's sash and belt and nothing
-else, which is the expected result.
-
-The 64 slots are *not* a sorted gradient. Across 1,568 unit and building images, only 51% of
-adjacent slot pairs increase in luminance — indistinguishable from random, so the slots are
-in whatever order the quantiser produced. A correct tint therefore has to map slot to colour
-using the shipped neutral colours as the reference, not by laying a generated dark-to-light
-ramp over indices 0..63. The per-player ramps are not stored in any `.rle.mmp`; they live
-elsewhere (the executable mentions a `PlayerColors` key). Sourcing them is out of scope for
-this document.
+Imperivm II constructs the player palette at `0x46bf90` and installs it in the
+sprite lookup table at `0x473fba`. The high three bits of a slot select value and
+the low three bits select saturation. Each selects one of eight multipliers,
+`(256 + floor(3744 * level / 7)) / 4096`, applied to the team's HSV coordinates.
+Hue stays fixed, and the output is quantized to RGB555. The palette bytes in
+slots 0..63 do not carry this shading. Using their brightness can show blotches
+on sails or clothing even when all their pixels are opaque.
 
 ### `drawmode="shadow"` — class 4
 
@@ -381,9 +400,6 @@ The largest single frame is 1939x1427, `BUILDINGS\MUTABLESTRONGHOLD\LAYER1.RLE.M
 
 ## What is still unknown
 
-- **The player-colour ramps.** The format proves that palette slots 0..63 are the remappable
-  block, but the 64-entry ramp for each player is not in these files. It has to come from the
-  balance data or the executable.
 - **Blend modes.** Nothing in the sprite format says how a class is composited. `clouds`
   looking additive and `shadow` looking like a darkening pass are inferences from the decoded
   pixels and from the `drawmode` names, not facts read out of the bytes.

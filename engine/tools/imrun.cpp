@@ -852,7 +852,8 @@ int main(int argc, char** argv) {
                                          run.world().time());
         }
       }
-      std::printf("  place turn %llu: %u at (%d,%d)%s\n", turn, goto_id, place_x, place_y,
+      std::printf("  place turn %llu: %u at (%d,%d)%s\n",
+                  static_cast<unsigned long long>(turn), goto_id, place_x, place_y,
                   placed ? "" : " refused");
     }
     if (goto_wanted && turn == goto_turn) {
@@ -880,8 +881,8 @@ int main(int argc, char** argv) {
         made = sim::issue_default_order(run.world(), *table, actors, target, sim::OrderMode::replace,
                                         false, actor->state.owner, &verifier);
       }
-      std::printf("  goto turn %llu: %u to (%d,%d), %zu issued\n", turn, goto_id, goto_x, goto_y,
-                  made.issued);
+      std::printf("  goto turn %llu: %u to (%d,%d), %zu issued\n",
+                  static_cast<unsigned long long>(turn), goto_id, goto_x, goto_y, made.issued);
       // The order's route is printed whatever it crosses: a route that
       // crosses no gate after one that crossed none before is still the
       // answer to this order, and a reader waits for it.

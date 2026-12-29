@@ -69,7 +69,7 @@ namespace imperivm::core::sim {
 /// in the lobby's roster and choice and in the link datagram. 7: a late
 /// joiner (`sim/netjoin.hpp`) -- the join header, chunk and acknowledgement,
 /// and the link datagram's admissions and stint-tagged departures.
-inline constexpr std::uint32_t kNetProtocol = 7;
+inline constexpr std::uint32_t kNetProtocol = 8;
 
 /// How many of the lobby's last lines a roster carries: enough for the
 /// screen's log, and small enough to keep a roster one datagram.
@@ -97,13 +97,15 @@ struct SeatRow {
   std::string name;
   /// `kNoRace` (-1) for Random, else 0..7.
   std::int32_t race = -1;
-  /// A computer's strength, 0..2.
+  /// Difficulty: 0..2 is the script AI and 3..5 is Reforged easy..hard.
   std::uint8_t difficulty = 1;
   /// 0 none, 1..4.
   std::uint8_t team = 0;
   /// 0 none, 1 wealth, 2 riches, 3 hero.
   std::uint8_t bonus = 0;
   bool ready = false;
+  std::uint16_t colour = 0xffff;
+  bool fixed_race = false;
 };
 
 /// The settings screen's rules, as the skirmish setup keeps them.
@@ -164,6 +166,7 @@ struct Choice {
   std::uint8_t team = 0;
   std::uint8_t bonus = 0;
   bool ready = false;
+  std::uint16_t colour = 0xffff;
   /// Lines this joiner said that the host has not yet shown it heard, oldest
   /// first. Their speaker is whoever sent the choice, whatever they say.
   std::vector<ChatLine> chat;

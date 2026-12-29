@@ -1,11 +1,10 @@
-// The strips: `UIHolder`, `UIInventory`, `Combiner`, `HeroSkills`,
-// `UnitSpecials` and the portrait, composited from `BarContent` over
-// synthetic art -- 2 x 2 bitmaps in memory, one colour each, so that a pixel
-// says which bitmap landed where. The geometry keys are the Roman info
-// bar's; the paths and art are not the game's.
+// The header, footer and selection strips, composited from `BarContent` over
+// synthetic art -- tiny bitmaps in memory, one colour per part, so that a
+// pixel says which bitmap landed where. The paths and art are not the game's.
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
@@ -57,11 +56,47 @@ std::string bmp4(std::uint16_t a, std::uint16_t b, std::uint16_t c, std::uint16_
 /// One colour throughout.
 std::string solid_bmp(std::uint16_t colour) { return bmp4(colour, colour, colour, colour); }
 
+/// A two-row 16-bit BMP with one colour per column.
+std::string bmp_columns(std::initializer_list<std::uint16_t> colours) {
+  const std::size_t stride = (colours.size() * 2 + 3) & ~std::size_t{3};
+  std::string out(54 + stride * 2, '\0');
+  auto put16 = [&](std::size_t at, std::uint16_t v) {
+    out[at] = static_cast<char>(v & 0xFF);
+    out[at + 1] = static_cast<char>(v >> 8);
+  };
+  auto put32 = [&](std::size_t at, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) out[at + i] = static_cast<char>((v >> (8 * i)) & 0xFF);
+  };
+  out[0] = 'B';
+  out[1] = 'M';
+  put32(2, static_cast<std::uint32_t>(out.size()));
+  put32(10, 54);
+  put32(14, 40);
+  put32(18, static_cast<std::uint32_t>(colours.size()));
+  put32(22, 2);
+  put16(26, 1);
+  put16(28, 16);
+  put32(30, 0);
+  for (std::size_t row = 0; row < 2; ++row) {
+    std::size_t at = 54 + row * stride;
+    for (const auto colour : colours) {
+      put16(at, colour);
+      at += 2;
+    }
+  }
+  return out;
+}
+
 constexpr std::uint16_t kRed = 0x7C00;
 constexpr std::uint16_t kGreen = 0x03E0;   // the interface's key colour
 constexpr std::uint16_t kBlue = 0x001F;
 constexpr std::uint16_t kWhite = 0x7FFF;
 constexpr std::uint16_t kYellow = 0x7FE0;
+const std::string kHudBackground =
+    bmp_columns({kRed, kBlue, kRed, kYellow, kGreen, kWhite, kRed, kBlue});
+const std::string kHudEmptyBackground =
+    bmp_columns({kGreen, kYellow, kGreen, kBlue, kWhite, kRed, kGreen, kYellow});
+const std::string kHudFooter = bmp_columns({kRed, kGreen, kBlue});
 
 // The frames are keyed at (0, 0), as the shipped ones are at (20, 20): the
 // keyed pixel is the interface's green and the rest is the frame's colour,
@@ -85,6 +120,7 @@ RectWH = 0, 0, 1024, 80
 [Strips Objects]
 Thumbnail
 Holder
+TopHealthHolder
 Inventory
 Comb
 Skills
@@ -112,6 +148,18 @@ NoSelFrameImage = art/frame.bmp, 0, 0
 SelFrameImage = art/selected.bmp, 0, 0
 TrainFrameImage = art/train.bmp, 0, 0
 WaitFrameImage = art/frame.bmp, 0, 0
+holder
+
+[TopHealthHolder]
+Type = UIHolder
+Style = TRANSPARENT
+RectWH = 100, 20, 200, 10
+IconWidth = 10
+IconHeight = 10
+IconYPosition = 4
+HealthBarYPosition = 0
+HealthWidth = 6
+GradientImage = art/ramp.bmp
 holder
 
 [Inventory]
@@ -180,8 +228,73 @@ SwitchToTab = 0
 hero
 )";
 
+constexpr std::string_view kHudScreen = R"([HUD]
+RectWH = 0, 0, 4, 2
+
+[HUD Objects]
+Background
+BackgroundEmpty
+Footer
+
+[Background]
+Type = Button
+ImageType = AAAAA
+Image = art/background.bmp
+RectWH = 0, 0, 4, 2
+HAlign = 0, 0, 1
+VAlign = 0, 0, 1
+Style = INACTIVE, TRANSPARENT
+
+[BackgroundEmpty]
+Type = Icon
+Image = art/empty.bmp
+RectWH = 0, 0, 4, 2
+HAlign = 0, 0, 1
+VAlign = 0, 0, 1
+Style = INACTIVE, TRANSPARENT
+empty
+
+[Footer]
+Type = Frame
+Image = art/footer.bmp
+RectWH = 0, 1, 4, 1
+HAlign = 0, 1, 0
+Dividers = 1, 1, 0, 2
+Style = INACTIVE, TRANSPARENT
+)";
+
+constexpr std::string_view kCmdHudScreen = R"([CommandBar]
+RectWH = 0, 0, 4, 1
+
+[CommandBar Objects]
+Background
+
+[Background]
+Type = Frame
+Image = art/background.bmp
+RectWH = 0, 0, 4, 1
+HAlign = 0, 1, 0
+Dividers = 1, 1, 0, 2
+Style = INACTIVE, TRANSPARENT
+)";
+
+constexpr std::string_view kAlignedArtScreen = R"([AlignedArt]
+RectWH = 0, 0, 4, 6
+
+[AlignedArt Objects]
+Art
+
+[Art]
+Type = Icon
+Image = art/portrait.bmp
+RectWH = 0, 0, 4, 6
+)";
+
 std::span<const std::byte> provider(std::string_view path) {
   if (path == "data/interface/strips.ini") return as_bytes(kScreen);
+  if (path == "data/interface/hud.ini") return as_bytes(kHudScreen);
+  if (path == "data/interface/commandbar.ini") return as_bytes(kCmdHudScreen);
+  if (path == "data/interface/aligned-art.ini") return as_bytes(kAlignedArtScreen);
   if (path == "art/frame.bmp") return as_bytes(kFrameNormal);
   if (path == "art/selected.bmp") return as_bytes(kFrameSelected);
   if (path == "art/train.bmp") return as_bytes(kFrameTrain);
@@ -192,6 +305,9 @@ std::span<const std::byte> provider(std::string_view path) {
   if (path == "art/glow.bmp") return as_bytes(kGlow);
   if (path == "art/plus.bmp") return as_bytes(kPlus);
   if (path == "art/switch.bmp") return as_bytes(kSwitch);
+  if (path == "art/background.bmp") return as_bytes(kHudBackground);
+  if (path == "art/empty.bmp") return as_bytes(kHudEmptyBackground);
+  if (path == "art/footer.bmp") return as_bytes(kHudFooter);
   return {};
 }
 
@@ -217,7 +333,108 @@ struct Painted {
   }
 };
 
+struct PaintedHud {
+  Canvas canvas{4, 2};
+  ResourceCache cache{provider};
+  Result<Screen> screen = load_screen("data/interface/hud.ini", {}, provider);
+
+  bool paint(const BarContent& content, std::int32_t width, std::int32_t height) {
+    if (!screen.ok()) return false;
+    canvas.resize(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+    const Layout layout = layout_screen(*screen, width, height);
+    canvas.clear();
+    paint_screen(canvas, layout, cache, content);
+    return true;
+  }
+  [[nodiscard]] bool is(std::int32_t x, std::int32_t y, std::uint8_t r, std::uint8_t g,
+                        std::uint8_t b) const {
+    const Color c = canvas.at(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y));
+    return c.red == r && c.green == g && c.blue == b && c.alpha == 255;
+  }
+  [[nodiscard]] bool blank(std::int32_t x, std::int32_t y) const {
+    return canvas.at(static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y)).alpha == 0;
+  }
+};
+
 }  // namespace
+
+TEST(ui_button_art_can_align_to_the_bottom_of_its_hit_rectangle) {
+  auto screen = load_screen("data/interface/aligned-art.ini", {}, provider);
+  REQUIRE(screen.ok());
+  REQUIRE(screen->widgets.size() == 1);
+  screen->widgets.front().style |= Style::kAlignBottom;
+
+  Canvas canvas{4, 6};
+  ResourceCache cache{provider};
+  const Layout layout = layout_screen(*screen, 4, 6);
+  paint_dialog(canvas, layout, cache, DialogContent{});
+
+  CHECK(canvas.at(1, 2).alpha == 0);
+  CHECK(canvas.at(1, 4).alpha == 255);
+  CHECK(canvas.at(1, 5).alpha == 255);
+
+  screen->widgets.front().style = Style::kNone;
+  canvas.clear();
+  paint_dialog(canvas, layout, cache, DialogContent{});
+  CHECK(canvas.at(1, 2).alpha == 255);
+  CHECK(canvas.at(1, 4).alpha == 0);
+}
+
+TEST(ui_hud_background_fills_a_narrow_viewport_without_drawing_outside_it) {
+  PaintedHud p;
+  REQUIRE(p.screen.ok());
+  BarContent content;
+  content.tags = SelectionTag::kThumb;
+  REQUIRE(p.paint(content, 1, 2));
+  CHECK(p.is(0, 0, 255, 0, 0));
+  CHECK(p.blank(1, 0));
+}
+
+TEST(ui_hud_background_reflects_interior_texture_and_keeps_the_right_trim_at_the_edge) {
+  PaintedHud p;
+  REQUIRE(p.screen.ok());
+  BarContent content;
+  content.tags = SelectionTag::kThumb;
+  REQUIRE(p.paint(content, 16, 2));
+  CHECK(p.is(0, 0, 255, 0, 0));
+  CHECK(p.is(1, 0, 0, 0, 255));
+  CHECK(p.is(6, 0, 255, 255, 255));
+  CHECK(p.is(7, 0, 0, 255, 0));
+  CHECK(p.is(8, 0, 255, 255, 0));
+  CHECK(p.is(10, 0, 0, 255, 0));
+  CHECK(p.is(13, 0, 255, 255, 255));
+  CHECK(p.is(14, 0, 255, 0, 0));
+  CHECK(p.is(15, 0, 0, 0, 255));
+}
+
+TEST(ui_hud_empty_selection_background_also_fills_a_wide_viewport) {
+  PaintedHud p;
+  BarContent content;
+  content.tags = SelectionTag::kEmpty;
+  REQUIRE(p.paint(content, 15, 2));
+  CHECK(p.is(7, 0, 255, 255, 255));
+  CHECK(p.is(14, 0, 255, 255, 0));
+}
+
+TEST(ui_command_bar_background_uses_the_full_texture_on_wide_viewports) {
+  PaintedHud p;
+  p.screen = load_screen("data/interface/commandbar.ini", {}, provider);
+  REQUIRE(p.paint(BarContent{}, 7, 1));
+  CHECK(p.is(4, 0, 0, 255, 0));
+  CHECK(p.is(5, 0, 255, 255, 255));
+  REQUIRE(p.paint(BarContent{}, 16, 1));
+  CHECK(p.is(7, 0, 0, 255, 0));
+  CHECK(p.is(15, 0, 0, 0, 255));
+}
+
+TEST(ui_hud_divider_frame_repeats_its_middle_and_pins_its_right_cap) {
+  PaintedHud p;
+  REQUIRE(p.paint(BarContent{}, 8, 2));
+  CHECK(p.is(0, 1, 255, 0, 0));
+  CHECK(p.is(1, 1, 0, 255, 0));
+  CHECK(p.is(6, 1, 0, 255, 0));
+  CHECK(p.is(7, 1, 0, 0, 255));
+}
 
 TEST(ui_strips_draw_nothing_for_an_empty_strip) {
   Painted p;
@@ -276,6 +493,34 @@ TEST(ui_strips_squeeze_the_gap_when_the_row_is_full) {
   content.holder.push_back(cell);
   REQUIRE(p.paint(content));
   CHECK(p.blank(301, 0));
+}
+
+TEST(ui_strips_top_health_bar_preserves_the_portrait) {
+  Painted p;
+  BarContent content;
+  content.tags = SelectionTag::kHolder;
+  StripCell cell;
+  cell.icon = "art/portrait.bmp";
+  cell.health = 100;
+  content.holder.push_back(cell);
+  REQUIRE(p.paint(content));
+  CHECK(p.is(104, 20, 0, 255, 0));
+  CHECK(p.is(104, 21, 0, 255, 0));
+  CHECK(p.blank(104, 22));
+  CHECK(p.is(104, 24, 255, 255, 255));
+}
+
+TEST(ui_outline_bitmap_decodes_coverage_independently_of_tint) {
+  const auto bitmap = bmp4(0, 2048, 4096, 1024);
+  const auto coverage = decode_bmp_coverage(as_bytes(bitmap), {255, 16, 8});
+  REQUIRE(coverage.ok());
+  CHECK(coverage->pixel(0, 0)[3] == 0);
+  CHECK(coverage->pixel(1, 0)[3] == 128);
+  CHECK(coverage->pixel(0, 1)[3] == 255);
+  CHECK(coverage->pixel(1, 1)[3] == 64);
+  CHECK(coverage->pixel(1, 0)[0] == 255);
+  CHECK(coverage->pixel(1, 0)[1] == 16);
+  CHECK(coverage->pixel(1, 0)[2] == 8);
 }
 
 TEST(ui_strips_reverse_draw_fills_from_the_right_and_glows) {

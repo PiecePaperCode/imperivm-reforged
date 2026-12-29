@@ -47,7 +47,7 @@ class MappedFile {
   std::vector<std::uint8_t> fallback_;
 };
 
-/// One HMMSYS `.pak`: the mapping, plus core's reader over it.
+/// One HMMSYS `.pak`: the mapping or decoded LZIS buffer, plus core's reader over it.
 ///
 /// The split follows the architecture rule exactly. Opening the file and
 /// keeping its pages alive is a platform job; decoding the front-coded entry
@@ -67,6 +67,7 @@ class Pack {
  private:
   std::filesystem::path path_;
   MappedFile file_;
+  std::vector<std::uint8_t> decoded_file_;
   core::PakDirectory directory_;
 };
 
@@ -112,9 +113,18 @@ class Vfs {
   /// names are already fully qualified), plus the standard aliases.
   bool mount_installation(const std::filesystem::path& root, std::string* error = nullptr);
 
-  void mount_provider(std::string_view prefix, std::unique_ptr<Provider> provider);
-  void mount_pack(std::string_view prefix, std::unique_ptr<Pack> pack);
+  enum class MountPriority { kNormal, kOverlay };
+
+  /// An overlay takes precedence over existing mounts at the same prefix.
+  void mount_provider(std::string_view prefix, std::unique_ptr<Provider> provider,
+                      MountPriority priority = MountPriority::kNormal);
+  void mount_pack(std::string_view prefix, std::unique_ptr<Pack> pack,
+                  MountPriority priority = MountPriority::kNormal);
   void mount_directory(std::string_view prefix, const std::filesystem::path& dir);
+
+  /// Resolve a loose path relative to the installation, ignoring case.
+  /// Returns an empty path when the name cannot be resolved.
+  [[nodiscard]] std::filesystem::path installation_path(std::string_view name) const;
 
   /// `alias("gameres/", "UI\\")` makes `gameres/CURSORS/X.BMP` resolve as
   /// `UI\CURSORS\X.BMP`.

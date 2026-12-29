@@ -441,6 +441,9 @@ struct ConversationRun {
   /// How many phrases played. Zero is legal: every phrase's condition can be
   /// false, and `NeedHelp`'s first one is written to be.
   std::size_t phrases = 0;
+  std::int32_t last_phrase_ticket = 0;
+  // Zero when finished, -1 for a startup choice, or -(prompt index + 2).
+  std::int32_t pending_choice = 0;
   /// The last `return` the run produced, or the previous result when it
   /// produced none. This is what goes into `ConversationResults`.
   std::string result;
@@ -458,32 +461,12 @@ struct ConversationRun {
 /// conversation has 12 phrases.
 inline constexpr std::size_t kMaxPhrasesPerRun = 256;
 
-/// Play a conversation to its end and answer what it left behind.
-///
-/// **It finishes inside the call, and that is a departure worth stating.**
-/// `Conversation::Run` and `RunConv` are both registered through `gbr.exe`'s
-/// *suspending* registrar, and in the original they suspend for as long as the
-/// conversation is on screen -- which is the length of a voice clip, or until
-/// the player clicks. Neither is available to a headless deterministic
-/// simulation, and inventing a duration would be inventing a number that
-/// decides when every other script resumes. So the state machine runs to
-/// completion in one slice and the entry points return `ok`.
-///
-/// What that costs is one turn of ordering: a script that writes
-/// `C_Conv.Run(); GiveNote("Kill Syphax");` gives the note in the same slice
-/// rather than after the talking. What it buys is that a conversation cannot
-/// stall a mission, which matters because 74 `RunConv` sites are on the
-/// critical path of a campaign and a wait that never ended would hang all of
-/// them.
-///
-/// `ctx` is needed because `condition`, `action` and `return` are VS source:
-/// they are parsed, compiled against the live registry and run the way
-/// `OrderVerifier` runs a `verify=` script, which is the established shape for
-/// *evaluate this snippet now* in this engine.
+/// Execute until the conversation ends or needs a response from the player.
 [[nodiscard]] ConversationRun play_conversation(script::CallContext& ctx,
                                                 const ConversationDefinition& definition,
                                                 std::span<const ConversationActor> actors,
-                                                std::string_view previous_result);
+                                                std::string_view previous_result,
+                                                std::int32_t pending_choice = 0);
 
 // ==========================================================================
 // the conversation request

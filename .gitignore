@@ -51,3 +51,15 @@ build-*/
 
 # Verdicts tools/check_fixtures.py keeps between runs, per file content.
 /.cache/
+
+# Local AI experiments and infrastructure. Ship the inference weights only.
+/deploy/training/
+/engine/tools/train_*ai.py
+/engine/tools/playtest_neural_ai.py
+/engine/tools/neural_curriculum_maps.py
+/tests/test_neural_curriculum.py
+/docs/formats/neural-ai-training.json
+/neural-*.json
+/cmake-build-*/
+/.env
+/.env.*

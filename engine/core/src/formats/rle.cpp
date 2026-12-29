@@ -1,5 +1,7 @@
 #include "imperivm/core/formats/rle.hpp"
 
+#include <algorithm>
+
 namespace imperivm::core {
 namespace {
 
@@ -7,7 +9,7 @@ namespace {
 /// bytes and populated ones 54, which is why the table can only be read
 /// sequentially.
 Result<RleFrame> parse_frame(std::span<const std::byte> table, std::uint32_t index,
-                             std::size_t& position) {
+                             std::size_t& position, bool inline_pixels) {
   ByteReader reader(table, position);
 
   RleFrame frame;
@@ -38,9 +40,14 @@ Result<RleFrame> parse_frame(std::span<const std::byte> table, std::uint32_t ind
       !reader.u32(frame.color_key)) {
     return FormatError::truncated;
   }
-  if (!reader.bytes(4, magic)) return FormatError::truncated;
-  if (!has_magic(magic, kRleStoreMagic)) return FormatError::malformed;
-  if (!reader.u32(frame.data_offset)) return FormatError::truncated;
+  if (inline_pixels) {
+    frame.data_offset = static_cast<std::uint32_t>(reader.position());
+    if (!reader.skip(frame.data_size)) return FormatError::truncated;
+  } else {
+    if (!reader.bytes(4, magic)) return FormatError::truncated;
+    if (!has_magic(magic, kRleStoreMagic)) return FormatError::malformed;
+    if (!reader.u32(frame.data_offset)) return FormatError::truncated;
+  }
 
   if (reserved != 0) return FormatError::malformed;
   if (wide > 1) return FormatError::malformed;
@@ -68,7 +75,95 @@ Result<RleFrame> parse_frame(std::span<const std::byte> table, std::uint32_t ind
 
 }  // namespace
 
-Result<RleImage> RleImage::parse(std::span<const std::byte> table) {
+// II 0x00473980. First truncate the 40% lift, then scale in eighths.
+Rgb888 rle_selection_color(Rgb888 color, int brightness) noexcept {
+  if (brightness <= 0) return color;
+  const auto lift = [brightness](unsigned channel) {
+    const unsigned c = channel >> 3;
+    return expand5(c + ((31 - c) * 40 / 100) * static_cast<unsigned>(std::min(brightness, 8)) / 8);
+  };
+  return {lift(color.red), lift(color.green), lift(color.blue)};
+}
+
+Rgb888 rle_veteran_color(Rgb888 color, VeteranTint tint, bool imperivm_ii) noexcept {
+  if (tint == VeteranTint::none) return color;
+
+  // Both originals limit the effect to light, nearly gray RGB555 entries.
+  const std::int64_t red = color.red >> 3;
+  const std::int64_t green = color.green >> 3;
+  const std::int64_t blue = color.blue >> 3;
+  constexpr int scale = 10000;
+  const auto lightness = 2120 * red + 7150 * green + 721 * blue;
+  const auto distance = [lightness](std::int64_t channel) {
+    const auto offset = channel * scale - lightness;
+    return offset * offset;
+  };
+  if (lightness <= 8 * scale ||
+      distance(red) + distance(green) + distance(blue) >= 4LL * scale * scale) return color;
+
+  const auto channel = [](std::int64_t value, int multiplier) {
+    return expand5(static_cast<std::uint32_t>(std::min<std::int64_t>(31, value * multiplier / 256)));
+  };
+  switch (tint) {
+    case VeteranTint::silver: return {channel(red, 360), channel(green, 380), channel(blue, 400)};
+    case VeteranTint::bronze: return {channel(red, 320), channel(green, 240),
+                                     channel(blue, imperivm_ii ? 160 : 170)};
+    case VeteranTint::gold: return {channel(red, 340), channel(green, 300),
+                                   channel(blue, imperivm_ii ? 160 : 140)};
+    case VeteranTint::none: return color;
+  }
+  return color;
+}
+
+std::array<Rgb888, kRlePlayerColorSlots> rle_player_ramp(Rgb888 team) {
+  // Imperivm II 0x46bf90 builds HSV from the player's RGB555 color, using
+  // 12 fractional bits for hue and saturation and 4 for value.
+  const int red = team.red & 0xf8;
+  const int green = team.green & 0xf8;
+  const int blue = team.blue & 0xf8;
+  const int maximum = std::max({red, green, blue});
+  const int chroma = maximum - std::min({red, green, blue});
+  constexpr int kOne = 4096;
+  constexpr int kSector = 682;
+  int hue = 0;
+  int saturation = 0;
+  if (chroma != 0) {
+    saturation = chroma * kOne / maximum;
+    if (maximum == red) {
+      hue = (green - blue) * kSector / chroma;
+      if (hue < 0) hue += kOne;
+    } else if (maximum == green) {
+      hue = 2 * kSector + (blue - red) * kSector / chroma;
+    } else {
+      hue = 4 * kSector + (red - green) * kSector / chroma;
+    }
+  }
+
+  const int sector = hue / kSector;
+  const int fraction = hue % kSector;
+  const auto scale = [](int level) { return 256 + 3744 * level / 7; };
+  std::array<Rgb888, kRlePlayerColorSlots> ramp;
+  for (std::size_t index = 0; index < ramp.size(); ++index) {
+    const int value = (maximum * 16) * scale(static_cast<int>(index / 8)) / kOne;
+    const int sat = saturation * scale(static_cast<int>(index % 8)) / kOne;
+    const int interpolated = fraction * sat / kSector;
+    const auto v = expand5(value >> 7);
+    const auto p = expand5((kOne - sat) * value >> 19);
+    const auto q = expand5((kOne - interpolated) * value >> 19);
+    const auto t = expand5((kOne - sat + interpolated) * value >> 19);
+    switch (sector) {
+      case 0: ramp[index] = {v, t, p}; break;
+      case 1: ramp[index] = {q, v, p}; break;
+      case 2: ramp[index] = {p, v, t}; break;
+      case 3: ramp[index] = {p, q, v}; break;
+      case 4: ramp[index] = {t, p, v}; break;
+      default: ramp[index] = {v, p, q}; break;
+    }
+  }
+  return ramp;
+}
+
+Result<RleImage> RleImage::parse(std::span<const std::byte> table, bool inline_pixels) {
   if (!has_magic(table, kRleMagic)) return FormatError::bad_magic;
   if (table.size() < kRleHeaderSize) return FormatError::truncated;
 
@@ -89,7 +184,7 @@ Result<RleImage> RleImage::parse(std::span<const std::byte> table) {
   std::size_t position = kRleHeaderSize;
   for (std::uint64_t index = 0; index < count; ++index) {
     const Result<RleFrame> frame =
-        parse_frame(table, static_cast<std::uint32_t>(index), position);
+        parse_frame(table, static_cast<std::uint32_t>(index), position, inline_pixels);
     if (!frame) return frame.error();
     image.frames_.push_back(*frame);
   }
@@ -186,6 +281,9 @@ Status rle_decode_rgba(const RleImage& image, const RleFrame& frame,
   for (std::size_t i = 0; i < static_cast<std::size_t>(needed); ++i) out[i] = std::byte{0};
   if (frame.empty) return {};
 
+  if (player_colors.empty() && image.image_class() == RleImageClass::player_color) {
+    player_colors = rle_neutral_ramp();
+  }
   const auto colour_of_index = [&](std::uint32_t index) -> Rgb888 {
     if (!player_colors.empty() && index < kRlePlayerColorSlots) return player_colors[index];
     return image.palette_color(index);

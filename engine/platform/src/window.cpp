@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "imperivm/platform/render_target.hpp"
+#include "imperivm/platform/window_geometry.hpp"
 
 namespace imperivm::platform {
 namespace {
@@ -44,15 +45,33 @@ bool Window::open(const char* title, int width, int height) {
 
 bool Window::open(const Options& options) {
   close();
+#ifdef __EMSCRIPTEN__
+  if (options.headless) {
+    error_ = "WebGL requires a browser canvas; --headless is not supported";
+    return false;
+  }
+#endif
   if (options.headless) return open_headless(options);
 
+  windowed_size_ = {options.width, options.height};
   SDL_WindowFlags flags = 0;
+#ifdef __EMSCRIPTEN__
+  flags |= SDL_WINDOW_OPENGL;
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+  SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+#endif
   if (options.resizable) flags |= SDL_WINDOW_RESIZABLE;
   if (options.borderless) flags |= SDL_WINDOW_BORDERLESS;
-  if (options.fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
   if (options.high_dpi) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
 
-  window_ = SDL_CreateWindow(options.title, options.width, options.height, flags);
+  WindowSize initial = windowed_size_;
+  SDL_Rect usable{};
+  if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) {
+    initial = fit_window_to_usable_area(initial, usable.w, usable.h);
+  }
+  window_ = SDL_CreateWindow(options.title, initial.width, initial.height, flags);
   if (window_ == nullptr) {
     error_ = std::string("SDL_CreateWindow: ") + SDL_GetError();
     return false;
@@ -70,6 +89,9 @@ bool Window::open(const Options& options) {
     close();
     return false;
   }
+
+  set_size(options.width, options.height);
+  if (options.fullscreen) set_fullscreen(true);
 
   // Present mode is a request, not a demand: ask, and fall back to the one
   // every driver must support rather than failing to start over it.
@@ -140,6 +162,8 @@ void Window::close() {
   headless_ = false;
   stand_in_width_ = 0;
   stand_in_height_ = 0;
+  windowed_size_ = {};
+  fullscreen_ = false;
   if (device_ != nullptr) {
     // The device may still be chewing on submitted work; releasing the window
     // out from under it is how you get a crash on quit.
@@ -178,19 +202,46 @@ int Window::pixel_height() const noexcept {
   return h;
 }
 
+WindowSize Window::fit_to_display(WindowSize requested) const {
+  if (window_ == nullptr) return requested;
+  const SDL_DisplayID display = SDL_GetDisplayForWindow(window_);
+  SDL_Rect usable{};
+  if (display == 0 || !SDL_GetDisplayUsableBounds(display, &usable)) return requested;
+  int top = 0;
+  int left = 0;
+  int bottom = 0;
+  int right = 0;
+  SDL_GetWindowBordersSize(window_, &top, &left, &bottom, &right);
+  return fit_window_to_usable_area(requested, usable.w - left - right,
+                                   usable.h - top - bottom);
+}
+
 void Window::set_fullscreen(bool on) {
-  if (window_ != nullptr) SDL_SetWindowFullscreen(window_, on);
+  if (window_ == nullptr || fullscreen_ == on) return;
+  if (!SDL_SetWindowFullscreen(window_, on)) {
+    SDL_Log("window: could not %s fullscreen: %s", on ? "enter" : "leave", SDL_GetError());
+    return;
+  }
+  fullscreen_ = on;
+  if (!on) {
+    const WindowSize size = fit_to_display(windowed_size_);
+    SDL_SetWindowSize(window_, size.width, size.height);
+  }
 }
 
 void Window::set_size(int width, int height) {
-  if (window_ != nullptr && width > 0 && height > 0) SDL_SetWindowSize(window_, width, height);
+  if (window_ == nullptr || width <= 0 || height <= 0) return;
+  windowed_size_ = {width, height};
+  if (fullscreen_) return;
+  const WindowSize size = fit_to_display(windowed_size_);
+  SDL_SetWindowSize(window_, size.width, size.height);
 }
 
 void Window::set_borderless(bool on) {
   if (window_ != nullptr) SDL_SetWindowBordered(window_, !on);
 }
 
-bool Window::begin_frame(Frame& frame) {
+bool Window::begin_frame(Frame& frame, bool wait_for_swapchain) {
   frame = Frame{};
   if (headless_ && device_ != nullptr) {
     // Where a windowed frame waits for the display, this one waits for its
@@ -198,7 +249,7 @@ bool Window::begin_frame(Frame& frame) {
     // than a whole period late restarts the schedule rather than letting the
     // next few run back to back to catch up -- a display does not do that
     // either.
-    if (frame_period_ns_ > 0) {
+    if (wait_for_swapchain && frame_period_ns_ > 0) {
       const std::uint64_t now = SDL_GetTicksNS();
       if (next_frame_ns_ == 0 || now > next_frame_ns_ + frame_period_ns_) {
         next_frame_ns_ = now;
@@ -227,15 +278,19 @@ bool Window::begin_frame(Frame& frame) {
 
   // This is where a resize is absorbed: SDL rebuilds the swapchain to match the
   // window and reports the new size, so nothing above needs a resize event.
-  // A null texture with a true return means "minimised, nowhere to draw".
-  if (!SDL_WaitAndAcquireGPUSwapchainTexture(frame.commands, window_, &frame.swapchain,
-                                             &frame.width, &frame.height)) {
-    error_ = std::string("SDL_WaitAndAcquireGPUSwapchainTexture: ") + SDL_GetError();
+  // A successful call can return no texture if the window is minimized or,
+  // for a nonwaiting caller, the display is busy.
+  auto acquire = SDL_WaitAndAcquireGPUSwapchainTexture;
+#ifndef __EMSCRIPTEN__
+  if (!wait_for_swapchain) acquire = SDL_AcquireGPUSwapchainTexture;
+#endif
+  const bool acquired = acquire(frame.commands, window_, &frame.swapchain, &frame.width, &frame.height);
+  if (!acquired || (!wait_for_swapchain && !frame.drawable())) {
+    if (!acquired) error_ = std::string("acquire swapchain texture: ") + SDL_GetError();
     SDL_CancelGPUCommandBuffer(frame.commands);
     frame.commands = nullptr;
-    return false;
   }
-  return true;
+  return acquired;
 }
 
 void Window::end_frame(Frame& frame) {

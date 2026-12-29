@@ -3,7 +3,9 @@
 #include "imperivm/core/sim/feeder.hpp"
 
 #include <algorithm>
+#include <array>
 
+#include "imperivm/core/sim/combat.hpp"
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/world.hpp"
@@ -192,8 +194,12 @@ void FeederSystem::sync_with_world(World& world) {
   // Enrol first, in ascending id order, which is `World::objects()`'s order.
   // The chain is kept sorted by id, so an object enrolled early by
   // `enrol_if_eligible` lands where this loop would have put it.
+  std::size_t next = 0;
   for (const WorldObject& slot : world.objects()) {
-    enrol_if_eligible(world, slot.id);
+    if (!slot.state.flags.is_unit || slot.state.health <= 0 || slot.internal != InternalKind::none) continue;
+    while (next < chain_.size() && chain_[next].unit < slot.id) ++next;
+    if (next == chain_.size() || chain_[next].unit != slot.id) enrol(world, slot.id);
+    ++next;
   }
   // Then drop what is gone or dead. Two passes rather than one because
   // `enrol` inserts into the very vector the removal walks.
@@ -215,6 +221,29 @@ void FeederSystem::start(World& world) {
   if (next_tick_ <= 0) next_tick_ = rules_.feed_quant_interval;
 }
 
+// Membership is stable through the entire feeder turn. Keep only IDs and class
+// radii here, since each draw changes the supplies offered to the next unit.
+struct FeederSystem::FoodSearchBatch {
+  struct Building { ObjectId id; std::int32_t radius; };
+  struct Roll {
+    bool ready = false;
+    std::vector<Building> buildings;
+  };
+  std::vector<Roll> rolls;
+  std::array<std::vector<SettlementId>, kPlayerCount> suppliers;
+  std::array<bool, kPlayerCount> prepared{};
+  // Preparing the list never draws from a store. All draws still run on
+  // the simulation thread in ascending unit order, including shared stores.
+  void prepare(const World& world, const Settlement& s, std::vector<ObjectId>& ids) {
+    auto& roll = rolls[s.id];
+    settlement_buildings(world, s, ids);
+    for (const ObjectId id : ids) {
+      roll.buildings.push_back({id, to_int(class_property(world, id, "radius"), 0)});
+    }
+    roll.ready = true;
+  }
+};
+
 void FeederSystem::advance(World& world, const Turn& turn) {
   if (turn.length <= 0) return;
   if (world_bound_) sync_with_world(world);
@@ -234,6 +263,7 @@ void FeederSystem::advance(World& world, const Turn& turn) {
   // unit's next search due later in one long turn than in the four short turns
   // covering the same span -- a divergence that only shows up in a partition
   // test, which is exactly the kind this project cannot afford to ship.
+  FoodSearchBatch batch;
   const GameTime base = world.time() - turn.length;
   std::int32_t consumed = 0;
   std::int32_t left = turn.length;
@@ -245,7 +275,7 @@ void FeederSystem::advance(World& world, const Turn& turn) {
     left -= next_tick_;
     consumed += next_tick_;
     next_tick_ = rules_.feed_quant_interval;
-    step(world, base + consumed);
+    step(world, base + consumed, batch);
   }
 }
 
@@ -269,7 +299,7 @@ void FeederSystem::walk(ObjectId& cursor, std::int64_t count, Apply apply) {
   cursor = it == chain_.end() ? 0 : it->unit;
 }
 
-void FeederSystem::step(World& world, GameTime now) {
+void FeederSystem::step(World& world, GameTime now, FoodSearchBatch& batch) {
   const std::int64_t count = static_cast<std::int64_t>(chain_.size());
 
   if (count > 0) {
@@ -289,11 +319,11 @@ void FeederSystem::step(World& world, GameTime now) {
       health_quant_ += count * rules_.feed_quant_interval;
       const std::int64_t due = health_quant_ / rules_.health_drop_interval;
       health_quant_ %= rules_.health_drop_interval;
-      walk(health_cursor_, due, [&](FeedingUnit& link) { drop_health(world, link); });
+      walk(health_cursor_, due, [&](const FeedingUnit& link) { update_health(world, link); });
     }
   }
 
-  run_searches(world, now);
+  run_searches(world, now, batch);
 }
 
 void FeederSystem::drop_food(FeedingUnit& link, GameTime now) {
@@ -316,17 +346,38 @@ void FeederSystem::drop_food(FeedingUnit& link, GameTime now) {
   }
 }
 
-void FeederSystem::drop_health(World& world, FeedingUnit& link) {
-  if (!link.feeds || link.food > 0) return;
+void FeederSystem::update_health(World& world, const FeedingUnit& link) {
   if (link.max_health <= 0 || rules_.health_decrease_step <= 0) return;
-  ObjectState* state = world.mutable_state(link.unit);
+  const ObjectState* state = world.state(link.unit);
   if (state == nullptr) return;
-  // `value * percent / 100`, in that order, truncating: the economy's rounding
-  // rule, and the only one this project has.
-  const std::int32_t floor = static_cast<std::int32_t>(
-      static_cast<std::int64_t>(link.max_health) * rules_.health_drop_bound_percent / 100);
-  if (state->health <= floor) return;
-  state->health = std::max(floor, state->health - rules_.health_decrease_step);
+  // Imperivm II uses the same health tick for starvation and recovery.
+  // Units that have been fed heal in the field and faster inside a holder.
+  const bool recover = rules_.health_in_holder_factor > 0 && link.food > 0;
+  if (!recover && (!link.feeds || link.food > 0)) return;
+
+  CombatSystem* combat = combat_system_of(world);
+  Combatant* unit = combat != nullptr && combat->world_bound() ? combat->find(link.unit) : nullptr;
+  const std::int32_t health = unit != nullptr ? unit->health : state->health;
+  auto remaining = health;
+  if (recover) {
+    // II 0x005b1780 uses a multiplier of one outside and
+    // HealthInHolderFactor inside a holder.
+    const auto effective_max = unit == nullptr ? 0 : combat->max_health(link.unit);
+    const auto max_health = effective_max > 0 ? effective_max : link.max_health;
+    if (health <= 0 || health >= max_health) return;
+    const auto factor = state->is_held() ? rules_.health_in_holder_factor : 1;
+    const auto gain = static_cast<std::int32_t>(std::min<std::int64_t>(
+        static_cast<std::int64_t>(rules_.health_decrease_step) * factor, max_health - health));
+    remaining += gain;
+  } else {
+    const auto floor = std::max<std::int32_t>(1, static_cast<std::int32_t>(
+        static_cast<std::int64_t>(link.max_health) * rules_.health_drop_bound_percent / 100));
+    if (health <= floor) return;
+    remaining = std::max(floor, health - rules_.health_decrease_step);
+  }
+  // Combat owns health for enrolled units and mirrors it back to the world each turn.
+  if (unit != nullptr) unit->health = remaining;
+  (void)world.set_health(link.unit, remaining);
 }
 
 void FeederSystem::schedule_search(World& world, FeedingUnit& link, GameTime now) {
@@ -346,7 +397,7 @@ void FeederSystem::schedule_search(World& world, FeedingUnit& link, GameTime now
   link.search_due = now + rules_.food_search_freq + jitter;
 }
 
-void FeederSystem::run_searches(World& world, GameTime now) {
+void FeederSystem::run_searches(World& world, GameTime now, FoodSearchBatch& batch) {
   if (hungry_.empty()) return;
   EconomySystem* economy = draws_from_warehouse_ ? economy_of(world) : nullptr;
 
@@ -384,7 +435,7 @@ void FeederSystem::run_searches(World& world, GameTime now) {
       const ObjectState* state = world.state(id);
       const std::int32_t want = link->max_food - link->food;
       if (state != nullptr && state->holder == kNoObject && want > 0) {
-        const std::int32_t got = search_open_field(world, economy, id, want);
+        const std::int32_t got = search_open_field(world, economy, id, want, batch);
         // The unit can have been moved by the draw: `find` again.
         if (got > 0) {
           if (FeedingUnit* fed = find(id); fed != nullptr) {
@@ -441,7 +492,7 @@ void FeederSystem::run_searches(World& world, GameTime now) {
 /// for a tent whose holder names an object at `+0xe`: every Teuton tent's
 /// settlement is passed over here.
 std::int32_t FeederSystem::search_open_field(World& world, EconomySystem* economy, ObjectId unit,
-                                             std::int32_t want) {
+                                             std::int32_t want, FoodSearchBatch& batch) {
   const WorldObject* self = world.find(unit);
   if (self == nullptr || want <= 0) return 0;
   const Point at = self->state.position;
@@ -508,22 +559,33 @@ std::int32_t FeederSystem::search_open_field(World& world, EconomySystem* econom
 
   // 1. The settlements' buildings.
   if (economy != nullptr) {
-    const ClassGraph* graph = world.class_graph();
-    const ClassFilter tent = ClassFilter::parse("TTent", graph);
-    std::vector<ObjectId> buildings;
-    for (Settlement& s : economy->settlements().all()) {
-      if (!PlayerTable::is_valid(s.owner) || !PlayerTable::is_valid(owner)) continue;
-      if (!players.has(s.owner, owner, Relation::share_support)) continue;
-      if (const WorldObject* anchor = world.find(s.anchor);
-          anchor != nullptr && !tent.match_all && world.matches_filter(*anchor, tent)) {
-        continue;
+    if (batch.rolls.empty()) batch.rolls.resize(economy->settlements().size());
+    // Reuse one ordered list for the whole owner, including allied stores.
+    // Membership is stable within this turn. Quantities are always read live.
+    if (!PlayerTable::is_valid(owner)) return 0;
+    auto& suppliers = batch.suppliers[owner];
+    if (!batch.prepared[owner]) {
+      const ClassFilter tent = ClassFilter::parse("TTent", world.class_graph());
+      std::vector<const Settlement*> missing;
+      for (const Settlement& s : economy->settlements().all()) {
+        if (!PlayerTable::is_valid(s.owner) || !players.has(s.owner, owner, Relation::share_support)) continue;
+        if (const auto* anchor = world.find(s.anchor);
+            anchor && !tent.match_all && world.matches_filter(*anchor, tent)) continue;
+        suppliers.push_back(s.id);
+        if (!batch.rolls[s.id].ready) missing.push_back(&s);
       }
-      settlement_buildings(world, s, buildings);
-      for (const ObjectId id : buildings) {
-        const WorldObject* building = world.find(id);
+      world.run_ranges(missing.size(), 12, [&](std::size_t first, std::size_t last) {
+        std::vector<ObjectId> ids;
+        for (auto i = first; i < last; ++i) batch.prepare(world, *missing[i], ids);
+      });
+      batch.prepared[owner] = true;
+    }
+    for (const auto settlement : suppliers) {
+      const auto& roll = batch.rolls[settlement];
+      for (const auto& item : roll.buildings) {
+        const WorldObject* building = world.find(item.id);
         if (building == nullptr) continue;
-        const std::int64_t gap =
-            distance(building->state.position) - to_int(class_property(world, id, "radius"), 0);
+        const std::int64_t gap = distance(building->state.position) - item.radius;
         if (gap > reach) continue;
         (void)visit(*building);
       }
@@ -739,6 +801,7 @@ constexpr NamedFeederConstant kFeederConstants[] = {
     {"DropFoodByOneIvl", &FeederRules::drop_food_by_one_interval},
     {"HealthDropIvl", &FeederRules::health_drop_interval},
     {"HealthDecreaseStep", &FeederRules::health_decrease_step},
+    {"HealthInHolderFactor", &FeederRules::health_in_holder_factor},
     {"HealthDropBoundPercent", &FeederRules::health_drop_bound_percent},
     {"FoodSearchFreq", &FeederRules::food_search_freq},
     {"FoodSearchFreqVar", &FeederRules::food_search_freq_var},

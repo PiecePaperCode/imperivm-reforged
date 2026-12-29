@@ -45,6 +45,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <unordered_map>
 
 #include "imperivm/core/formats/result.hpp"
 #include "imperivm/core/game/class_graph.hpp"
@@ -499,6 +500,10 @@ class SettlementStore {
   [[nodiscard]] Status deserialize(std::span<const std::byte> bytes);
 
  private:
+  void index_object(ObjectId object, SettlementId id);
+  void index_settlement(SettlementId id);
+  void rebuild_object_index();
+  std::unordered_map<ObjectId, SettlementId> by_object_;
   std::vector<Settlement> settlements_;
 };
 

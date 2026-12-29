@@ -108,7 +108,7 @@ struct CommandBar::Impl {
       for (const std::uint32_t id : index.sticky(cls)) {
         if (std::find(list.begin(), list.end(), id) != list.end()) continue;
         const CommandDef* def = table.at(id);
-        if (def == nullptr) continue;
+        if (def == nullptr || !command_available_to_user(world, *def)) continue;
         for (const ObjectId member : live) {
           if (world.find(member)->class_index == cls && commands->command_enabled(world, member, *def)) {
             list.push_back(id);
@@ -123,7 +123,7 @@ struct CommandBar::Impl {
     // rows already taken: a row both sticky and offered is on the list twice.
     for (const std::uint32_t id : index.offered(classes.front())) {
       const CommandDef* def = table.at(id);
-      if (def == nullptr) continue;
+      if (def == nullptr || !command_available_to_user(world, *def)) continue;
       bool all = true;
       for (const ObjectId member : live) {
         if (!index.offers(world.find(member)->class_index, id) ||
@@ -413,10 +413,40 @@ CommandBar::Press CommandBar::press(PlayerId player, std::string_view name,
   const OrderMode mode = replace ? OrderMode::replace : OrderMode::append;
   for (std::uint8_t r = 0; r < flags.repeat; ++r) {
     for (const ObjectId actor : selection) {
-      (void)issue_order(impl_->session->world(), actor, *def, nowhere, mode, /*user=*/true);
+      (void)issue_order(impl_->session->world(), actor, *def, nowhere, mode, /*user=*/true,
+                        player);
     }
   }
   return Press::issued;
+}
+
+CommandBar::Press CommandBar::press_ai(PlayerId player, std::string_view name,
+                                       std::span<const ObjectId> actors, Flags flags) {
+  const std::vector<ObjectId> selection = impl_->members(actors);
+  const CommandDef* def = impl_->find_offered(selection, player, name);
+  if (def == nullptr) return Press::unknown;
+  std::string reason;
+  if (!impl_->judge(*def, selection, reason)) return Press::disabled;
+  if (def->needs_target()) return Press::waiting;
+
+  const bool replace = Impl::replaces(*def, flags.append);
+  if (!def->group_dispatch.empty()) {
+    bool started = flags.repeat == 0;
+    for (std::uint8_t r = 0; r < flags.repeat; ++r) {
+      started = impl_->dispatch(*def, selection, OrderTarget{}, replace,
+                                flags.modifier, player) || started;
+    }
+    return started ? Press::issued : Press::unknown;
+  }
+
+  CommandSystem* commands = command_system(impl_->session->world());
+  if (commands == nullptr) return Press::unknown;
+  std::size_t issued = 0;
+  for (std::uint8_t r = 0; r < flags.repeat; ++r) {
+    issued += commands->issue(impl_->session->world(), selection, *def, Point{}, kNoObject,
+                              replace, flags.modifier, player, /*user=*/false);
+  }
+  return issued > 0 ? Press::issued : Press::unknown;
 }
 
 bool CommandBar::aim(PlayerId player, std::string_view name, const OrderTarget& target,
@@ -444,7 +474,8 @@ bool CommandBar::aim(PlayerId player, std::string_view name, std::span<const Obj
   const OrderMode mode = replace ? OrderMode::replace : OrderMode::append;
   for (std::uint8_t r = 0; r < flags.repeat; ++r) {
     for (const ObjectId actor : selection) {
-      (void)issue_order(impl_->session->world(), actor, *def, target, mode, /*user=*/true);
+      (void)issue_order(impl_->session->world(), actor, *def, target, mode, /*user=*/true,
+                        player);
     }
   }
   return true;

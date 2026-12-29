@@ -10,6 +10,7 @@
 #include "imperivm/core/sim/anim.hpp"
 
 #include "imperivm/core/sim/boarding.hpp"
+#include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/env.hpp"
 #include "imperivm/core/sim/hero.hpp"
@@ -17,6 +18,7 @@
 #include "imperivm/core/sim/hooks.hpp"
 
 #include <limits>
+#include <numeric>
 #include <algorithm>
 #include <utility>
 
@@ -320,6 +322,10 @@ CombatConstants CombatConstants::from_const_ini(std::span<const std::byte> bytes
       out.catapult_base_fire_rate = to_int(value, out.catapult_base_fire_rate);
     } else if (equal_ignoring_case(key, "CatapultAddFireRate")) {
       out.catapult_add_fire_rate = to_int(value, out.catapult_add_fire_rate);
+    } else if (equal_ignoring_case(key, "CatapultDecaySpeed")) {
+      out.catapult_decay_speed = to_int(value, out.catapult_decay_speed);
+    } else if (equal_ignoring_case(key, "CatapultBuildOnEmptyStartDamageTime")) {
+      out.catapult_empty_grace = to_int(value, out.catapult_empty_grace);
     } else if (equal_ignoring_case(key, "BaseFireRate")) {
       out.base_fire_rate = to_int(value, out.base_fire_rate);
     } else if (equal_ignoring_case(key, "CatapultMaxUnits")) {
@@ -541,6 +547,29 @@ namespace {
   return true;
 }
 
+[[nodiscard]] std::int32_t legacy_unit_damage(const BlowSide& attacker,
+                                              const BlowSide& defender) noexcept {
+  const auto [minimum, maximum] = *attacker.attack_range;
+  const auto armour = attacker.damage_type == DamageType::pierce ? defender.pierce_armour
+                                                                : defender.armour;
+  const auto step = std::clamp<std::int64_t>(
+      20 + static_cast<std::int64_t>(attacker.level) + attacker.legacy_skill_bonus -
+          defender.level - defender.legacy_skill_bonus - (attacker.legacy_penetrating ? 0 : armour),
+      0, 20);
+  return static_cast<std::int32_t>(
+      minimum + (static_cast<std::int64_t>(maximum) - minimum) * step / 20);
+}
+
+[[nodiscard]] std::int32_t legacy_tower_damage(const BlowSide& attacker,
+                                              const BlowSide& defender) noexcept {
+  const auto [minimum, maximum] = *attacker.attack_range;
+  const auto armour = attacker.damage_type == DamageType::pierce ? defender.pierce_armour
+                                                                : defender.armour;
+  const auto step = std::clamp<std::int64_t>(21LL - defender.level - armour, 0, 20);
+  return static_cast<std::int32_t>(
+      minimum + (static_cast<std::int64_t>(maximum) - minimum) * step / 20);
+}
+
 }  // namespace
 
 BlowOutcome calculate_blow(const BlowSide& a, const BlowSide& d, const BlowRules& rules,
@@ -548,6 +577,41 @@ BlowOutcome calculate_blow(const BlowSide& a, const BlowSide& d, const BlowRules
   using namespace special;
   BlowOutcome out;
   const LevelDifferenceTable& table = k.level_difference;
+  const bool legacy = a.attack_range.has_value() && a.unit && d.unit && !d.ram &&
+                      (a.damage_type == DamageType::slash ||
+                       a.damage_type == DamageType::pierce);
+  const bool legacy_tower = !a.unit && a.attack_range.has_value() && d.unit && !d.ram &&
+                            (a.damage_type == DamageType::slash ||
+                             a.damage_type == DamageType::pierce);
+
+  // Imperivm II's tower arrow at a building -- the Roman tower's fire arrow
+  // at a gate. In 0x004ff8f0 a side that is not a unit counts as level 1, so
+  // the step `attacker - defender + 20` is 20 and the blow is the whole
+  // `maxattack`, times the counter percent (0x005ace70, 100 for any pair the
+  // table does not name), and nothing else: the specials, `MinDamage` and
+  // the armour all sit behind the both-units test. The `damage` midpoint the
+  // III arm below deals made a tower's 12-40 arrow a 26 and a gate last half
+  // as long again.
+  if (!a.unit && !d.unit && a.attack_range.has_value()) {
+    std::int32_t damage = static_cast<std::int32_t>(
+        static_cast<std::int64_t>(a.attack_range->second) * rules.counter_percent / 100);
+    if (d.health <= damage) damage = d.health;
+    out.defender_health = -damage;
+    out.path = BlowPath::not_a_unit;
+    return out;
+  }
+
+  // Imperivm II's tower arrow calculates its blow at launch (0x005abff0 ->
+  // 0x004ff8f0). This path has no unit-only gates or draws.
+  if (legacy_tower) {
+    std::int32_t damage = legacy_tower_damage(a, d);
+    damage = static_cast<std::int32_t>(
+        static_cast<std::int64_t>(damage) * rules.counter_percent / 100);
+    if (d.health <= damage) damage = d.health;
+    out.defender_health = -damage;
+    out.path = BlowPath::struck;
+    return out;
+  }
 
   // C3, C4: a side under its hero's Ceasefire. C5: the Concealment draw, taken
   // on every blow at a unit whatever the chance -- a missing hero's -1 points
@@ -658,7 +722,7 @@ BlowOutcome calculate_blow(const BlowSide& a, const BlowSide& d, const BlowRules
   // C14: a shot misses a wounded unit on a draw over its health, and a hero
   // on `ArcherAgainstHeroChance` besides. C15: a miss still costs the
   // attacker each special it would have paid for, Cripple and Drain both.
-  if (a.unit && a.shoots) {
+  if (a.unit && a.shoots && !legacy) {
     bool miss = d.health < rng.between(-(d.max_health / 2), d.max_health);
     if (!miss && d.hero) miss = k.archer_against_hero_chance > rng.between(0, 99);
     if (miss) {
@@ -691,6 +755,19 @@ BlowOutcome calculate_blow(const BlowSide& a, const BlowSide& d, const BlowRules
   std::int32_t ah = a.health;
   std::int32_t dh = d.health;
   std::int32_t dmg = a.attack;
+  if (legacy) {
+    // Imperivm II 1.02, 0x004ffdbd–0x004ffeb4. Defense reduces the
+    // effective level difference before interpolating the attack range.
+    dmg = legacy_unit_damage(a, d);
+    // II 0x004fff65 reduces the pre-charge hit according to how much
+    // health the target has lost. SpreadPerc is 20 in the shipped data.
+    if (a.legacy_spread_damage && d.max_health > 0) {
+      const auto lost_health = std::max<std::int64_t>(
+          0, static_cast<std::int64_t>(d.max_health) - d.health);
+      dmg -= static_cast<std::int32_t>(
+          lost_health * 80 * dmg / (static_cast<std::int64_t>(d.max_health) * 100));
+    }
+  }
 
   // C17: a blessing doubles the blow and is spent by it.
   if (a.unit && a.blessed) {
@@ -725,7 +802,7 @@ BlowOutcome calculate_blow(const BlowSide& a, const BlowSide& d, const BlowRules
   // C21: the slash armour, Defense skill (twice the stamina before paying)
   // and Defensive tactics (the defender's stored level), then the floor of
   // the attacker's raw attack.
-  if (armour) {
+  if (armour && !legacy) {
     dmg -= d.armour;
     if ((theirs & kDefenseSkill) != 0 && ds >= k.defense_skill_cost) {
       dmg -= 2 * ds;
@@ -748,7 +825,7 @@ BlowOutcome calculate_blow(const BlowSide& a, const BlowSide& d, const BlowRules
   if (difference < 0 && a.unit && a.attack_focus) difference = 0;
   if (d.favoured) difference -= rules.addend;
   out.level_difference = difference;
-  dmg = table.scale(dmg, difference);
+  if (!legacy) dmg = table.scale(dmg, difference);
 
   // C24: Charge, after `ChargeTime` since the last attack, compared unsigned.
   if ((mine & kCharge) != 0 && as >= k.charge_cost &&
@@ -765,7 +842,17 @@ BlowOutcome calculate_blow(const BlowSide& a, const BlowSide& d, const BlowRules
     dmg *= 3;
   }
   // C26.
-  if (dmg < k.min_damage) dmg = k.min_damage;
+  if (legacy) {
+    // II 1.02 uses ChargeTime=8000 and ChargeBonusPerc=700, with no
+    // stamina cost. FullArmor is a flat reduction after charge and before
+    // the minimum damage clamp (0x004ffffd–0x00500069).
+    if (a.legacy_charge && (a.last_attack_time == 0 || rules.now - a.last_attack_time > 8000)) {
+      dmg *= 8;
+      out.on_defender.push(BlowEffect::charge);
+    }
+    if (d.legacy_full_armor) dmg -= 8;
+  }
+  dmg = std::max(dmg, legacy ? 2 : k.min_damage);
 
   // C27..C34. Against a hero, none of Rage, Bleeding and the killing blows.
   bool killing = false;
@@ -940,10 +1027,21 @@ CombatProfile CombatProfile::from_class(const ClassGraph& graph, ClassIndex inde
     return value.empty() ? fallback : to_int(value, fallback);
   };
 
-  out.damage = number("damage", 0);
+  const auto max_attack = number("maxattack", 0);
+  const auto min_attack = number("minattack", max_attack);
+  if (graph.property(index, "damage").empty() && !graph.property(index, "maxattack").empty()) {
+    out.attack_range = {min_attack, max_attack};
+    const auto speciality = graph.property(index, "speciality");
+    out.legacy_charge = equal_ignoring_case(speciality, "charge");
+    out.legacy_full_armor = equal_ignoring_case(speciality, "full armor");
+    out.legacy_combat_skill = equal_ignoring_case(speciality, "combat skill");
+    out.legacy_penetrating = equal_ignoring_case(speciality, "penetrating");
+    out.legacy_spread_damage = equal_ignoring_case(speciality, "spread damage");
+  }
+  out.damage = number("damage", std::midpoint(min_attack, max_attack));
   out.damage_type = damage_type_from_name(graph.property(index, "damage_type"));
-  out.armor_slash = number("armor_slash", 0);
-  out.armor_pierce = number("armor_pierce", 0);
+  out.armor_slash = number("armor_slash", number("defense_slash", 0));
+  out.armor_pierce = number("armor_pierce", number("defense_pierce", 0));
   out.max_health = number("maxhealth", 0);
   out.max_stamina = number("maxstamina", 0);
   out.range = number("range", 0);
@@ -1093,19 +1191,32 @@ Combatant& CombatSystem::add(const Combatant& combatant) {
     *it = built;
     return *it;
   }
-  return *units_.insert(it, built);
+  const auto pos = units_.insert(it, built);
+  index_units(static_cast<std::size_t>(pos - units_.begin()));
+  return *pos;
+}
+
+void CombatSystem::index_units(std::size_t first) {
+  for (auto i = first; i < units_.size(); ++i) {
+    const auto id = units_[i].id;
+    if (id >= kIndexedIds) break;
+    if (id >= unit_slots_.size()) unit_slots_.resize(id + 1);
+    unit_slots_[id] = static_cast<std::uint32_t>(i + 1);
+  }
 }
 
 Combatant* CombatSystem::mutable_find(ObjectId id) noexcept {
-  const auto it = std::lower_bound(units_.begin(), units_.end(), id,
-                                   [](const Combatant& c, ObjectId i) { return c.id < i; });
-  if (it != units_.end() && it->id == id) return &*it;
-  return nullptr;
+  return const_cast<Combatant*>(static_cast<const CombatSystem*>(this)->find(id));
 }
 
 Combatant* CombatSystem::find(ObjectId id) noexcept { return mutable_find(id); }
 
 const Combatant* CombatSystem::find(ObjectId id) const noexcept {
+  if (id < kIndexedIds) {
+    if (id >= unit_slots_.size()) return nullptr;
+    const auto slot = unit_slots_[id];
+    return slot == 0 ? nullptr : &units_[slot - 1];
+  }
   const auto it = std::lower_bound(units_.begin(), units_.end(), id,
                                    [](const Combatant& c, ObjectId i) { return c.id < i; });
   if (it != units_.end() && it->id == id) return &*it;
@@ -1116,7 +1227,9 @@ bool CombatSystem::remove(ObjectId id) {
   const auto it = std::lower_bound(units_.begin(), units_.end(), id,
                                    [](const Combatant& c, ObjectId i) { return c.id < i; });
   if (it == units_.end() || it->id != id) return false;
-  units_.erase(it);
+  const auto next = units_.erase(it);
+  if (id < unit_slots_.size()) unit_slots_[id] = 0;
+  index_units(static_cast<std::size_t>(next - units_.begin()));
   // Anything aiming at it forgets it: a stale handle reads as dead rather than
   // as somebody else, which is the whole point of never reusing ids.
   for (Combatant& unit : units_) {
@@ -1161,6 +1274,7 @@ bool CombatSystem::reclass(ObjectId id, ClassIndex to) {
   unit->anim = kAnimIdle;
   unit->attacks = 0;
   unit->last_attack_time = 0;
+  unit->last_strike_time = 0;
   unit->next_action_time = 0;
   // The constructor's zeros (0x005d3170); what the mutation copies across
   // was not read to include them, so the fresh object starts unpicked.
@@ -1192,12 +1306,23 @@ std::size_t CombatSystem::reconcile(World& world) {
   // ascending id order either way, which is what `add`'s contract promises and
   // what makes iteration order reproducible.
   std::vector<Combatant> merged;
-  merged.reserve(units_.size());
+  // Most turns have identical membership. Delay allocating and copying
+  // combatants until the first differing ID, including removals at the tail.
+  bool changed = false;
   std::vector<ObjectId> enrolled;
 
   std::size_t mine = 0;
   for (const WorldObject& slot : objects) {
     if (!is_combat_object(slot)) continue;
+    if (!changed) {
+      if (mine < units_.size() && units_[mine].id == slot.id) {
+        ++mine;
+        continue;
+      }
+      changed = true;
+      merged.reserve(units_.size());
+      merged.insert(merged.end(), units_.begin(), units_.begin() + static_cast<std::ptrdiff_t>(mine));
+    }
     // Anything of ours below this object's id no longer has an object.
     while (mine < units_.size() && units_[mine].id < slot.id) ++mine;
     if (mine < units_.size() && units_[mine].id == slot.id) {
@@ -1242,7 +1367,17 @@ std::size_t CombatSystem::reconcile(World& world) {
     merged.push_back(fresh);
   }
 
-  units_ = std::move(merged);
+  if (changed) {
+    units_ = std::move(merged);
+    unit_slots_.clear();
+    index_units(0);
+  } else {
+    while (units_.size() > mine) {
+      const auto id = units_.back().id;
+      if (id < unit_slots_.size()) unit_slots_[id] = 0;
+      units_.pop_back();
+    }
+  }
   // The enrolled stamina is the world's from here on: combat takes the
   // world's copy at each turn and each blow (`pull_stamina`).
   for (const ObjectId id : enrolled) {
@@ -1851,7 +1986,17 @@ BlowSide CombatSystem::blow_side(World& world, const Combatant& who,
   side.max_health = max_health_of(who);
   side.max_stamina = max_stamina_of(who);
   side.attack = attack_of(who);
+  if (spec.attack_range) side.attack_range = attack_range_of(who);
   side.armour = who.stats.armour_slash;
+  side.pierce_armour = who.stats.armour_pierce;
+  side.damage_type = spec.damage_type;
+  side.legacy_charge = spec.legacy_charge;
+  side.legacy_full_armor = spec.legacy_full_armor;
+  side.legacy_penetrating = spec.legacy_penetrating;
+  side.legacy_spread_damage = spec.legacy_spread_damage;
+  // II 0x004ffd83 and 0x004ffd9e add the same-target attack count to
+  // effective level, and 0x00515150 resets that count on a target change.
+  side.legacy_skill_bonus = spec.legacy_combat_skill ? who.attacks : 0;
   side.level = who.level;
   side.class_damage = spec.damage;
   side.specials = side.unit ? spec.specials : 0;
@@ -1906,10 +2051,14 @@ BlowOutcome CombatSystem::preview(World& world, ObjectId attacker, ObjectId defe
   pull_stamina(world, *a);
   pull_stamina(world, *d);
   const DamageFormulaParams& params = damage_formula_params(world);
-  const BlowRules rules{favoured_addend_, bloodlust(), now};
+  const BlowSide attacker_side = blow_side(world, *a, params, now);
+  const BlowSide defender_side = blow_side(world, *d, params, now);
+  BlowRules rules{favoured_addend_, bloodlust(), now};
+  if (!attacker_side.unit) {
+    rules.counter_percent = counters_.damage_percent(a->class_index, d->class_index, counter_mode_);
+  }
   Rng copy = world.rng();
-  return calculate_blow(blow_side(world, *a, params, now), blow_side(world, *d, params, now),
-                        rules, constants_, copy);
+  return calculate_blow(attacker_side, defender_side, rules, constants_, copy);
 }
 
 namespace {
@@ -2116,7 +2265,10 @@ void CombatSystem::enter_dying(World& world, Combatant& unit, GameTime now) {
   // death of a unit on the map (0x005db270).
   if (world_bound_) {
     if (const ObjectState* state = world.state(id); state != nullptr && state->is_held()) {
-      destroy_object(nullptr, world, id);
+      // Combat can kill a held unit while the scheduler is already running.
+      // Retire its threads now, before an already queued idle call resumes.
+      const CommandSystem* commands = command_system(world);
+      destroy_object(commands == nullptr ? nullptr : commands->scheduler(), world, id);
       return;
     }
   }
@@ -2331,6 +2483,56 @@ void note_building_damage(World& world, ObjectId victim, std::int32_t removed) {
   if (state != nullptr && state->flags.is_building) state->damage_taken += removed;
 }
 
+/// Imperivm II's damage virtual for a building, 0x004d7200, read with REA.
+/// When the class says `is_central_building` (`[class+0x410]`, the parser at
+/// 0x005d882e) -- a town hall, a village, a catapult -- the hit is split before
+/// the building takes it: the share `amount - health * amount / maxhealth`,
+/// on the health before the hit, goes to the settlement (0x00506b00), which
+/// multiplies it by `DamageAmplify` (200) over 100 and deals it through the
+/// damage virtual to one unit of its holder, drawn `Range(0, count - 1)` on
+/// the synchronised generator -- no draw and no damage with an empty holder.
+/// The building keeps the rest, at least 1. So a whole building takes the
+/// whole hit and a battered one passes most of it to the men inside: a
+/// manned town hall outlasts an empty one. A gate or a wall tower is not
+/// central and takes every point.
+///
+/// **Not a catapult.** `CVXCatapult`'s vtable (0x0073c464, installed by its
+/// factory at 0x00494750) overrides the slot with 0x004deee0, which stores the
+/// health and nothing more, so a catapult -- the Roman tower -- takes every
+/// point though its class says central. The town-hall family (0x0073abb0, by
+/// 0x0048c700) and `CVXTeleport` (0x0073bc24) keep 0x004d7200.
+///
+/// **Not reproduced:** the first test of 0x004d7200, a class compared with a
+/// global (`DAT_008c79e4`) for which the hit is refused entirely, whose class
+/// was not identified; and the `house_pop_bonus` population loss after it.
+std::int32_t CombatSystem::central_share(World& world, const Combatant& building,
+                                         std::int32_t amount) {
+  if (!central_share_ || !world_bound_ || amount <= 0) return amount;
+  const WorldObject* slot = world.find(building.id);
+  if (slot == nullptr || !slot->state.flags.is_building) return amount;
+  if (slot->object != nullptr && slot->object->is_a(NativeClass::catapult)) return amount;
+  const ClassGraph* graph = world.class_graph();
+  if (graph == nullptr || slot->class_index == kNoClass) return amount;
+  const auto flag = graph->property(slot->class_index, "is_central_building");
+  if (flag.empty() || to_int(flag, 0) == 0) return amount;
+  const std::int32_t max_health = max_health_of(building);
+  if (max_health <= 0) return amount;
+  const std::int32_t share = static_cast<std::int32_t>(
+      amount - static_cast<std::int64_t>(building.health) * amount / max_health);
+  if (Settlement* set = siege_settlement_of(world, building.id); set != nullptr) {
+    const std::vector<ObjectId>& inside = set->holder.units;
+    if (!inside.empty()) {
+      const auto at = world.rng().between(0, static_cast<std::int32_t>(inside.size()) - 1);
+      const ObjectId victim = inside[static_cast<std::size_t>(at)];
+      const std::int64_t amplified =
+          static_cast<std::int64_t>(constants_.damage_amplify) * share / 100;
+      if (amplified > 0) (void)apply_damage(world, victim, static_cast<std::int32_t>(amplified));
+    }
+  }
+  const std::int32_t kept = amount - share;
+  return kept < 2 ? 1 : kept;
+}
+
 bool CombatSystem::take_health(World& world, ObjectId id, std::int32_t delta, GameTime now) {
   Combatant* unit = mutable_find(id);
   if (unit == nullptr || !unit->alive || unit->action == Action::dying) return false;
@@ -2354,7 +2556,7 @@ bool CombatSystem::take_health(World& world, ObjectId id, std::int32_t delta, Ga
   }
   // 0x005a7720: the amount clamped to the health left and stored; a building
   // stops at zero and stays (`dies_at_no_health`).
-  const std::int32_t amount = -delta;
+  const std::int32_t amount = central_share(world, *unit, -delta);
   const std::int32_t removed = amount < before ? amount : (before > 0 ? before : 0);
   unit->health = before - removed;
   note_building_damage(world, id, removed);
@@ -2389,7 +2591,11 @@ void CombatSystem::deal(World& world, ObjectId attacker_id, ObjectId defender_id
   const DamageFormulaParams& params = damage_formula_params(world);
   const BlowSide a = blow_side(world, *attacker, params, now);
   const BlowSide d = blow_side(world, *defender, params, now);
-  const BlowRules rules{favoured_addend_, bloodlust(), now};
+  BlowRules rules{favoured_addend_, bloodlust(), now};
+  if (!a.unit) {
+    rules.counter_percent =
+        counters_.damage_percent(attacker->class_index, defender->class_index, counter_mode_);
+  }
   const BlowOutcome out = calculate_blow(a, d, rules, constants_, world.rng());
   last_blow_ = out;
   const PlayerId by = a.unit ? attacker->owner : kNoPlayer;
@@ -2472,6 +2678,7 @@ std::int32_t CombatSystem::apply_damage(World& world, ObjectId victim, std::int3
   Combatant* unit = mutable_find(victim);
   if (unit == nullptr || !unit->alive || unit->action == Action::dying) return 0;
   if (amount < 0) amount = 0;
+  amount = central_share(world, *unit, amount);
   const std::int32_t before = unit->health;
   unit->health -= amount;
   const bool mortal = dies_at_no_health(world, world_bound_, victim);
@@ -2485,10 +2692,14 @@ std::int32_t CombatSystem::apply_damage(World& world, ObjectId victim, std::int3
 }
 
 bool CombatSystem::kill(World& world, ObjectId id) {
+  return kill(world, id, now_);
+}
+
+bool CombatSystem::kill(World& world, ObjectId id, GameTime now) {
   Combatant* unit = mutable_find(id);
   if (unit == nullptr || !unit->alive || unit->action == Action::dying) return false;
   unit->health = 0;
-  enter_dying(world, *unit, now_);
+  enter_dying(world, *unit, now);
   return true;
 }
 
@@ -2513,6 +2724,15 @@ std::int32_t CombatSystem::max_health(ObjectId id) const noexcept {
 }
 
 std::int32_t CombatSystem::attack_of(const Combatant& unit) const { return unit.stats.attack; }
+
+std::pair<std::int32_t, std::int32_t> CombatSystem::attack_range_of(
+    const Combatant& unit) const {
+  const CombatProfile spec = profile(unit.class_index);
+  if (!spec.attack_range) return {unit.stats.attack, unit.stats.attack};
+  const auto [minimum, maximum] = *spec.attack_range;
+  const auto bonus = unit.stats.attack - spec.damage;
+  return {minimum + bonus, maximum + bonus};
+}
 
 std::int32_t CombatSystem::armour_of(const Combatant& unit, DamageType type) const {
   switch (type) {
@@ -2623,7 +2843,6 @@ void CombatSystem::strike(World& world, Combatant& attacker, Combatant& defender
                           GameTime now) {
   attacker.action = Action::engaging;
   attacker.anim = kAnimEngage;
-  ++attacker.attacks;
   show_swing(world, attacker, defender, now);
 
   // The defender's *hero* is stamped here, on the swing rather than on the
@@ -2646,23 +2865,38 @@ void CombatSystem::strike(World& world, Combatant& attacker, Combatant& defender
   // launch, which is what Charge reads when it lands.
   const CombatProfile mine = profile(attacker.class_index);
   if (mine.is_ranged()) {
+    ++attacker.attacks;
     attacker.last_attack_time = now;
+    attacker.last_strike_time = now;
     launch(world, attacker, defender, now);
     return;
   }
 
   const ObjectId self = attacker.id;
   deal(world, self, defender.id, now);
-  if (Combatant* again = mutable_find(self); again != nullptr) again->last_attack_time = now;
+  if (Combatant* again = mutable_find(self); again != nullptr) {
+    ++again->attacks;
+    again->last_attack_time = now;
+    again->last_strike_time = now;
+  }
 }
 
 void CombatSystem::launch(World& world, Combatant& attacker, const Combatant& defender,
-                          GameTime now) {
+                          GameTime now, bool tower) {
   const CombatProfile mine = profile(attacker.class_index);
   Projectile shot;
   shot.shooter = attacker.id;
   shot.target = defender.id;
   shot.class_index = mine.projectile;
+  const ClassGraph* graph = world.class_graph();
+  const ObjectState* target = world.state(defender.id);
+  if (graph != nullptr && target != nullptr && target->flags.is_building &&
+      attacker.class_index != kNoClass) {
+    const auto name = graph->property(attacker.class_index, "building_projectile_class");
+    if (const ClassIndex variant = graph->lookup(name); variant != kNoClass) {
+      shot.class_index = variant;
+    }
+  }
   shot.origin = attacker.position;
   shot.aim = defender.position;
   shot.position = attacker.position;
@@ -2683,6 +2917,31 @@ void CombatSystem::launch(World& world, Combatant& attacker, const Combatant& de
   const std::int64_t distance = isqrt(distance_squared(attacker.position, defender.position));
   GameTime flight = distance * 1000 / kProjectileSpeed;
   if (flight < 1) flight = 1;
+  if (tower && mine.attack_range) {
+    // Imperivm II 1.02, 0x005abff0 -> 0x004ff8f0. A building has effective
+    // level 1 and the projectile stores the hit after pierce defense.
+    const auto& params = damage_formula_params(world);
+    BlowSide a = blow_side(world, attacker, params, now);
+    BlowSide d = blow_side(world, defender, params, now);
+    a.level = 1;
+    if (!d.unit) {
+      d.level = 1;
+      d.armour = d.pierce_armour = 0;
+    }
+    shot.attack = scale_percent(legacy_unit_damage(a, d),
+                                counters_.damage_percent(attacker.class_index, defender.class_index,
+                                                         counter_mode_));
+    shot.shooter_class = attacker.class_index;
+    if (const auto* entities = world.entity_resolver(); graph != nullptr && entities != nullptr &&
+                                                        shot.class_index != kNoClass) {
+      const Entity* arrow = entities->resolve(graph->entity_path(shot.class_index, Season::base));
+      if (const auto* anim = arrow == nullptr ? nullptr : arrow->anim(1); anim != nullptr && anim->duration > 0) {
+        // 0x005ac1a0 starts the arrow animation. The two stock Arrow variants
+        // have the same duration, and Fire_Arrow has only one variant.
+        flight = anim->duration;
+      }
+    }
+  }
   shot.impact = now + flight;
 
   shots_.push_back(shot);
@@ -2714,6 +2973,24 @@ void CombatSystem::land(World& world, const Projectile& shot, GameTime now) {
       CombatEvent{CombatEvent::Kind::impact, now, shot.shooter, shot.target, shot.attack, 0});
 
   if (shot.ground) {
+    const auto* graph = world.class_graph();
+    const auto* entities = world.entity_resolver();
+    if (graph != nullptr && entities != nullptr && shot.shooter_class != kNoClass) {
+      const auto name = graph->property(shot.shooter_class, "projectile_explosion");
+      const ClassIndex explosion = graph->lookup(name);
+      if (explosion != kNoClass) {
+        const Entity* entity = entities->resolve(graph->entity_path(explosion, Season::base));
+        const EntityAnim* anim = entity == nullptr ? nullptr : entity->anim(1);
+        if (anim != nullptr && anim->duration > 0) {
+          Projectile effect;
+          effect.class_index = explosion;
+          effect.origin = effect.aim = shot.aim;
+          effect.launched = now;
+          effect.impact = now + anim->duration;
+          impact_effects_.push_back(effect);
+        }
+      }
+    }
     land_on_ground(world, shot, now);
     // A catapult's shot is a world object (0x004e47c0 takes a synchronous
     // handle) and is deleted when it lands.
@@ -2722,16 +2999,29 @@ void CombatSystem::land(World& world, const Projectile& shot, GameTime now) {
   }
 
   // 0x004d9bb0: the dealer, with the shooter as it is now, only while the
-  // shooter and the target both exist and are not dead and the target is
-  // not held in a building or a ship. The blow reads the shooter's attack
-  // and level afresh, and nothing else is struck: a targeted shot has no
-  // splash.
+  // target is alive and outside its holder. Imperivm II tower arrows carry
+  // their damage from launch. Other arrows use a living shooter's current
+  // attack and level. Targeted arrows have no splash.
   const Combatant* target = find(shot.target);
   const Combatant* shooter = find(shot.shooter);
   const auto standing = [](const Combatant* c) {
     return c != nullptr && c->alive && c->action != Action::dying;
   };
   const ObjectState* held = world_bound_ ? world.state(shot.target) : nullptr;
+  if (shot.shooter_class != kNoClass && standing(target) && (held == nullptr || !held->is_held())) {
+    const PlayerId owner = target->owner;
+    const bool unit = held != nullptr && held->flags.is_unit;
+    const auto class_health = profile(target->class_index).max_health;
+    const bool killed = take_health(world, shot.target, -shot.attack, now);
+    const auto* after = find(shot.target);
+    events_.push_back({CombatEvent::Kind::strike, now, shot.shooter, shot.target,
+                       shot.attack, after == nullptr ? 0 : after->health});
+    if (auto* match = match_system_of(world); match != nullptr) {
+      if (unit) match->record_blow_damage(kNoPlayer, owner, shot.attack);
+      if (killed) match->record_blow_kill(kNoPlayer, owner, class_health);
+    }
+    return;
+  }
   if (standing(target) && standing(shooter) && (held == nullptr || !held->is_held())) {
     deal(world, shot.shooter, shot.target, now);
   }
@@ -2776,6 +3066,25 @@ void CombatSystem::land_on_ground(World& world, const Projectile& shot, GameTime
         counters_.damage_percent(shot.shooter_class, victim->class_index, counter_mode_);
     const std::int64_t blow = percent * base / 100;
     now_ = now;
+    // An enemy catapult hit on an outpost also hurts the soldiers inside.
+    // Use a snapshot because a death can remove a unit from the holder.
+    const auto* source = world.state(shot.shooter);
+    const auto* economy = economy_of(world);
+    const auto* fort = economy == nullptr ? nullptr : economy->settlements().for_object(id);
+    if (blow > 0 && source != nullptr && fort != nullptr && fort->anchor == id &&
+        fort->is_outpost() && world.players().is_enemy(source->owner, fort->owner)) {
+      const auto occupants = fort->holder.units;
+      const auto holder = fort->holder.object;
+      const auto attacker = source->owner;
+      const auto damage = static_cast<std::int32_t>(std::max<std::int64_t>(1, blow / 8));
+      for (const auto occupant : occupants) {
+        const auto* soldier = world.state(occupant);
+        if (soldier != nullptr && soldier->flags.is_unit && soldier->health > 0 &&
+            soldier->holder == holder && world.players().is_enemy(attacker, soldier->owner)) {
+          (void)apply_damage(world, occupant, damage, shot.shooter);
+        }
+      }
+    }
     (void)apply_damage(world, id, static_cast<std::int32_t>(blow < 0 ? 0 : blow), shot.shooter);
   }
 }
@@ -2828,11 +3137,12 @@ bool CombatSystem::fire_arrow(World& world, ObjectId tower, ObjectId target, Gam
   const Combatant* victim = find(target);
   if (shooter == nullptr || victim == nullptr) return false;
   shooter->last_attack_time = now;
+  shooter->last_strike_time = now;
   ++shooter->attacks;
   // 0x0041e6c0: the victim's squad hears it was attacked, by the tower. No
   // army stamp: `Building::Attack` calls no virtual on its target.
   record_squad_attacked(world, target, tower, now);
-  launch(world, *shooter, *victim, now);
+  launch(world, *shooter, *victim, now, /*tower=*/true);
   return true;
 }
 
@@ -3154,7 +3464,10 @@ bool CombatSystem::blow(World& world, ObjectId id, ObjectId target, GameTime now
     }
   }
   // The last-attack time, and a hidden attacker shown (0x005dc8a0).
-  if (Combatant* again = mutable_find(id); again != nullptr) again->last_attack_time = now;
+  if (Combatant* again = mutable_find(id); again != nullptr) {
+    again->last_attack_time = now;
+    again->last_strike_time = now;
+  }
   if (ObjectState* state = world.mutable_state(id); state != nullptr && state->flags.hidden) {
     state->flags.hidden = false;
   }
@@ -3165,6 +3478,42 @@ void CombatSystem::training_blow(World& world, Combatant& attacker, Combatant& d
                                  GameTime now) {
   const ObjectId by = attacker.id;
   const ObjectId victim = defender.id;
+  if (profile(attacker.class_index).attack_range) {
+    const auto& params = damage_formula_params(world);
+    const BlowSide a = blow_side(world, attacker, params, now);
+    const BlowSide d = blow_side(world, defender, params, now);
+    const auto limit = std::max(0, d.health - std::max(1, d.max_health / 10));
+    const auto damage = std::clamp(legacy_unit_damage(a, d), 0, limit);
+    if (damage == 0) return;
+
+    const auto* source = world.state(by);
+    const auto* partner = world.state(victim);
+    auto* heroes = hero_system_of(world);
+    if (heroes != nullptr && d.max_health > 0 && source != nullptr && partner != nullptr &&
+        source->flags.training && partner->flags.training) {
+      // Imperivm II 1.02, 0x515577. Award the difference between the two
+      // health-weighted experience totals, truncating each before subtraction.
+      std::int32_t levels = 4;
+      if (const auto* env = env_of(world)) (void)env->constant("MaxTrain1Level", levels);
+      if (levels > 0) {
+        const auto level = heroes->inherent_level(by);
+        const auto base = level / levels * levels;
+        const auto next = base + levels - (base == 0 ? 1 : 0);
+        const auto span = heroes->experience_for_level(next + 1) -
+                          heroes->experience_for_level(base + 1);
+        const auto award = (static_cast<std::int64_t>(d.health) * span / d.max_health) -
+                           (static_cast<std::int64_t>(d.health - damage) * span / d.max_health);
+        if (award > 0) {
+          (void)heroes->set_experience(
+              world, by, heroes->experience(by) + static_cast<std::int32_t>(award));
+        }
+      }
+    }
+    now_ = now;
+    (void)apply_damage(world, victim, damage, by);
+    return;
+  }
+
   // What leaves the target a tenth of its maximum, never below 0.
   std::int32_t cap = defender.health - max_health_of(defender) / 10;
   if (cap < 0) cap = 0;
@@ -3198,7 +3547,7 @@ void CombatSystem::advance(World& world, const Turn& turn) {
   // during a match, and a system that returned on an empty population would
   // never notice the first one that appeared. See `reconcile`.
   reconcile(world);
-  if (units_.empty() && shots_.empty()) return;
+  if (units_.empty() && shots_.empty() && impact_effects_.empty()) return;
 
   // Everything below is scheduled at an absolute game time, so the result does
   // not depend on where turn boundaries fall. `turn.start` is `gametime + 1`,
@@ -3221,6 +3570,31 @@ void CombatSystem::advance(World& world, const Turn& turn) {
         // world since the last turn is this turn's stamina.
         unit.stamina = state->stamina;
       }
+    }
+  }
+
+  std::erase_if(impact_effects_, [begin](const Projectile& effect) {
+    return effect.impact <= begin;
+  });
+  constexpr GameTime decay_interval = 500;
+  std::vector<ObjectId> decaying;
+  if (world_bound_ && constants_.catapult_decay_speed > 0) {
+    const GameTime grace = std::max(0, constants_.catapult_empty_grace);
+    for (Combatant& unit : units_) {
+      if (unit.health <= 0 || !profile(unit.class_index).is(CombatProfile::kLineCatapult)) continue;
+      const auto* slot = world.find(unit.id);
+      if (slot == nullptr || !slot->state.flags.built || slot->state.flags.unspawned) continue;
+      const Settlement* set = siege_settlement_of(world, unit.id);
+      if (set == nullptr || set->holder.count() > 0) {
+        unit.siege_decay_at = 0;
+        continue;
+      }
+      // The retail idle script's empty counter is local to each idle call.
+      // Carry it across commands once construction has finished.
+      if (unit.siege_decay_at == 0) {
+        unit.siege_decay_at = begin + (grace / decay_interval + 1) * decay_interval;
+      }
+      if (unit.siege_decay_at <= end) decaying.push_back(unit.id);
     }
   }
 
@@ -3271,6 +3645,27 @@ void CombatSystem::advance(World& world, const Turn& turn) {
         unit_when = t;
         unit_index = i;
       }
+    }
+
+    Combatant* decay = nullptr;
+    for (const ObjectId id : decaying) {
+      Combatant* candidate = mutable_find(id);
+      if (candidate == nullptr || candidate->health <= 0 ||
+          candidate->siege_decay_at > end) continue;
+      if (decay == nullptr || candidate->siege_decay_at < decay->siege_decay_at) {
+        decay = candidate;
+      }
+    }
+    if (decay != nullptr && (!have_shot || decay->siege_decay_at < shot_when)) {
+      now_ = decay->siege_decay_at;
+      decay->siege_decay_at += decay_interval;
+      const auto damage = static_cast<std::int64_t>(max_health_of(*decay)) *
+                          constants_.catapult_decay_speed / 200;
+      if (damage > 0) {
+        apply_damage(world, decay->id, static_cast<std::int32_t>(
+                                          std::min<std::int64_t>(decay->health, damage)));
+      }
+      continue;
     }
 
     if (!have_shot && !have_unit) break;
@@ -3382,6 +3777,9 @@ void CombatSystem::hash(std::uint64_t& accumulator) const {
     fold(static_cast<std::uint64_t>(unit.danger_time));
     fold(static_cast<std::uint64_t>(unit.action));
     fold(static_cast<std::uint64_t>(unit.next_action_time));
+    if (unit.siege_decay_at != 0) {
+      fold(static_cast<std::uint64_t>(unit.siege_decay_at));
+    }
     // Not in the dumps, and state all the same: the stored stats are only as
     // fresh as their last rebuild, so two peers that rebuilt at different
     // moments disagree here first.
@@ -3493,6 +3891,16 @@ std::int32_t read_attack(const CombatSystem& c, ObjectId id) {
   const Combatant* u = c.find(id);
   return u == nullptr ? 0 : c.attack_of(*u);
 }
+
+std::int32_t read_min_attack(const CombatSystem& c, ObjectId id) {
+  const Combatant* u = c.find(id);
+  return u == nullptr ? 0 : c.attack_range_of(*u).first;
+}
+
+std::int32_t read_max_attack(const CombatSystem& c, ObjectId id) {
+  const Combatant* u = c.find(id);
+  return u == nullptr ? 0 : c.attack_range_of(*u).second;
+}
 // `damage/0` and `armor_slash/0` have **no call site in any `.vs` file**: they
 // are reached only from the inline `<valueN script>` of the class XML --
 // `return .AsUnit.damage;`, `return .AsUnit.armor_slash;` -- which the info
@@ -3504,6 +3912,11 @@ std::int32_t read_attack(const CombatSystem& c, ObjectId id) {
 std::int32_t read_armor_slash(const CombatSystem& c, ObjectId id) {
   const Combatant* u = c.find(id);
   return u == nullptr ? 0 : c.armour_of(*u, DamageType::slash);
+}
+
+std::int32_t read_armor_pierce(const CombatSystem& c, ObjectId id) {
+  const Combatant* u = c.find(id);
+  return u == nullptr ? 0 : c.armour_of(*u, DamageType::pierce);
 }
 
 
@@ -3795,6 +4208,7 @@ HostOutcome catapult_attack(CallContext& ctx, CombatSystem& combat, World& world
   if (!combat.launch_at_point(world, catapult, from, at, ctx.now + release)) {
     return HostOutcome::ok_void();
   }
+  start_anim_at(world, catapult, kAnimAttack, ctx.now);
   const std::int32_t throw_ms = catapult_throw_ms(world, catapult);
   HostOutcome out;
   out.status = script::HostStatus::suspend;
@@ -4702,6 +5116,10 @@ void define_combat_host(script::HostRegistry& registry) {
   member("Attack", 1, &host_attack);                         //  40
   member("maxstamina", 0, &read_int<&read_max_stamina>);     //   6
   member("attack", 0, &read_int<&read_attack>);              //  16
+  member("minattack", 0, &read_int<&read_min_attack>);       //  Imperivm II
+  member("maxattack", 0, &read_int<&read_max_attack>);
+  member("defense_slash", 0, &read_int<&read_armor_slash>);
+  member("defense_pierce", 0, &read_int<&read_armor_pierce>);
   member("damage", 0, &read_int<&read_attack>);              //  inline only
   member("armor_slash", 0, &read_int<&read_armor_slash>);    //  inline only
   member("range", 0, &host_range);                           //  10

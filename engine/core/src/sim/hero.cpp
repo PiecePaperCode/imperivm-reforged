@@ -1,5 +1,6 @@
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/player_host.hpp"
+#include "imperivm/core/sim/reforged_ai.hpp"
 
 #include "imperivm/core/sim/squad.hpp"
 #include "imperivm/core/sim/stats.hpp"
@@ -330,6 +331,13 @@ std::int32_t HeroSystem::max_army(ObjectId id) const {
   if (record == nullptr) return 0;
   return record->max_army + constants_.units_per_administration_level *
                                 record->skills[idx(HeroSkill::administration)];
+}
+
+std::int32_t HeroSystem::max_army(const World& world, ObjectId id) const {
+  if (hero(id) != nullptr) return max_army(id);
+  const ObjectState* state = world.state(id);
+  if (state == nullptr || !state->flags.is_hero) return 0;
+  return class_int_property(world, id, "max_army", constants_.default_max_army);
 }
 
 std::int32_t HeroSystem::army_size(ObjectId id) const {
@@ -1669,6 +1677,13 @@ HostOutcome fn_time_past_last_attack(CallContext& ctx) {
   return HostOutcome::ok_with(Value::integer(static_cast<std::int32_t>(since > 0 ? since : 0)));
 }
 
+HostOutcome fn_last_attacked_unit(CallContext& ctx) {
+  HERO_STATE(ctx);
+  const HeroRecord* record = host->heroes->hero(receiver(ctx));
+  const ObjectId unit = record != nullptr ? record->army_attacked_unit : kNoObject;
+  return HostOutcome::ok_with(Value::object(kTypeObj, unit));
+}
+
 /// `GetRandomHeroClass(base, player)` -- 4 sites in two scripts, and the sole
 /// blocker of both: `ARENA_HIREHERO.VS` (45 sites) and `003 HERO.VS` (9).
 ///
@@ -2083,6 +2098,7 @@ struct Candidate {
 }
 
 /// `Druid::FindUnitToHeal` -- 136 hits, and the score is the finding.
+template <bool kImperivmII = false>
 HostOutcome fn_find_unit_to_heal(CallContext& ctx) {
   World* world = world_of(ctx);
   if (world == nullptr) return HostOutcome::failed("FindUnitToHeal: no world");
@@ -2112,13 +2128,17 @@ HostOutcome fn_find_unit_to_heal(CallContext& ctx) {
   for (const ObjectId id : found) {
     const WorldObject* other = world->find(id);
     if (other == nullptr || !caster_candidate_basics(*world, *other, self)) continue;
+    if (kImperivmII &&
+        (!other->state.flags.is_unit || !PlayerTable::is_valid(other->state.owner))) continue;
     // Allies only. `Sentry` and `Peaceful` are **not** tested here, unlike
     // `FindUnitToLearn` -- two entry points three instructions apart in the
     // executable, with different exclusion sets.
     if (world->players().is_enemy(caster->state.owner, other->state.owner)) continue;
     if (is_a(*world, *other, "RamUnit")) continue;
     if (other->state.flags.messenger) continue;
-    const std::int32_t max_health = class_int_property(*world, id, "maxhealth", 0);
+    const std::int32_t max_health = kImperivmII
+                                        ? object_max_health(*world, *other)
+                                        : class_int_property(*world, id, "maxhealth", 0);
     if (max_health <= 0 || other->state.health >= max_health) continue;
 
     const std::int32_t deficit = max_health - other->state.health;
@@ -2138,7 +2158,7 @@ HostOutcome fn_find_unit_to_heal(CallContext& ctx) {
   // The squad pass (0x00513620): predicate 0x00511e20 -- a unit, alive,
   // below its cap, not a ship, not the caster, not held, not a `RamUnit`, not
   // a messenger -- and the same score, least wins, first of equals kept.
-  const Squad* squad = (best == kNoObject && heroes != nullptr)
+  const Squad* squad = (!kImperivmII && best == kNoObject && heroes != nullptr)
                            ? fallback_squad(*world, *heroes, *caster)
                            : nullptr;
   if (squad != nullptr) {
@@ -2163,6 +2183,38 @@ HostOutcome fn_find_unit_to_heal(CallContext& ctx) {
   }
   if (best == kNoObject) return none;
   return HostOutcome::ok_with(Value::object(receiver_type(ctx), best));
+}
+
+// II uses a single host for the heal and experience-target searches.
+HostOutcome fn_find_unit_2_htl(CallContext& ctx) {
+  const std::int32_t mode = int_arg(ctx, 1);
+  if (mode == 1) return fn_find_unit_to_heal<true>(ctx);
+
+  World* world = world_of(ctx);
+  if (world == nullptr) return HostOutcome::failed("FindUnit2HTL: no world");
+  const auto none = HostOutcome::ok_with(Value::object(script::kNoType, 0));
+  HeroSystem* heroes = hero_system_of(*world);
+  const ObjectId self = receiver(ctx);
+  const WorldObject* caster = world->find(self);
+  if (caster == nullptr || heroes == nullptr || (mode != 2 && mode != 3)) return none;
+
+  // II 0x004df150 compares raw experience before the level conversion.
+  const std::int32_t experience = heroes->experience(self);
+  for (const ObjectId id :
+       caster_circle(*world, world->resolve_position(self), caster->sight)) {
+    const WorldObject* other = world->find(id);
+    if (other == nullptr || !other->state.flags.is_unit ||
+        !caster_candidate_basics(*world, *other, self)) continue;
+    if (!PlayerTable::is_valid(other->state.owner) ||
+        world->players().is_enemy(caster->state.owner, other->state.owner)) continue;
+    const std::int32_t candidate_experience = heroes->experience(id);
+    const bool eligible = mode == 2
+                              ? candidate_experience < experience / 2 &&
+                                    is_a(*world, *other, "Military")
+                              : candidate_experience > experience;
+    if (eligible) return HostOutcome::ok_with(Value::object(receiver_type(ctx), id));
+  }
+  return none;
 }
 
 /// `Druid::FindUnitToRevitalize` -- 7 sites, the sole blocker of two scripts,
@@ -2494,7 +2546,7 @@ HostOutcome fn_get_best_cripple_target(CallContext& ctx) {
 /// strictly below the argument.
 ///
 /// The argument is an absolute ceiling, and the enchantress's script computes it
-/// from two constants: `level = GetConst("TeachingLevel1")`, raised to
+/// directly in II (4, then 10), or in III from `TeachingLevel1`, raised to
 /// `TeachingLevel2` once `Ancestral Knowledge` is researched.
 ///
 /// *ILevel* is `inherentlevel` and not `level` -- two different numbers that the
@@ -2555,11 +2607,22 @@ HostOutcome fn_find_unit_below_ilevel(CallContext& ctx) {
     return teachable(other);
   };
 
+  const auto training_goal = reforged_teaching_limit(*world, self, kNoObject);
+  // II's FindUnitBelowILevel excludes the teacher from the search.
+  const bool enchantress = is_a(*world, *caster, "IEnchantress");
   ObjectId kept = kNoObject;
   for (const ObjectId id :
        caster_circle(*world, world->resolve_position(self), caster_sight(*world, self))) {
     const WorldObject* other = world->find(id);
     if (other == nullptr || !offered(*other)) continue;
+    if (training_goal > 0 || enchantress) {
+      if (id != self && other->state.holder == kNoObject && !other->state.flags.messenger &&
+          passes(*other) && (training_goal == 0 || (heroes->inherent_level(id) < training_goal &&
+          reforged_teaching_limit(*world, self, id) > 0))) {
+        return HostOutcome::ok_with(Value::object(receiver_type(ctx), id));
+      }
+      continue;
+    }
     if (kept == kNoObject) {
       kept = id;
       continue;
@@ -2745,7 +2808,18 @@ HostOutcome fn_set_experience(CallContext& ctx) {
   HERO_STATE(ctx);
   const ObjectId id = receiver(ctx);
   if (!writable_unit(*host->world, id)) return HostOutcome::ok_void();
-  (void)host->heroes->set_experience(*host->world, id, int_arg(ctx, 1));
+  auto experience = int_arg(ctx, 1);
+  if (const auto* script = ctx.scheduler == nullptr ? nullptr : ctx.scheduler->find(ctx.script);
+      script != nullptr && script->owner.id != id) {
+    const auto goal = reforged_teaching_limit(*host->world, script->owner.id, kNoObject);
+    const auto* teacher = host->world->state(script->owner.id);
+    const auto* pupil = host->world->state(id);
+    if (goal > 0 && teacher != nullptr && pupil != nullptr && teacher->owner == pupil->owner) {
+      const auto current = host->heroes->experience(id);
+      experience = std::max(current, std::min(experience, host->heroes->experience_for_level(goal)));
+    }
+  }
+  (void)host->heroes->set_experience(*host->world, id, experience);
   return HostOutcome::ok_void();
 }
 
@@ -3317,7 +3391,8 @@ void define_hero_host(script::HostRegistry& registry) {
   member("autocast", 0, fn_autocast);
   member("FindUnitToLearn", 0, fn_find_unit_to_learn);  // 480 hits, one script
   // The four caster searches. See the section comment for the two that score.
-  member("FindUnitToHeal", 0, fn_find_unit_to_heal);              // 136 hits
+  member("FindUnit2HTL", 1, fn_find_unit_2_htl);             // Imperivm II
+  member("FindUnitToHeal", 0, fn_find_unit_to_heal<>);              // 136 hits
   member("FindUnitToRevitalize", 0, fn_find_unit_to_revitalize);  //   7 sites
   member("FindUnitToHide", 0, fn_find_unit_to_hide);              //   4, and dead in retail
   member("GetBestCurseTarget", 0, fn_get_best_curse_target);      //  36
@@ -3333,13 +3408,7 @@ void define_hero_host(script::HostRegistry& registry) {
   member("GetFinalPartyOrientation", 0, fn_get_final_party_orientation);            // 3
   member("SetFinalPartyOrientation", 1, fn_set_final_party_orientation);            // 1
   member("HasFinalPartyOrientationRequest", 0, fn_has_final_party_orientation_request);  // 1
-  // `Hero::LastAttacker/0` is **not** bound, and is not even declared: its one
-  // shipped line sits inside `HERO_SNEAK.VS`'s `/* */` block, so the census
-  // sees no call site and `declare_shipped_surface` has no entry to fill. On
-  // `ShowNotes`'s precedent that settles it. The field it would read is
-  // `HeroRecord::army_attacked_unit`, which is kept because the original writes
-  // it in the same two instructions as the stamp and because the comment beside
-  // that dead call is the best evidence in the corpus for what either means.
+  member("LastAttacker", 0, fn_last_attacked_unit);
 
   member("AvailableSkillPoints", 0, fn_available_skill_points);
   member("UseSkill", 1, fn_use_skill);

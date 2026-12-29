@@ -3,5 +3,6 @@
 file(GLOB_RECURSE IMPERIVM_TEST_SOURCES CONFIGURE_DEPENDS *.cpp)
 
 add_executable(core_tests ${IMPERIVM_TEST_SOURCES})
+target_include_directories(core_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/platform/include)
 target_link_libraries(core_tests PRIVATE imperivm_core)
 add_test(NAME core_tests COMMAND core_tests)

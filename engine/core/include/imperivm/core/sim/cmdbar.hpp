@@ -73,12 +73,12 @@
 //     tooltip;
 //   * hidden slots stay hidden.
 //
-// ## Not ported, and why
+// ## Partial interface behavior
 //
-//   * `mod=` (`[def+0x7c]`: `no` 0, `yes` 1, else 2) shows a row only without
-//     Ctrl (0), only with it (1) or always (2); `menu=` (`[def+0x5c]`) is a
-//     sub-menu's number that the pending row's must match. No shipped row
-//     carries either, so every row is "always" and "menu 0".
+//   * `mod=` (`[def+0x7c]`: `no` 0, `yes` 1, else 2) and `menu=` (`[def+0x5c]`)
+//     are represented by the command model. Imperivm II's `mod=yes` rows are
+//     modifier-only 250-unit transfers; the user-facing interface suppresses
+//     them while scripts can still issue the rows. `menu` remains unported.
 //   * `researchverifier=` (`[def+0x16c]`), a player-level verifier the judge
 //     prefers to the group verifier: no shipped row carries it.
 //   * While a row waits for its target the original's bar shows `CmdCancel`
@@ -227,6 +227,9 @@ class CommandBar {
   /// selection, so a local press and a remote one run the same code.
   Press press(PlayerId player, std::string_view name, std::span<const ObjectId> actors,
               Flags flags);
+  /// Issue a verified row for a computer player through the script/order path.
+  Press press_ai(PlayerId player, std::string_view name, std::span<const ObjectId> actors,
+                 Flags flags);
   bool aim(PlayerId player, std::string_view name, std::span<const ObjectId> actors,
            const OrderTarget& target, Flags flags);
 

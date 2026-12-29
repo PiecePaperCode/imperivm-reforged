@@ -164,6 +164,10 @@ Status CommandTable::merge(std::span<const std::byte> xml) {
     def.cost_stamina = doc.attribute_int(n, "coststamina", 0);
     def.exec_delay = doc.attribute_int(n, "execdelay", 0);
     def.priority = doc.attribute_int(n, "priority", 0);
+    const std::string_view modifier_mode = doc.attribute(n, "mod");
+    def.modifier_mode = equal_fold(modifier_mode, "no") ? CommandModifierMode::without
+                        : equal_fold(modifier_mode, "yes") ? CommandModifierMode::with
+                                                            : CommandModifierMode::either;
     def.offset = doc.attribute_int(n, "offset", 0) != 0;
     // The two display strings, which the `rollover` family formats and nothing
     // in the simulation reads. 384 of the 404 rows carry a `rollover` and 253
@@ -213,6 +217,12 @@ Status CommandTable::merge(std::span<const std::byte> xml) {
     append(std::move(def));
   }
   return {};
+}
+
+bool command_available_to_user(World& world, const CommandDef& def) noexcept {
+  if (def.modifier_mode != CommandModifierMode::with) return true;
+  const EconomySystem* economy = economy_of(world);
+  return economy == nullptr || !economy->imperivm_ii_capture_rules();
 }
 
 bool class_lists_command(const ClassGraph& graph, ClassIndex cls, const CommandDef& row) {
@@ -758,7 +768,14 @@ bool CommandSystem::launch(World& world, ObjectId id, Command& command, GameTime
 
 std::uint32_t CommandSystem::chunk_of(World& world, ObjectId id, std::string_view verb,
                                       CommandArgKind kind, bool count_miss) {
-  const std::string_view path = script_for(world, id, verb, kind);
+  std::string_view path = script_for(world, id, verb, kind);
+  const auto* slot = verb == default_verb_ ? world.find(id) : nullptr;
+  const auto* match = slot != nullptr && slot->state.flags.messenger ? match_system_of(world) : nullptr;
+  // Senate messengers are actors. They can take sequence orders, but must
+  // hold their marks between those orders instead of running their class AI.
+  if (!path.empty() && match != nullptr && match->rules().map_name == "Senate") {
+    path = "data/subai/object_idle.vs";
+  }
   if (path.empty()) return script::kNoChunk;
 
   // **The file has to be compiled before it can be spawned, and nothing else
@@ -960,7 +977,7 @@ void CommandSystem::after_slice(World& world, script::ScriptId script) {
   const script::ScriptRecord* record = scheduler_->find(script);
   if (record == nullptr || !record->dead || record->owner.type != kTypeObj) return;
   const ObjectId id = record->owner.id;
-  const CommandQueue* q = find(id);
+  CommandQueue* q = find(id);
   if (q == nullptr || q->entries.empty() || q->entries.front().script != script) return;
   // **A command whose script trapped is ended, and the next waits for the
   // command pass -- an engine choice, not the original's rule.** 0x0069f7a0
@@ -980,13 +997,24 @@ void CommandSystem::after_slice(World& world, script::ScriptId script) {
   // next command starts a pass later, as every command's did before the
   // end was made synchronous.
   const bool trapped = record->execution.status == script::ExecStatus::failed;
-  end_slot(world, id, /*canceled=*/false, /*start_next=*/!trapped);
+  // An idle script can hand off to an order that returns immediately,
+  // spawning a fresh idle forever. Each thread stays below its own budget
+  // while the wheel never advances or releases finished threads. Defer
+  // only this object's next head, preserving pending orders for service().
+  if (q->completion_time != scheduler_->now()) {
+    q->completion_time = scheduler_->now();
+    q->instant_completions = 0;
+  }
+  constexpr unsigned kMaxInstantCompletions = 64;
+  const bool defer = ++q->instant_completions >= kMaxInstantCompletions;
+  end_slot(world, id, /*canceled=*/false, /*start_next=*/!trapped && !defer);
 }
 
 void CommandSystem::advance(World& world, const Turn& turn) {
   // Ascending id, which is spawn order. `service` never inserts a queue, so the
   // vector cannot move under this walk.
   for (Entry& entry : queues_) {
+    entry.queue.instant_completions = 0;
     service(world, entry, turn.time);
     track_formation(world, entry);
   }
@@ -1641,6 +1669,7 @@ std::size_t CommandSystem::issue(World& world, std::span<const ObjectId> actors,
                                  const CommandDef& def, Point point, ObjectId object, bool replace,
                                  bool modifier, std::int32_t player_arg, bool user,
                                  std::optional<Point> anchor) {
+  if (user && !command_available_to_user(world, def)) return 0;
   // Every unit handed the order is marked commanded first, enabled or not
   // (0x004ef410..0x004ef480): a unit by its own flag, a hero by his army's
   // (0x005f5520 applying 0x004e7890 to his formation). **The hero himself is
@@ -3072,7 +3101,17 @@ HostOutcome goto_attack_impl(CallContext& ctx) {
   order.look_around = ctx.count() > 3 && goto_flag(ctx.arg(3));
   order.give_up = ctx.count() > 4 && ctx.arg(4).is_integer() ? ctx.arg(4).as_integer() : -1;
   order.lock_destination = true;
-  return run_goto(ctx, *self.world, *self.movement, self.id, order);
+  HostOutcome outcome = run_goto(ctx, *self.world, *self.movement, self.id, order);
+  // A route can finish before a newly spawned unit joins the combat roster.
+  // ENCHANTRESS_TEACH.VS immediately repeats GotoAttack while InRange is
+  // false. Yield on an inconsistent arrival so the world can advance.
+  if (outcome.status == script::HostStatus::ok && outcome.value.truthy_scalar() &&
+      combat != nullptr && combat->world_bound() && target != kNoObject && target != self.id &&
+      self.world->find(target)->state.flags.is_unit &&
+      (self.world->state(self.id)->is_held() || !combat->in_range(self.id, target))) {
+    return {script::HostStatus::suspend, Value::boolean(false), 100, nullptr};
+  }
+  return outcome;
 }
 
 /// `GotoEnter(dest, range, slice, flag, give_up)` -- `Unit::GotoEnter`

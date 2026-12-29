@@ -42,11 +42,13 @@ import pytest
 
 import corpus
 from conftest import requires_game
+from imperivm.formats.bfhp import BlockFile, build_plan
 
 pytestmark = requires_game
 
 NUMANTIA = "Adventures/GreatBattles/2_Great_Battles_Numantia.bfhp"
 CROSSROADS = "Scenarios/Crossroads.BFHP"
+ARENA_II = "Scenarios/Arena of Sorrow.BFHP"
 # The seat whose barracks is British, a `Caserma` with `s` for a swordsman:
 # Crossroads' seats draw their faction from the world's generator, and on the
 # app's seed 1 Britain is seat 3. `gbr.exe`'s `rand` is the high dword of
@@ -66,8 +68,12 @@ def app(game_dir) -> Path:
     if not candidates:
         pytest.skip("the app is not built")
     path = max(candidates, key=lambda p: p.stat().st_mtime)
+    probe_map = next((name for name in (CROSSROADS, ARENA_II, NUMANTIA)
+                      if (game_dir / name).is_file()), None)
+    if probe_map is None:
+        pytest.skip("no supported scenario is in this installation")
     probe = subprocess.run(
-        [str(path), "--game", str(game_dir), "--map", CROSSROADS, "--frames", "2", *SIZE],
+        [str(path), "--game", str(game_dir), "--map", probe_map, "--frames", "2", *SIZE],
         capture_output=True, text=True, timeout=120,
     )
     if probe.returncode != 0:
@@ -164,6 +170,125 @@ def entity_files(game_dir: Path, stem: str) -> list[str]:
     return [s.get("file") for s in ET.fromstring(text).iter("sound")]
 
 
+def arena_with_guerrillero(game_dir: Path, directory: Path) -> Path:
+    """An Arena copy with one player-one `IMountaineer`, never written to the install."""
+    source = BlockFile(game_dir / ARENA_II)
+    object_path = next(
+        entry.name for entry in source.entries
+        if entry.name.replace("\\", "/").casefold() == "maps/1/map.obj.xml"
+    )
+    document = ET.fromstring(source.read(object_path))
+    template = next(
+        element for element in document.iter("scriptobj")
+        if int(element.get("flags", "0"), 0) & (1 << 22)
+    )
+    unit = ET.Element("scriptobj", template.attrib)
+    unit.set("class", "IMountaineer")
+    unit.set("num", str(max(int(item.get("num", "-1"))
+                            for item in document.iter("scriptobj")) + 1))
+    unit.set("player", "1")
+    flags = int(unit.get("flags", "0"), 0)
+    unit.set("flags", f"0x{(flags & ~0xFFFF) | 1:08x}")
+    document.append(unit)
+    replacement = ET.tostring(document, encoding="cp1252")
+    plan = [
+        (name, replacement if name.casefold() == object_path.casefold() else data)
+        for name, data in source.to_plan()
+    ]
+    container = directory / "Arena of Sorrow Guerrillero.bfhp"
+    container.write_bytes(build_plan(plan, source.block_size))
+    return container
+
+
+def isolated_game_with_arena(game_dir: Path, arena: Path, directory: Path) -> Path:
+    """Link the installation into a temporary root, replacing only the Arena container."""
+    root = directory / "game"
+    root.mkdir()
+    for item in game_dir.iterdir():
+        if item.name.casefold() != "scenarios":
+            (root / item.name).symlink_to(item, target_is_directory=item.is_dir())
+    scenarios = root / "Scenarios"
+    scenarios.mkdir()
+    for item in (game_dir / "Scenarios").iterdir():
+        if item.name.casefold() != Path(ARENA_II).name.casefold():
+            (scenarios / item.name).symlink_to(item, target_is_directory=item.is_dir())
+    (scenarios / Path(ARENA_II).name).symlink_to(arena)
+    return root
+
+
+def sound_on(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "settings.ini").write_text(
+        "[Options]\nSoundFX=1\nSpeech=1\nSpeechVolume=100\n"
+    )
+    return directory
+
+
+def scenario_with_scripted_attack_timestamp(game_dir: Path, directory: Path) -> Path:
+    """The notice fixture with the capture script's timestamp-only call."""
+    source = game_dir / "Scenarios" / "Notice.bfhp"
+    if not source.is_file():
+        pytest.skip("the notice regression scenario is not in this installation")
+    block_file = BlockFile(source)
+    target = "Maps/1/Sequences/NoticeRegression.vs"
+    plan = block_file.to_plan()
+    for index, (name, payload) in enumerate(plan):
+        if name.casefold() != target.casefold():
+            continue
+        script = payload.decode("cp1252")
+        marker = "soldier.AsUnit().SetFood(0);"
+        assert marker in script, "the notice scenario script changed"
+        script = script.replace(
+            marker, marker + "\nsoldier.AsUnit().SetLastAttackTime();", 1
+        )
+        plan[index] = (name, script.encode("cp1252"))
+        break
+    else:
+        pytest.skip("the notice regression scenario has no notice sequence")
+
+    scenario = directory / "CaptureTimestampRegression.bfhp"
+    scenario.write_bytes(build_plan(plan, block_file.block_size))
+    return scenario
+
+
+def test_settlement_capture_notice_is_silent_without_suppressing_battle_alert(
+    app, game_dir, tmp_path, monkeypatch
+):
+    source = game_dir / "Scenarios" / "Notice.bfhp"
+    if not source.is_file():
+        pytest.skip("the notice regression scenario is not in this installation")
+    scenario = tmp_path / "CaptureSoundRegression.bfhp"
+    block_file = BlockFile(source)
+    scenario.write_bytes(build_plan(block_file.to_plan(), block_file.block_size))
+    monkeypatch.setenv("IMPERIVM_OVERVIEW_NOTICES", "1")
+
+    out = run(
+        app, game_dir,
+        ["--map", str(scenario), "--play", "--turn-interval", "50", "--frames", "250"],
+        user_dir=sound_on(tmp_path / "user"),
+    )
+
+    assert re.search(r"^overview notice: settlement captured at ", out, re.M), out
+    played = sounds(out)
+    assert not any(file.casefold() == "sounds/notifications/building captured.wav"
+                   for _, file, _, _ in played), out
+    assert any(file.casefold() == "sounds/notifications/unit attacked.wav"
+               for _, file, _, _ in played), out
+
+
+def test_capture_timestamp_does_not_play_unit_attack_sound(app, game_dir, tmp_path, monkeypatch):
+    scenario = scenario_with_scripted_attack_timestamp(game_dir, tmp_path)
+    monkeypatch.setenv("IMPERIVM_OVERVIEW_NOTICES", "1")
+    out = run(
+        app, game_dir,
+        ["--map", str(scenario), "--play", "--turn-interval", "50", "--frames", "250"],
+        user_dir=sound_on(tmp_path / "user"),
+    )
+
+    assert re.search(r"^overview notice: unit attacked at ", out, re.M), out
+    assert not any(entity.casefold() == "unitswordfight" for entity, _, _, _ in sounds(out)), out
+
+
 def test_a_right_click_order_is_acknowledged_by_the_units_voice(app, game_dir, game_data):
     command = game_data.resolve_sounds("RHastatus").get("command", "")
     assert command, "RHastatus names no command sound"
@@ -180,6 +305,55 @@ def test_a_right_click_order_is_acknowledged_by_the_units_voice(app, game_dir, g
     speech = setting(game_dir, "SpeechVolume", 52)
     assert volume == 6000 * speech // 100 - 6000, (volume, speech)
     assert pan == 0
+
+
+def test_an_iberian_guerrillero_plays_its_spanish_order_voice(app, game_dir, game_data, tmp_path):
+    if not (game_dir / ARENA_II).is_file():
+        pytest.skip(f"{ARENA_II} is not in this installation")
+    local = game_dir / "Local"
+    if not local.is_dir():
+        pytest.skip("the Local language-pack directory is not in this installation")
+    voices = next(
+        (path for path in local.iterdir() if path.name.casefold() == "spanish_voices.pak"),
+        None,
+    )
+    if voices is None:
+        pytest.skip("the Spanish companion voice pack is not in this installation")
+
+    command = game_data.resolve_sounds("IMountaineer").get("command", "")
+    stem = stem_of(command)
+    assert stem.casefold() == "voiceimountaineer", command
+    from imperivm.formats.pak import PackFile
+
+    voice_pack = PackFile(voices)
+    installed = {entry.name.replace("/", "\\").upper() for entry in voice_pack.entries}
+    clips = {
+        file.replace("/", "\\").upper()
+        for file in entity_files(game_dir, stem)
+        if file and file.replace("/", "\\").upper() in installed
+    }
+    assert clips, "VoiceIMountaineer has no clips in Spanish_Voices.pak"
+
+    fixture = arena_with_guerrillero(game_dir, tmp_path)
+    sandbox = isolated_game_with_arena(game_dir, fixture, tmp_path)
+    script = (
+        "wait:10;key:P;wait:2;select:class:IMountaineer;wait:2;"
+        "look:class:IMountaineer;wait:2;rclick:500,400;wait:3"
+    )
+    out = run(
+        app, sandbox,
+        ["--language", "Spanish", "--map", ARENA_II, "--play", "--player", "0",
+         "--frames", "60", "--input", script],
+        user_dir=sound_on(tmp_path / "user"),
+    )
+    assert re.search(r"^selected:\s+1 object\(s\) from select:class:IMountaineer$", out, re.M), out
+    assert re.search(r"^order: [1-9]\d* issued", out, re.M), out
+    played = [
+        (entity, file) for entity, file, _, _ in sounds(out)
+        if entity.casefold() == stem.casefold()
+        and file.replace("/", "\\").upper() in clips
+    ]
+    assert played, out
 
 
 def test_a_second_order_while_the_voice_speaks_is_not_acknowledged(app, game_dir):
@@ -314,5 +488,10 @@ def test_every_track_decodes_a_block_at_a_time(game_dir):
         assert m, done.stdout
         rate, channels, length, frames, reads, peak = map(int, m.groups())
         assert (rate, channels) == (44100, 2), path.name
-        assert frames == length and 80 * rate < frames < 340 * rate, (path.name, frames)
+        imperivm_ii = (game_dir / ARENA_II).is_file()
+        minimum_seconds = 70 if imperivm_ii and path.name.casefold() == "_menu.ogg" else 80
+        maximum_seconds = 500 if imperivm_ii else 340
+        assert frames == length and minimum_seconds * rate < frames < maximum_seconds * rate, (
+            path.name, frames
+        )
         assert reads > 100 and peak > 1000, (path.name, reads, peak)

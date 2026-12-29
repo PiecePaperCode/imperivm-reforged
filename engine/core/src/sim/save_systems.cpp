@@ -354,6 +354,7 @@ Status SettlementStore::deserialize(std::span<const std::byte> data) {
   }
   if (const Status status = finish(reader); !status.ok()) return status;
   settlements_ = std::move(settlements);
+  rebuild_object_index();
   return Status();
 }
 
@@ -519,6 +520,10 @@ Status SquadTable::deserialize(std::span<const std::byte> data) {
     }
   }
   squads_ = std::move(squads);
+  member_keys_.clear();
+  for (const auto& squad : squads_) {
+    for (const auto id : squad.members) index_member(id, squad.key);
+  }
   orders_ = std::move(queues);
   filed_ = std::move(filed);
   routes_ = std::move(routes);
@@ -953,6 +958,8 @@ Status MovementSystem::deserialize(std::span<const std::byte> data) {
   }
   if (const Status status = finish(reader); !status.ok()) return status;
   states_ = std::move(states);
+  endpoints_.clear();
+  for (const Entry& entry : states_) add_endpoint(entry.id, entry.state);
   formation_objects_ = std::move(formations);
   // The grid is the saved map's by now (the session sets it ahead of the
   // systems), so the build made again copies what the original builder did;
@@ -1060,6 +1067,18 @@ void CombatSystem::serialize(std::vector<std::byte>& out) const {
     bytes::put_u8(out, player);
     bytes::put_i32(out, percent);
   }
+  const auto decaying = std::count_if(units_.begin(), units_.end(), [](const Combatant& unit) {
+    return unit.siege_decay_at != 0;
+  });
+  if (decaying != 0) {
+    bytes::put_u32(out, static_cast<std::uint32_t>(decaying));
+    for (const Combatant& unit : units_) {
+      if (unit.siege_decay_at == 0) continue;
+      bytes::put_u32(out, unit.id);
+      bytes::put_i64(out, unit.siege_decay_at);
+    }
+  }
+
 }
 
 Status CombatSystem::deserialize(std::span<const std::byte> data) {
@@ -1159,13 +1178,34 @@ Status CombatSystem::deserialize(std::span<const std::byte> data) {
     experience.emplace_back(player, percent);
   }
 
+  if (reader.remaining() != 0) {
+    std::uint32_t rows = 0;
+    if (!reader.u32(rows) || rows > units.size()) return FormatError::malformed;
+    for (std::uint32_t i = 0; i < rows; ++i) {
+      ObjectId id = kNoObject;
+      GameTime due = 0;
+      if (!reader.u32(id) || !bytes::get_i64(reader, due)) return FormatError::truncated;
+      auto unit = std::lower_bound(units.begin(), units.end(), id,
+                                   [](const Combatant& entry, ObjectId key) {
+                                     return entry.id < key;
+                                   });
+      if (unit == units.end() || unit->id != id || unit->siege_decay_at != 0 || due <= 0) {
+        return FormatError::malformed;
+      }
+      unit->siege_decay_at = due;
+    }
+  }
+
   if (const Status status = finish(reader); !status.ok()) return status;
 
   now_ = now;
   death_duration_ = death;
   world_bound_ = bound;
   units_ = std::move(units);
+  unit_slots_.clear();
+  index_units(0);
   shots_ = std::move(projectiles);
+  impact_effects_.clear();
   events_ = std::move(log);
   // 0x00524460: a load clears the match cache, so the next blow fills it
   // from the loaded game. The bloodlust is the process's and stays.

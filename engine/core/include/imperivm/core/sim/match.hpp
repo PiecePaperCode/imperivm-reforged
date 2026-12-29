@@ -111,6 +111,7 @@
 /// -- was decoded. See `PlayerScoreCounters` for that history in full.
 
 #include <array>
+#include <set>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -255,6 +256,9 @@ struct MatchOptions {
   /// A value of `kNoPlayer` after `start_player` is applied is legal and means
   /// an all-computer match, which is what a conformance run wants.
   PlayerId human = kNoPlayer;
+
+  /// Observe an all-computer match without taking the map's starting seat.
+  bool all_computer = false;
 
   /// True only for a networked game. `IsMultiplayer()` answers it directly.
   bool multiplayer = false;
@@ -644,6 +648,16 @@ class MatchSystem final : public System, public WorldObserver {
   void record_blow_damage(PlayerId attacker, PlayerId victim, std::int32_t amount) noexcept;
   void record_blow_kill(PlayerId killer, PlayerId victim, std::int32_t max_health) noexcept;
 
+  // Report-only observations. Repaired gates and traded cities score at
+  // most once per attacker and target. These never affect gameplay.
+  struct CampaignProgress {
+    std::set<ObjectId> gates;
+    std::set<ObjectId> cities;
+    PlayerId last_conqueror = kNoPlayer;
+  };
+  void record_city_transfer(const World& world, ObjectId anchor, PlayerId from, PlayerId to);
+  [[nodiscard]] const CampaignProgress& progress(PlayerId player) const { return progress_[player]; }
+
   /// `Settlement::GoldSpent(n)` -- add to a player's cumulative **gold spent**.
   ///
   /// 0x005c29f0 resolves the settlement's own player record, walks to that
@@ -797,6 +811,8 @@ class MatchSystem final : public System, public WorldObserver {
   /// eight still playing loses. See `end_game`.
   void declare_team_won(const World& world, PlayerId player);
 
+  std::array<CampaignProgress, kPlayerCount> progress_{};
+  std::set<ObjectId> broken_gates_;
   MatchRules rules_;
   std::array<MatchPlayer, kPlayerCount> players_{};
   PlayerId human_ = kNoPlayer;
@@ -812,6 +828,18 @@ class MatchSystem final : public System, public WorldObserver {
 /// the simulation's definition, so a name lookup is the deterministic one.
 [[nodiscard]] MatchSystem* match_system_of(World& world) noexcept;
 [[nodiscard]] const MatchSystem* match_system_of(const World& world) noexcept;
+
+/// Final territory and surviving military for each seat in a training match.
+struct MatchHoldings {
+  int cities = 0;
+  int villages = 0;
+  int forts = 0;
+  int army = 0;
+  int breaches = 0;
+  int captures = 0;
+  int eliminations = 0;
+};
+[[nodiscard]] std::array<MatchHoldings, kPlayerCount> match_holdings(const World& world);
 
 /// One frame's answer to "is it over, and who won".
 ///
@@ -910,6 +938,9 @@ std::size_t setup_match(World& world, MatchSystem& match, const MatchRules& rule
 /// not hold yields `kNoScript` exactly as `spawn_by_name` documents. The caller
 /// compiles `victory_script_path(...)` into the library first.
 std::size_t start_victory_scripts(World& world, script::Scheduler& scheduler);
+
+/// Seconds left to retake a city, as recorded by the installed Elimination script.
+[[nodiscard]] std::int32_t elimination_countdown(World& world, PlayerId player);
 
 // --------------------------------------------------------------------------
 // the host surface

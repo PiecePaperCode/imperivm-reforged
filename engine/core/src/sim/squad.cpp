@@ -85,6 +85,7 @@ bool SquadTable::create_at(SquadKey key, ObjectId leader) {
   squad.leader = leader;
   if (leader != kNoObject) {
     squad.members.push_back(leader);
+    index_member(leader, key);
     // The first member's join arms the look (0x00445b4b); `squad_look`.
     squad.look_due = 0;
   }
@@ -97,6 +98,7 @@ bool SquadTable::join(SquadKey key, ObjectId id) {
   if (squad == nullptr || id == kNoObject) return false;
   if (squad->contains(id)) return true;
   squad->members.push_back(id);
+  index_member(id, key);
   // 0x00445b4b: a join that leaves the squad with exactly one member arms its
   // look, timer 0x28, with no delay -- `squad_look` has the reading.
   if (squad->members.size() == 1) squad->look_due = 0;
@@ -109,6 +111,7 @@ Squad* SquadTable::remove_member(SquadKey key, ObjectId id) {
   const auto it = std::find(squad->members.begin(), squad->members.end(), id);
   if (it == squad->members.end()) return nullptr;
   squad->members.erase(it);
+  unindex_member(id, key);
   // The dumps show no promotion on a leader's departure, and `DetachArmy`
   // disbands rather than reassigning, so a leaderless squad is a real state.
   if (squad->leader == id) squad->leader = kNoObject;
@@ -157,6 +160,7 @@ bool SquadTable::destroy(SquadKey key) {
   // node; this table's other ways out take it off the deques the same way, so
   // a later squad given the same index does not inherit its place.
   forget(key);
+  for (auto id : squads_[at].members) unindex_member(id, key);
   squads_.erase(squads_.begin() + static_cast<std::ptrdiff_t>(at));
   return true;
 }
@@ -172,8 +176,31 @@ Squad* SquadTable::find(SquadKey key) {
   return const_cast<Squad*>(static_cast<const SquadTable*>(this)->find(key));
 }
 
+void SquadTable::index_member(ObjectId id, SquadKey key) {
+  if (id >= 65536) return;
+  if (member_keys_.size() <= id) member_keys_.resize(id + 1);
+  auto& entry = member_keys_[id];
+  if (!entry.count++ || squad_key_less(key, entry.first)) entry.first = key;
+}
+
+void SquadTable::unindex_member(ObjectId id, SquadKey key) {
+  if (id >= member_keys_.size()) return;
+  auto& entry = member_keys_[id];
+  if (!entry.count || --entry.count == 0) {
+    entry.first = kNoSquad;
+  } else if (entry.first == key) {
+    for (const auto& squad : squads_) {
+      if (squad.key != key && squad.contains(id)) {
+        entry.first = squad.key;
+        break;
+      }
+    }
+  }
+}
+
 SquadKey SquadTable::squad_of(ObjectId id) const {
   if (id == kNoObject) return kNoSquad;
+  if (id < member_keys_.size()) return member_keys_[id].first;
   for (const Squad& squad : squads_) {
     if (squad.contains(id)) return squad.key;
   }
@@ -600,14 +627,19 @@ std::size_t run_squad_looks(World& world, SquadTable& squads, GameTime now) {
     std::int32_t value = 0;
     interval = env->constant("SquadLookIvl", value) ? value : 0;
   }
-  std::size_t looked = 0;
+  // Visibility reads the same grid for every squad. Only the squad's
+  // own enemy list and deadline change. Join before any AI consumes them.
+  std::vector<Squad*> due;
   for (Squad& squad : squads.mutable_squads()) {
-    if (squad.look_due == kSquadLookUnarmed || squad.look_due > now) continue;
-    squad_look(world, squad);
-    squad.look_due = now + interval;
-    ++looked;
+    if (squad.look_due != kSquadLookUnarmed && squad.look_due <= now) due.push_back(&squad);
   }
-  return looked;
+  world.run_ranges(due.size(), 24, [&](std::size_t first, std::size_t last) {
+    for (auto i = first; i < last; ++i) {
+      squad_look(world, *due[i]);
+      due[i]->look_due = now + interval;
+    }
+  });
+  return due.size();
 }
 
 const Squad* squad_containing(const HeroSystem& heroes, ObjectId unit) {
@@ -2664,14 +2696,14 @@ HostOutcome census_out_impl(CallContext& ctx) {
   if (world == nullptr) return HostOutcome::failed(kNoWorld);
   HeroSystem* heroes = hero_system_of(*world);
   if (heroes == nullptr) return HostOutcome::failed(kNoHeroes);
-  if (ctx.count() < 7) return HostOutcome::failed("Eval: expected four out-parameters");
+  if (ctx.count() < 6) return HostOutcome::failed("Count: expected three out-parameters");
   const CensusCall call = census_args(ctx);
   const Census census = gaika_eval(*world, *heroes, call.node, call.presence, call.viewer,
                                    0xFFFF, true, kBodies);
   ctx.out(3) = Value::integer(census.own);
   ctx.out(4) = Value::integer(census.ally);
   ctx.out(5) = Value::integer(census.enemy);
-  ctx.out(6) = Value::integer(census.enemy_hidden);
+  if (ctx.count() > 6) ctx.out(6) = Value::integer(census.enemy_hidden);
   return HostOutcome::ok_void();
 }
 
@@ -2682,7 +2714,7 @@ HostOutcome eval_out_impl(CallContext& ctx) {
   if (world == nullptr) return HostOutcome::failed(kNoWorld);
   HeroSystem* heroes = hero_system_of(*world);
   if (heroes == nullptr) return HostOutcome::failed(kNoHeroes);
-  if (ctx.count() < 7) return HostOutcome::failed("Eval: expected four out-parameters");
+  if (ctx.count() < 6) return HostOutcome::failed("Eval: expected three out-parameters");
   const CensusCall call = census_args(ctx);
   // No node manager: three zeros, and `enemy_hidden` left as the caller had it
   // (0x0043027c..0x00430290).
@@ -2697,7 +2729,7 @@ HostOutcome eval_out_impl(CallContext& ctx) {
   ctx.out(3) = Value::integer(census.own);
   ctx.out(4) = Value::integer(census.ally);
   ctx.out(5) = Value::integer(census.enemy);
-  ctx.out(6) = Value::integer(census.enemy_hidden);
+  if (ctx.count() > 6) ctx.out(6) = Value::integer(census.enemy_hidden);
   return HostOutcome::ok_void();
 }
 
@@ -4887,7 +4919,7 @@ HostOutcome train_impl(CallContext& ctx) {
   return HostOutcome::ok_with(Value::integer(answer));
 }
 
-constexpr std::size_t kEntryCount = 56;
+constexpr std::size_t kEntryCount = 58;
 
 }  // namespace
 
@@ -5205,10 +5237,12 @@ std::size_t register_squad_host(HostRegistry& registry) {
 
   // The region census. Four arities, one shape; see `gaika_eval`.
   member("Eval", 6, &eval_out_impl);             // 19
+  member("Eval", 5, &eval_out_impl);             // Imperivm II
   member("Eval", 3, &eval_total_impl);          //  8
   member("Eval", 2, &eval_total_impl);          //  2
   member("Eval", 1, &eval_total_impl);          //  0, 0x0042f1a0
   member("Count", 6, &census_out_impl<true>);   //  5
+  member("Count", 5, &census_out_impl<true>);   // Imperivm II
   member("EvalNeighbors", 6, &eval_neighbors_impl);  // 1
   // Read to the end at last; see `count_class_impl` for what the argument
   // order turned out to be and which line of the corpus was lying about it.

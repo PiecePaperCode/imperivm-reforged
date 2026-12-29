@@ -198,3 +198,17 @@ Read caller by caller (the unit side of each is in `class-tally.md`):
 * **The editor latch** is not modelled; there is no editor.
 * **The adventure's party store and restore** are not modelled, so their
   unregisters do not happen here.
+
+## Imperivm II shipyard launch
+
+The II shipyard build script calls `Settlement::CreateShip()` without a class
+argument. The handler at `0x0051f170` supplies the class name `ShipL` from
+`0x0075a000`. It assigns the shipyard's owner, places the ship at a water
+entry point, and puts it in the shipyard holder. The script then calls
+`ShowBuildAnimation`, which makes the ship available to the AI transport
+search. Reforged also supports III's separate class-name form.
+
+On the Mediterranean scenario (`Ancient world.BFHP`), AI shipyards queued
+construction before the fix but the build scripts stopped at the missing
+zero-argument call. With the call wired, the same map produced ships and
+the original AI issued boarding orders for crossings between land areas.

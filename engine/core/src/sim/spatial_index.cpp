@@ -4,6 +4,7 @@
 #include "imperivm/core/sim/spatial_index.hpp"
 
 #include <algorithm>
+#include <bit>
 
 #include "imperivm/core/sim/world.hpp"
 
@@ -11,6 +12,7 @@ namespace imperivm::core::sim {
 
 void SpatialIndex::clear() noexcept {
   cells_.clear();
+  occupied_.fill(0);
   next_arrival_ = 1;
 }
 
@@ -48,6 +50,9 @@ void SpatialIndex::unfile_cell(WorldObject& slot) noexcept {
   const auto at = std::find_if(cell.begin(), cell.end(),
                                [&slot](const Entry& entry) { return entry.id == slot.id; });
   if (at != cell.end()) cell.erase(at);
+  if (cell.empty()) {
+    occupied_[slot.spatial.cell / 64] &= ~(std::uint64_t{1} << (slot.spatial.cell % 64));
+  }
   slot.spatial.cell = -1;
 }
 
@@ -73,6 +78,7 @@ void SpatialIndex::file(WorldObject& slot) {
   // Onto the new cell's tail (0x0053ce50), with the stamp that says so.
   slot.spatial.arrival = next_arrival_++;
   cells_[static_cast<std::size_t>(cell)].push_back(Entry{slot.id, at, slot.spatial.arrival});
+  occupied_[cell / 64] |= std::uint64_t{1} << (cell % 64);
   slot.spatial.cell = cell;
 }
 
@@ -80,6 +86,7 @@ void SpatialIndex::drop(WorldObject& slot) noexcept { unfile_cell(slot); }
 
 void SpatialIndex::rebuild(std::span<WorldObject> objects, std::uint64_t next_arrival) {
   cells_.clear();
+  occupied_.fill(0);
   cells_.resize(kCells);
   next_arrival_ = std::max<std::uint64_t>(next_arrival, 1);
   for (WorldObject& slot : objects) {
@@ -90,6 +97,7 @@ void SpatialIndex::rebuild(std::span<WorldObject> objects, std::uint64_t next_ar
     const std::int32_t cell = cell_of(slot.state.position);
     cells_[static_cast<std::size_t>(cell)].push_back(
         Entry{slot.id, slot.state.position, slot.spatial.arrival});
+    occupied_[cell / 64] |= std::uint64_t{1} << (cell % 64);
     slot.spatial.cell = cell;
   }
   // Each list back into the order its objects came in. The objects are taken
@@ -108,10 +116,20 @@ void SpatialIndex::gather(const SpatialBox& box, std::vector<ObjectId>& out) con
   const std::int32_t x1 = axis_cell(box.right);
   const std::int32_t y0 = axis_cell(box.top);
   const std::int32_t y1 = axis_cell(box.bottom);
+  const auto left = ~std::uint64_t{0} << (x0 % 64);
+  const auto right = ~std::uint64_t{0} >> (63 - x1 % 64);
   for (std::int32_t cy = y0; cy <= y1; ++cy) {
-    for (std::int32_t cx = x0; cx <= x1; ++cx) {
-      for (const Entry& entry : cells_[static_cast<std::size_t>(cy * kCellsPerSide + cx)]) {
-        if (box.contains(entry.at)) out.push_back(entry.id);
+    for (auto word = x0 / 64; word <= x1 / 64; ++word) {
+      const auto index = cy * (kCellsPerSide / 64) + word;
+      auto bits = occupied_[index];
+      if (word == x0 / 64) bits &= left;
+      if (word == x1 / 64) bits &= right;
+      while (bits != 0) {
+        const auto cell = index * 64 + std::countr_zero(bits);
+        for (const Entry& entry : cells_[cell]) {
+          if (box.contains(entry.at)) out.push_back(entry.id);
+        }
+        bits &= bits - 1;
       }
     }
   }

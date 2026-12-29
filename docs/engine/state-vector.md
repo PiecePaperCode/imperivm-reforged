@@ -18,21 +18,21 @@ snapshot.
 Nine `desync.txt` files survive, from five distinct machines. The task brief said 14; the extra
 directories under `Logs/` contain only `vx.log` and `screen.bmp`, with no desync dump.
 
-| Directory | Lines | Blocks | With `handle` | Types | `Tick` | `gametime` |
+| Sample | Lines | Blocks | With `handle` | Types | `Tick` | `gametime` |
 |---|---:|---:|---:|---:|---:|---:|
-| `ASUS-Filippo-21.15.30-25.98.53.128` | 10,237 | 877 | 837 | 21 | 2 | 200 |
-| `DESKTOP-2JUN9G3-19.52.29-…194` (×2 suffix) | 18,973 | 1,483 | 968 | 26 | 25 | 14,933 |
-| `DESKTOP-2JUN9G3-19.52.29-…194` (×3 suffix) | 20,215 | 1,630 | 1,103 | 26 | 28 | 17,489 |
-| `DESKTOP-2JUN9G3-19.52.29-…194` (×4 suffix) | 19,618 | 1,392 | 1,025 | 26 | 85 | 63,329 |
-| `DESKTOP-2JUN9G3-21.34.07-…113` (×5 suffix) | 29,409 | 1,505 | 1,189 | 31 | 1,392 | 1,107,758 |
-| `LAPTOP-TOOG4MUE-21.27.09-172.26.5.136` | 40,641 | 2,198 | 1,747 | 31 | 2,141 | 1,338,613 |
-| `NB-013-20.07.17-192.168.1.247-…247` | 34,572 | 1,405 | 1,125 | 29 | 8,569 | 1,735,619 |
-| `NB-013-20.34.13-192.168.1.247-…247` | 7,113 | 585 | 537 | 21 | 2 | 200 |
-| `NB-013-20.34.13-192.168.1.247` | 7,118 | 595 | 544 | 21 | 2 | 200 |
+| `sample 4` | 10,237 | 877 | 837 | 21 | 2 | 200 |
+| `sample 5` | 18,973 | 1,483 | 968 | 26 | 25 | 14,933 |
+| `sample 6` | 20,215 | 1,630 | 1,103 | 26 | 28 | 17,489 |
+| `sample 7` | 19,618 | 1,392 | 1,025 | 26 | 85 | 63,329 |
+| `sample 8` | 29,409 | 1,505 | 1,189 | 31 | 1,392 | 1,107,758 |
+| `sample 9` | 40,641 | 2,198 | 1,747 | 31 | 2,141 | 1,338,613 |
+| `sample 1` | 34,572 | 1,405 | 1,125 | 29 | 8,569 | 1,735,619 |
+| `sample 2` | 7,113 | 585 | 537 | 21 | 2 | 200 |
+| `sample 3` | 7,118 | 595 | 544 | 21 | 2 | 200 |
 | **total** | 187,896 | **11,670** | **9,075** | **32** | | |
 
 The "1,103 objects / 31 types" figure quoted in the brief conflates two files: 1,103 is the
-handle-bearing count of the `…194×3` dump (which has 26 types); 31 types occurs in the two
+handle-bearing count of the `sample 6` dump (which has 26 types); 31 types occurs in the two
 late-game dumps. Across all nine files there are **32 distinct runtime types**.
 
 The corpus spans a useful range: three dumps at tick 2 (world as loaded, before any command has
@@ -161,10 +161,10 @@ Successive `Time:` deltas give the turn length directly:
 
 | Dump | Delta histogram |
 |---|---|
-| `…194×4` | 800 ×74, 400 ×7, 460 ×1, 669 ×1 |
-| `…113×5` | 800 ×1376, 400 ×7, 460 ×1, six one-off values 440–715 |
-| `LAPTOP-…` | 799 ×605, 800 ×198, 400 ×11, 785 ×10, 200 ×18, others |
-| `NB-013-20.07` | 200 ×8182, 202 ×35, then a long tail 211–224 |
+| `sample 7` | 800 ×74, 400 ×7, 460 ×1, 669 ×1 |
+| `sample 8` | 800 ×1376, 400 ×7, 460 ×1, six one-off values 440–715 |
+| `sample 9` | 799 ×605, 800 ×198, 400 ×11, 785 ×10, 200 ×18, others |
+| `sample 1` | 200 ×8182, 202 ×35, then a long tail 211–224 |
 
 Every session starts at `Time: 200` and runs 400 ms turns for the first seven or so ticks, then
 settles on a longer or shorter period. **The tick model is: a variable-length command turn, whose

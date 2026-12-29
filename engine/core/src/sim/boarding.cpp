@@ -245,14 +245,18 @@ std::vector<ObjectId> passengers_of(const World& world, ObjectId ship) {
   return aboard;
 }
 
-std::size_t unboard_all(World& world, ObjectId ship) {
+std::size_t unboard_all(World& world, ObjectId ship, LsaId shore) {
   const ObjectId holder = holder_of_ship(world, ship);
   if (holder == kNoObject) return 0;
   std::vector<Point> points;
   (void)unboarding_points(world, world.resolve_position(ship), points);
+  if (shore != kNoLsa) {
+    std::erase_if(points, [&](Point point) { return world.lsa().at(point) != shore; });
+  }
   // Copied: the drop rewrites the very back-links this was collected from.
   std::vector<ObjectId> aboard;
   (void)world.contents_of(holder, aboard);
+  if (shore != kNoLsa && points.size() < aboard.size()) return 0;
   std::size_t dropped = 0;
   for (const ObjectId unit : aboard) {
     if (points.empty()) break;

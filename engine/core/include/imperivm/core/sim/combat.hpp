@@ -85,6 +85,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -289,6 +290,8 @@ struct CombatConstants {
   // -- catapults ------------------------------------------------------
   std::int32_t catapult_base_fire_rate = 40;  ///< `CatapultBaseFireRate`, shots per 10 min
   std::int32_t catapult_add_fire_rate = 28;   ///< `CatapultAddFireRate`, shots per 10 min
+  std::int32_t catapult_decay_speed = 10;  ///< percent of maximum health per second
+  std::int32_t catapult_empty_grace = 20000;  ///< milliseconds
   std::int32_t catapult_max_units = 10;       ///< `CatapultMaxUnits`
   /// `BaseFireRate` (100): a tower settlement's shots a second per square
   /// root of its garrison, in percent (0x005c2fb0, the global 0x009bf7b0).
@@ -590,6 +593,14 @@ struct BlowSide {
   std::int32_t max_health = 0;   ///< `[obj+0xc8]`
   std::int32_t max_stamina = 0;  ///< `[obj+0xcc]`
   std::int32_t attack = 0;       ///< `[obj+0xdc]`
+  std::optional<std::pair<std::int32_t, std::int32_t>> attack_range;
+  std::int32_t pierce_armour = 0;
+  DamageType damage_type = DamageType::slash;
+  bool legacy_charge = false;
+  bool legacy_full_armor = false;
+  bool legacy_penetrating = false;
+  bool legacy_spread_damage = false;
+  std::int32_t legacy_skill_bonus = 0;
   /// `[obj+0xe4]`, the slash armour: **the one armour the blow reads**, for a
   /// sword and an arrow alike (nothing in it reads `[obj+0xe8]`).
   std::int32_t armour = 0;
@@ -658,11 +669,12 @@ struct BlowOutcome {
 };
 
 /// The rest of what the calculator reads: the match cache's addend, the
-/// bloodlust byte and the game clock.
+/// bloodlust byte, the game clock and the counter percentage for II tower hits.
 struct BlowRules {
   std::int32_t addend = 0;
   bool bloodlust = false;
   GameTime now = 0;
+  std::int32_t counter_percent = 100;
 };
 
 /// The calculator 0x0050ff30, whole, in the binary's order: the gates C1..C12,
@@ -688,6 +700,12 @@ struct CombatProfile {
   ClassIndex class_index = kNoClass;
 
   std::int32_t damage = 0;
+  std::optional<std::pair<std::int32_t, std::int32_t>> attack_range;
+  bool legacy_charge = false;
+  bool legacy_full_armor = false;
+  bool legacy_combat_skill = false;
+  bool legacy_penetrating = false;
+  bool legacy_spread_damage = false;
   DamageType damage_type = DamageType::slash;
   std::int32_t armor_slash = 0;
   std::int32_t armor_pierce = 0;
@@ -869,6 +887,9 @@ struct Combatant {
 
   /// `last attack time`, in game-time milliseconds. 0..1,738,000 in the dumps.
   GameTime last_attack_time = 0;
+  /// Presentation-only time of the last real attack action; script timestamp
+  /// updates do not set it, and it is not part of saves or simulation hashes.
+  GameTime last_strike_time = 0;
   /// `target handle`. Printed in hex where every other handle is decimal.
   ObjectId target = kNoObject;
   /// `number of attacks`, 0..77. The dumps' note that it counts attacks
@@ -902,6 +923,7 @@ struct Combatant {
   /// The next game time this combatant acts at. Absolute, so that where turn
   /// boundaries fall cannot change what happens: see `CombatSystem::advance`.
   GameTime next_action_time = 0;
+  GameTime siege_decay_at = 0;
 
   /// The numbers the original stores on the object and every reader reads:
   /// maximum health and stamina, range, attack and the two armours. Filled
@@ -987,8 +1009,8 @@ struct Projectile {
   /// `docs/formats/siege-fire.md` -- everyone, raw, by distance -- rather
   /// than striking `target`, which is none.
   bool ground = false;
-  /// The class of whoever fired a ground shot, for its counter percent: the
-  /// shooter may be gone when it lands.
+  /// The shooter class for ground splash, or for a legacy tower arrow whose
+  /// `attack` is already the resolved hit. Other arrows leave this unset.
   ClassIndex shooter_class = kNoClass;
 };
 
@@ -1276,6 +1298,7 @@ class CombatSystem final : public System {
   [[nodiscard]] const Combatant* find(ObjectId id) const noexcept;
   [[nodiscard]] std::span<const Combatant> combatants() const noexcept { return units_; }
   [[nodiscard]] std::span<const Projectile> projectiles() const noexcept { return shots_; }
+  [[nodiscard]] std::span<const Projectile> impact_effects() const noexcept { return impact_effects_; }
   /// Drop a combatant outright, without a death animation. Removal on death
   /// goes through the dying state instead.
   bool remove(ObjectId id);
@@ -1294,6 +1317,11 @@ class CombatSystem final : public System {
   /// then owns position and combat owns health, with no shadow copy of either.
   void set_world_bound(bool bound) noexcept { world_bound_ = bound; }
   [[nodiscard]] bool world_bound() const noexcept { return world_bound_; }
+
+  /// Imperivm II's building damage virtual (0x004d7200): a central building
+  /// (`is_central_building`, `[class+0x410]`) passes a share of every hit to
+  /// its garrison. On for an Imperivm II session; see `central_share`.
+  void enable_central_building_share() noexcept { central_share_ = true; }
 
   /// Make the population equal the set of objects `is_combat_object` accepts.
   ///
@@ -1605,6 +1633,7 @@ class CombatSystem final : public System {
   /// cargo setter (0x005eb0a0) is the caller: a wagon emptied to zero dies.
   /// False, and nothing done, for an id that is not a live combatant.
   bool kill(World& world, ObjectId id);
+  bool kill(World& world, ObjectId id, GameTime now);
   /// `Obj::Heal(n)`, clamped to `maxhealth`.
   std::int32_t heal(ObjectId id, std::int32_t amount);
 
@@ -1621,6 +1650,8 @@ class CombatSystem final : public System {
   /// `[obj+0xdc]`. `Obj::attack` and `Obj::damage` are the same function
   /// over this field (0x005add80), and the blow (0x0050ff30) reads it too.
   [[nodiscard]] std::int32_t attack_of(const Combatant& unit) const;
+  [[nodiscard]] std::pair<std::int32_t, std::int32_t> attack_range_of(
+      const Combatant& unit) const;
   /// `[obj+0xe4]` for `slash` and `[obj+0xe8]` for `pierce`; `siege` and `none`
   /// meet no armour at all and get 0, which is `CombatProfile::armour_against`'s
   /// own rule.
@@ -1781,7 +1812,8 @@ class CombatSystem final : public System {
   [[nodiscard]] GameTime clock() const noexcept;
   void act(World& world, Combatant& unit, GameTime now);
   void strike(World& world, Combatant& attacker, Combatant& defender, GameTime now);
-  void launch(World& world, Combatant& attacker, const Combatant& defender, GameTime now);
+  void launch(World& world, Combatant& attacker, const Combatant& defender, GameTime now,
+              bool tower = false);
   /// The missile's start (`vtbl+0x2c`, 0x004d9a40), which both shooters run
   /// as soon as the arrow is built: the synchronised draws its look takes,
   /// two for the offset of its drawn end when `target` is a building, then
@@ -1859,7 +1891,13 @@ class CombatSystem final : public System {
 
   /// Sorted by id; iteration order is registration order, which is spawn order.
   std::vector<Combatant> units_;
+  // Derived one-based slots for ordinary world IDs. Larger save-game IDs
+  // use the sorted vector directly so sparse IDs cannot force allocations.
+  static constexpr ObjectId kIndexedIds = 65536;
+  std::vector<std::uint32_t> unit_slots_;
+  void index_units(std::size_t first);
   std::vector<Projectile> shots_;
+  std::vector<Projectile> impact_effects_;  ///< presentation only
   std::vector<CombatEvent> events_;
   bool fresh_deaths_ = false;
 
@@ -1890,6 +1928,10 @@ class CombatSystem final : public System {
 
   GameTime death_duration_ = kDefaultDeathDuration;
   bool world_bound_ = false;
+  bool central_share_ = false;
+  /// What of `amount` a building keeps after its garrison's share, the share
+  /// dealt; `amount` itself when the rule does not apply.
+  std::int32_t central_share(World& world, const Combatant& building, std::int32_t amount);
   /// The game time the system last acted at, so that a host call arriving
   /// between events timestamps its own effects consistently.
   GameTime now_ = 0;

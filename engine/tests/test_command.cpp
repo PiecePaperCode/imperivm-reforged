@@ -2382,6 +2382,42 @@ TEST(goto_attack_arrives_exactly_when_the_attack_would_connect) {
   CHECK(distance(f.world.resolve_position(archer), f.world.resolve_position(target)) <= 330);
 }
 
+TEST(goto_attack_yields_until_a_new_pupil_is_in_the_combat_roster) {
+  Fixture f;
+  MovementSystem movement;
+  CombatSystem combat;
+  movement.set_grid(ObstructionGrid(64, 64));
+  f.world.add_system(&movement);
+  f.world.add_system(&combat);
+  HostRegistry registry;
+  register_command_host(registry);
+  const ObjectId teacher = f.spawn(f.unit_class, Point{100, 100}, 1);
+  const ObjectId pupil = f.spawn(f.unit_class, Point{200, 100}, 1);
+  f.world.mutable_state(pupil)->flags.is_unit = true;
+  CombatProfile profile;
+  profile.range = 300;
+  combat.set_profile(f.unit_class, profile);
+  Combatant unit;
+  unit.id = teacher;
+  unit.class_index = f.unit_class;
+  unit.position = Point{100, 100};
+  unit.health = 100;
+  combat.add(unit);
+  combat.set_world_bound(true);
+  HostCall call(f.world, {obj(teacher), obj(pupil), Value::integer(5000),
+                          Value::boolean(false), Value::integer(2500)});
+  const auto pending = invoke(registry, CallKind::member, "GotoAttack", 4, call);
+  CHECK(pending.status == HostStatus::suspend);
+  CHECK(pending.suspend_for > 0);
+  CHECK(!pending.value.truthy_scalar());
+  unit.id = pupil;
+  unit.position = Point{200, 100};
+  combat.add(unit);
+  const auto ready = invoke(registry, CallKind::member, "GotoAttack", 4, call);
+  CHECK(ready.status == HostStatus::ok);
+  CHECK(ready.value.truthy_scalar());
+}
+
 TEST(goto_attack_without_a_combat_system_walks_onto_its_target) {
   // Degrading to `Goto(target, 0, ...)` rather than refusing: a world with no
   // combat registered is a synthetic one, and a trap there would be noise.
@@ -3995,6 +4031,28 @@ TEST(a_list_and_point_command_hands_its_script_both) {
   REQUIRE(f.commands.set_command(f.world, u, "unload", unload) != 0);
   f.scheduler.advance(100);
   CHECK(f.user(u) == 2321);
+}
+
+TEST(instant_command_cycle_yields_and_resumes_next_pass) {
+  RunFixture f;
+  install_deferred_erase(f.scheduler);
+  (void)register_global_hosts(f.registry);
+  REQUIRE(f.add_script("// void, Obj This\n"
+                       "This.SetUser(This.user + 1);\n"
+                       "if (This.user > 200) { Sleep(100000); }\n"
+                       "This.AddCommand(true, \"engage\");\n",
+                       "data/subai/unit_idle.vs"));
+  REQUIRE(f.add_script("// void, Obj This\nreturn;\n", "data/subai/unit_engage.vs"));
+  const ObjectId u = f.spawn(f.unit_class);
+  REQUIRE(f.commands.start_slot(f.world, u));
+  f.scheduler.advance(100);
+  const auto first = f.world.find(u)->state.user;
+  CHECK(first > 1 && first < 200);
+  Turn pass;
+  pass.time = f.scheduler.now();
+  f.commands.advance(f.world, pass);
+  f.scheduler.advance(100);
+  CHECK(f.world.find(u)->state.user > first);
 }
 
 /// **A command whose script traps does not start the next inside the pass.**

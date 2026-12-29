@@ -650,6 +650,94 @@ TEST(conversation_run_conv_answers_the_result_and_run_does_not) {
   CHECK(stage.env.env().read_string(EnvScope::root(), "/again") == "SHUT");
 }
 
+TEST(conversation_waits_for_the_presented_phrase_without_replaying_it) {
+  Stage stage;
+  REQUIRE(stage.campaign.conversations().add(bytes_of(kGated)).ok());
+  struct Presentation {
+    int phrases = 0;
+    bool pending = true;
+  } presentation;
+  stage.context.conversation_audio = &presentation;
+  stage.context.present_conversation_phrase =
+      [](void* user, std::string_view, std::size_t, std::string_view, std::string_view,
+         const ConversationActor*) {
+        return ++static_cast<Presentation*>(user)->phrases;
+      };
+  stage.context.conversation_pending = [](void* user, std::int32_t ticket) {
+    return ticket > 0 && static_cast<Presentation*>(user)->pending;
+  };
+  const auto parsed = script::parse(bytes_of(
+      "//void\nEnvWriteString(\"/got\", RunConv(\"T_Gate\"));\n"), "click.vs");
+  REQUIRE(parsed.ok());
+  auto chunk = script::compile(parsed.value(), &stage.registry);
+  REQUIRE(chunk.ok());
+  const auto index = stage.scheduler.add_chunk(std::move(chunk.value()));
+  REQUIRE(stage.scheduler.spawn(index) != script::kNoScript);
+  (void)stage.scheduler.advance(10);
+  const int phrases = presentation.phrases;
+  CHECK(phrases > 0);
+  CHECK(stage.env.env().read_string(EnvScope::root(), "/got").empty());
+  (void)stage.scheduler.advance(10);
+  CHECK(presentation.phrases == phrases);
+  presentation.pending = false;
+  (void)stage.scheduler.advance(10);
+  CHECK(stage.env.env().read_string(EnvScope::root(), "/got") == "SHUT");
+  CHECK(presentation.phrases == phrases);
+}
+
+TEST(conversation_waits_for_the_players_choice_and_runs_only_that_branch) {
+  for (const std::size_t answer : {std::size_t{1}, std::size_t{2}}) {
+    Stage stage;
+    constexpr std::string_view definition = R"XML(
+      <conversation name="Surrender" startup="first">
+        <actor name="Ruler"/>
+        <phrase actor="Ruler" text="Will you accept?" followup="choice" followup_phrases="yes;no;"/>
+        <phrase label="yes" choice_text="Accept" return="return 'friends';" followup="end"/>
+        <phrase label="no" choice_text="Refuse" return="return 'enemies';" followup="end"/>
+      </conversation>)XML";
+    REQUIRE(stage.campaign.conversations().add(bytes_of(definition)).ok());
+    struct Presentation {
+      std::optional<std::size_t> answer;
+      std::vector<std::size_t> phrases;
+    } presentation;
+    stage.context.conversation_audio = &presentation;
+    stage.context.present_conversation_phrase =
+        [](void* user, std::string_view, std::size_t phrase, std::string_view, std::string_view,
+           const ConversationActor*) {
+          static_cast<Presentation*>(user)->phrases.push_back(phrase);
+          return 0;
+        };
+    stage.context.choose_conversation_phrase =
+        [](void* user, script::ScriptId, std::string_view name, std::span<const ConversationChoice> choices,
+           const ConversationPhrase* question, const ConversationActor*) {
+          CHECK(name == "Surrender");
+          CHECK(question != nullptr && question->text == "Will you accept?");
+          CHECK(choices.size() == 2);
+          if (choices.size() != 2) return std::optional<std::size_t>{};
+          CHECK(choices[0].text == "Accept");
+          CHECK(choices[1].text == "Refuse");
+          return static_cast<Presentation*>(user)->answer;
+        };
+    auto parsed = script::parse(bytes_of(
+        "//void\nEnvWriteString(\"/answer\", RunConv(\"Surrender\"));\n"), "surrender.vs");
+    REQUIRE(parsed.ok());
+    auto chunk = script::compile(parsed.value(), &stage.registry);
+    REQUIRE(chunk.ok());
+    REQUIRE(stage.scheduler.spawn(stage.scheduler.add_chunk(std::move(chunk.value()))) != script::kNoScript);
+    (void)stage.scheduler.advance(20);
+    (void)stage.scheduler.advance(20);
+    CHECK(stage.env.env().read_string(EnvScope::root(), "/answer").empty());
+    REQUIRE(presentation.phrases.size() == 1);
+    CHECK(presentation.phrases[0] == 0);
+    presentation.answer = answer;
+    (void)stage.scheduler.advance(20);
+    CHECK(stage.env.env().read_string(EnvScope::root(), "/answer") ==
+          (answer == 1 ? "friends" : "enemies"));
+    REQUIRE(presentation.phrases.size() == 2);
+    CHECK(presentation.phrases[1] == answer);
+  }
+}
+
 TEST(conversation_an_undeclared_name_plays_nothing_and_is_not_a_trap) {
   Stage stage;
   // A conversation nothing declares is `GiveNote`'s case: the shipped data has

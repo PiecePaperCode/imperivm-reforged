@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en-us">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Imperivm II Reforged</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #171717;
+      color: #eee;
+      font-family: sans-serif;
+    }
+
+    body {
+      display: grid;
+      place-items: center;
+    }
+
+    #app {
+      width: min(100vw, 1280px);
+      text-align: center;
+    }
+
+    #canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: #000;
+      outline: none;
+    }
+
+    #status, #progress, #webgl-error {
+      margin: 1rem auto;
+    }
+
+    #progress {
+      width: min(80vw, 32rem);
+    }
+
+    #webgl-error {
+      max-width: 42rem;
+      padding: 1.5rem;
+      line-height: 1.5;
+      text-align: left;
+      background: #29231d;
+      border: 1px solid #aa7540;
+    }
+
+    #webgl-error h1 {
+      margin-top: 0;
+    }
+
+    code {
+      overflow-wrap: anywhere;
+    }
+  </style>
+</head>
+<body>
+  <main id="app">
+    <canvas id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+    <div id="status" role="status" aria-live="polite">Checking WebGL 2 support…</div>
+    <progress id="progress" value="0" max="100" hidden></progress>
+    <section id="webgl-error" role="alert" hidden>
+      <h1>WebGL 2 is unavailable</h1>
+      <p>Imperivm Reforged needs WebGL 2, but Chromium could not create a graphics context.</p>
+      <ol>
+        <li>In <code>chrome://settings/system</code>, turn on “Use graphics acceleration when available” and relaunch Chromium.</li>
+        <li>Update your graphics driver and check <code>chrome://gpu</code> for WebGL support.</li>
+      </ol>
+      <p>For a local test only, Chromium can be started with software WebGL using
+        <code>--use-angle=swiftshader --enable-unsafe-swiftshader</code>.</p>
+    </section>
+  </main>
+  <template id="imperivm-runtime">{{{ SCRIPT }}}</template>
+  <script>
+    const statusElement = document.querySelector("#status");
+    const progressElement = document.querySelector("#progress");
+    const webglErrorElement = document.querySelector("#webgl-error");
+
+    function showWebGLError() {
+      statusElement.hidden = true;
+      progressElement.hidden = true;
+      webglErrorElement.hidden = false;
+    }
+
+    function updateStatus(text) {
+      const progress = text.match(/\((\d+(?:\.\d+)?)\/(\d+)\)/);
+      statusElement.textContent = text;
+      statusElement.hidden = !text;
+      if (progress) {
+        progressElement.value = Number(progress[1]);
+        progressElement.max = Number(progress[2]);
+        progressElement.hidden = false;
+      } else {
+        progressElement.hidden = true;
+      }
+    }
+
+    const originalConsoleError = console.error.bind(console);
+    console.error = (...args) => {
+      originalConsoleError(...args);
+      const message = args.map(String).join(" ");
+      if (/SDL_ClaimWindowForGPUDevice.*could not create webgl context/i.test(message)) {
+        showWebGLError();
+      }
+    };
+
+    var Module = {
+      preRun: [],
+      postRun: [],
+      print: (...args) => console.log(args.join(" ")),
+      printErr: (...args) => console.error(...args),
+      canvas: document.querySelector("#canvas"),
+      setStatus: updateStatus,
+      totalDependencies: 0,
+      monitorRunDependencies(left) {
+        this.totalDependencies = Math.max(this.totalDependencies, left);
+        updateStatus(left
+          ? `Preparing… (${this.totalDependencies - left}/${this.totalDependencies})`
+          : "");
+      },
+    };
+
+    function loadGameRuntime() {
+      const generatedScript = document.querySelector("#imperivm-runtime").content.querySelector("script");
+      if (!generatedScript) {
+        statusElement.textContent = "The Imperivm browser runtime script is missing from this page.";
+        statusElement.hidden = false;
+        return;
+      }
+      const script = document.createElement("script");
+      for (const attribute of generatedScript.attributes) {
+        script.setAttribute(attribute.name, attribute.value);
+      }
+      script.textContent = generatedScript.textContent;
+      script.onerror = () => {
+        statusElement.textContent = "Could not load the Imperivm browser runtime.";
+        statusElement.hidden = false;
+      };
+      document.body.append(script);
+    }
+
+    const probeCanvas = document.createElement("canvas");
+    let webgl2 = null;
+    try {
+      webgl2 = probeCanvas.getContext("webgl2");
+    } catch (_) {
+      // Some browser policies throw instead of returning null.
+    }
+
+    if (!webgl2) {
+      showWebGLError();
+    } else {
+      webgl2.getExtension("WEBGL_lose_context")?.loseContext();
+      probeCanvas.width = 0;
+      probeCanvas.height = 0;
+      webgl2 = null;
+      loadGameRuntime();
+    }
+  </script>
+</body>
+</html>

@@ -125,7 +125,8 @@ class GridSearch {
   /// `both_ways` is the straightening's flag (`[this+0x18]`): 0 for the
   /// live grid search, 1 for the one the smart pathfinder's build lays its
   /// connections with (0x00416200).
-  Path run(CellView view, const PathRequest& request, const GoalCells& goals, bool both_ways);
+  Path run(CellView view, const PathRequest& request, const GoalCells& goals, bool both_ways,
+           std::uint32_t budget = kBudget);
 
   /// 0x0040b580. True when it laid the route (`out` filled). The smart
   /// pathfinder tries it too (0x004138d0).
@@ -147,23 +148,24 @@ class GridSearch {
   /// 0x0041b140: the A\* proper. Answers the end node and whether it is a
   /// goal cell; `goal_point` is the goal point it ends at when it is.
   std::uint32_t astar(const CellView& view, Cell start, Point heading, const GoalCells& goals,
-                      bool& found, Point& goal_point, std::uint32_t& popped);
+                      bool& found, Point& goal_point, std::uint32_t& popped, std::uint32_t budget = kBudget);
 
   void reset(std::int32_t width, std::int32_t height);
-  [[nodiscard]] std::uint32_t g(std::uint32_t n) const noexcept {
-    return gen_[n] == generation_ ? g_[n] : 0xFFFFFFFFu;
-  }
-  [[nodiscard]] std::uint32_t h(std::uint32_t n) const noexcept {
-    return gen_[n] == generation_ ? h_[n] : 0u;
-  }
   void touch(std::uint32_t n) noexcept;
-  [[nodiscard]] std::uint32_t key(std::uint32_t n) const noexcept { return g(n) + h(n); }
+  // reset clears the heap and only touched nodes are pushed. Read the
+  // current pair together, including any cost decrease since insertion.
+  [[nodiscard]] std::uint32_t key(std::uint32_t n) const noexcept {
+    return costs_[n].g + costs_[n].h;
+  }
   void push(std::uint32_t n);
   std::uint32_t pop();
   void sift_up(std::size_t hole, std::size_t top, std::uint32_t value);
 
-  std::vector<std::uint32_t> g_;
-  std::vector<std::uint32_t> h_;
+  struct Cost {
+    std::uint32_t g;
+    std::uint32_t h;
+  };
+  std::vector<Cost> costs_;
   std::vector<std::uint32_t> parent_;
   std::vector<std::uint32_t> gen_;
   std::vector<std::uint32_t> heap_;

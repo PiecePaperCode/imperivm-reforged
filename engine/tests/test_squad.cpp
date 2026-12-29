@@ -533,13 +533,13 @@ TEST(a_squads_unit_list_is_a_snapshot_in_join_order) {
   CHECK(f.heroes.squads().find(key)->members.size() == 4);
   CHECK(objlist_pool_of(f.world).items(list).size() == 3);
 
-  // A handle naming no squad is refused by name. The original has no defined
-  // behaviour here at all -- 0x00443e30 bounds-checks neither the 12-bit index
-  // nor the pointer it returns, and the caller copy-constructs from whatever
-  // came back -- so there is nothing to reproduce, and silence would be worse
-  // than a trap.
+  // A capture script may resume after its squad disbanded.
   HostCall stale(f.world, {pack_squad(SquadKey{77, 4})});
-  CHECK(invoke(registry, CallKind::member, "Units", 0, stale).status == HostStatus::error);
+  const auto empty = invoke(registry, CallKind::member, "Units", 0, stale);
+  REQUIRE(empty.status == HostStatus::ok);
+  REQUIRE(is_objlist(empty.value));
+  CHECK(objlist_pool_of(f.world).items(objlist_of(empty.value)).empty());
+  CHECK(objlist_pool_of(f.world).items(list).size() == 3);
 }
 
 TEST(ai_dest_reads_stored_state_and_answers_zero_when_there_is_none) {
@@ -4145,6 +4145,7 @@ TEST(every_squad_entry_point_refuses_a_null_user_rather_than_dereferencing) {
       // The region census: four arities of one shape, plus its neighbour form.
       {"Eval", 6, 7},       {"Eval", 3, 4},      {"Eval", 2, 3},      {"Eval", 1, 2},
       {"Count", 6, 7},      {"EvalNeighbors", 6, 7},
+      {"Eval", 5, 6},       {"Count", 5, 6},
       // The per-class count, whose class name is the fourth argument, and the
       // garrison predicate beside it.
       {"Count", 3, 4},    {"AllEnemiesInHolder", 1, 2},
@@ -5419,4 +5420,51 @@ TEST(the_class_tally_is_saved_and_hashed) {
   HeroSystem again;
   REQUIRE(again.deserialize(saved).ok());
   CHECK(again.class_tally(1, f.unit_class) == 0);
+}
+
+TEST(squad_lookup_preserves_table_order_across_moves_and_reload) {
+  SquadTable table;
+  const auto later = table.create(3, 101);
+  const auto first = table.create(1, 102);
+  REQUIRE(table.join(first, 101));
+  REQUIRE(table.join(first, 101));
+  CHECK(table.squad_of(101) == first);
+  std::vector<std::byte> data;
+  table.serialize(data);
+  SquadTable loaded;
+  REQUIRE(loaded.deserialize(data).ok());
+  CHECK(loaded.squad_of(101) == first);
+  REQUIRE(loaded.leave(first, 101));
+  CHECK(loaded.squad_of(101) == later);
+  REQUIRE(loaded.destroy(later));
+  CHECK(loaded.squad_of(101) == kNoSquad);
+  REQUIRE(loaded.join(first, 70000));
+  CHECK(loaded.squad_of(70000) == first);
+  loaded.clear();
+  CHECK(loaded.squad_of(102) == kNoSquad);
+}
+
+TEST(squad_sight_can_be_collected_in_independent_ranges) {
+  Fixture f;
+  AiSystem ai;
+  f.world.add_system(&ai);
+  ai.start_manager();
+  for (int i = 0; i < 26; ++i) (void)f.squad_of(1, 1);
+  const ObjectId foe = f.spawn(Point{300, 100}, 2);
+  auto& table = f.heroes.squads();
+  auto serial = table;
+  CHECK(run_squad_looks(f.world, serial, 100) == 26);
+  bool split = false;
+  f.world.set_range_executor([&](auto count, const auto& visit) {
+    split = true;
+    visit(count / 2, count);
+    visit(0, count / 2);
+  });
+  CHECK(run_squad_looks(f.world, table, 100) == 26);
+  CHECK(split);
+  for (auto& squad : table.mutable_squads()) {
+    CHECK((squad.enemies == std::vector<ObjectId>{foe}));
+    CHECK(squad.enemies == serial.find(squad.key)->enemies);
+    CHECK(squad.look_due == serial.find(squad.key)->look_due);
+  }
 }

@@ -939,6 +939,43 @@ std::string apf(std::uint32_t first, std::uint32_t last, std::uint32_t width = 3
 
 }  // namespace
 
+TEST(dialog_tree_lists_indent_rows_and_paint_disclosure_boxes) {
+  Files f;
+  f.files["data/interface/menu/tree.ini"] =
+      "[Tree]\nRectWH=0,0,64,96\n[Tree Objects]\nBrowser\n"
+      "[Browser]\nType=Control\nRectWH=0,0,64,96\nItemHeight=12\n"
+      "Font=fonts/test.apf\nFontColor=0,0,0\n";
+  f.files["fonts/test.apf"] = apf('A', 'z');
+  Dialog dialog = f.open("menuini/tree.ini");
+  dialog.set_items("Browser", {"Root", "Child", "Leaf"});
+  WidgetState& browser = dialog.content().state("Browser");
+  browser.item_depths = {0, 1, 2};
+  browser.item_tree_flags = {
+      static_cast<std::uint8_t>(WidgetState::kItemTreeBranch | WidgetState::kItemTreeExpanded),
+      static_cast<std::uint8_t>(WidgetState::kItemTreeBranch | WidgetState::kItemTreeExpanded |
+                                WidgetState::kItemTreePreviousSibling),
+      WidgetState::kItemTreePreviousSibling,
+  };
+  browser.item_tree_ancestor_lines = {0, 0, 0};
+
+  Canvas canvas;
+  dialog.paint(canvas);
+  REQUIRE(canvas.width() == 64 && canvas.height() == 96);
+  CHECK((canvas.at(3, 1) == Color{93, 82, 57, 255}));
+  CHECK((canvas.at(19, 13) == Color{93, 82, 57, 255}));
+  CHECK(canvas.at(18, 4).alpha != 0);
+  bool child_ink = false;
+  bool leaf_ink = false;
+  for (std::uint32_t y = 0; y < canvas.height(); ++y) {
+    for (std::uint32_t x = 50; x < canvas.width(); ++x) leaf_ink |= canvas.at(x, y).alpha != 0;
+  }
+  for (std::uint32_t y = 11; y < 22; ++y) {
+    for (std::uint32_t x = 34; x < canvas.width(); ++x) child_ink |= canvas.at(x, y).alpha != 0;
+  }
+  CHECK(child_ink);
+  CHECK(leaf_ink);
+}
+
 TEST(markup_parses_colours_images_and_breaks) {
   // The command tooltip's title, as 0x004f3590 formats it.
   const std::vector<MarkedLine> title = parse_markup(

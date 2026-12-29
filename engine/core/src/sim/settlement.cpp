@@ -177,6 +177,7 @@ SettlementId SettlementStore::create(const SettlementInit& init) {
   }
 
   settlements_.push_back(std::move(s));
+  index_settlement(settlements_.back().id);
   return settlements_.back().id;
 }
 
@@ -190,6 +191,7 @@ bool SettlementStore::replace(SettlementId id, const SettlementInit& init) {
   (void)made;
   fresh.id = id;
   settlements_[id] = std::move(fresh);
+  rebuild_object_index();
   return true;
 }
 
@@ -203,15 +205,30 @@ Settlement* SettlementStore::find(SettlementId id) noexcept {
   return &settlements_[id];
 }
 
+void SettlementStore::index_object(ObjectId object, SettlementId id) {
+  if (object == kNoObject) return;
+  // Preserve the first match in settlement order even for shared handles.
+  auto [it, inserted] = by_object_.try_emplace(object, id);
+  if (!inserted) it->second = std::min(it->second, id);
+}
+
+void SettlementStore::index_settlement(SettlementId id) {
+  const auto& town = settlements_[id];
+  index_object(town.object, id);
+  index_object(town.holder.object, id);
+  index_object(town.warehouse.object, id);
+  for (const auto& building : town.buildings) index_object(building.object, id);
+}
+
+void SettlementStore::rebuild_object_index() {
+  by_object_.clear();
+  for (SettlementId id = 0; id < settlements_.size(); ++id) index_settlement(id);
+}
+
 const Settlement* SettlementStore::for_object(ObjectId object) const noexcept {
   if (object == kNoObject) return nullptr;
-  for (const Settlement& s : settlements_) {
-    if (s.object == object || s.holder.object == object || s.warehouse.object == object) return &s;
-    for (const SettlementBuilding& b : s.buildings) {
-      if (b.object == object) return &s;
-    }
-  }
-  return nullptr;
+  const auto it = by_object_.find(object);
+  return it == by_object_.end() ? nullptr : &settlements_[it->second];
 }
 
 const Settlement* SettlementStore::find_by_name(std::string_view name) const noexcept {
@@ -239,6 +256,7 @@ bool SettlementStore::add_building(SettlementId id, ObjectId building,
     if (b.object == building) return false;
   }
   s->buildings.push_back(SettlementBuilding{building, max_health});
+  index_object(building, id);
   return true;
 }
 

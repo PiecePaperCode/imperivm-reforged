@@ -37,6 +37,7 @@ pytestmark = requires_game
 CROSSROADS = "Scenarios/Crossroads.BFHP"
 BALCANS = "Scenarios/Balcans.BFHP"
 BOUDICCA = "Adventures/GreatChallenges/6_Great_loses_Boudicca.BFHP"
+TUTORIAL = "Adventures/Tutorial.BFHP"
 SIZE = ["--width", "1024", "--height", "768"]
 
 
@@ -109,6 +110,17 @@ def test_a_toggle_pressed_twice_posts_nothing(app, game_dir):
 def test_the_other_sides_policy_is_inert(app, game_dir):
     out = diplomacy(app, game_dir, "press:Pl1.CF2;wait:2;press:OK;wait:10")
     assert "word for player" not in out, out
+
+
+def test_tutorial_cutscene_blocks_player_camera_input(app, game_dir):
+    if not (game_dir / TUTORIAL).is_file():
+        pytest.skip(f"{TUTORIAL} is not in this installation")
+    out = run(
+        app, game_dir, "--map", TUTORIAL, "--play", "--frames", "60",
+        "--input", "turn:1;look:mine:1",
+    )
+    assert out.count("player camera input blocked by mission controls") == 1, out
+    assert "view:         object " not in out, out
 
 
 # -- a garrison portrait -------------------------------------------------------

@@ -2,6 +2,7 @@
 
 #include "imperivm/core/sim/flying.hpp"
 #include "imperivm/core/world/zoom_ground.hpp"
+#include "imperivm/platform/render_target.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -16,6 +17,8 @@ namespace core = imperivm::core;
 
 constexpr std::int32_t kCellWidth = core::kTileWidth;    // 64
 constexpr std::int32_t kCellHeight = core::kTileHeight;  // 46
+constexpr std::int32_t kGroundChunk = 512;
+constexpr std::int32_t kMaxGroundLift = 255;
 
 /// How far outside the viewport an object's origin may sit and still be drawn.
 /// A tower sprite is 230 px tall and hangs a long way above its origin, so a
@@ -102,9 +105,14 @@ bool decode_bmp8(ByteSpan bytes, std::uint32_t& width, std::uint32_t& height,
 }  // namespace
 
 MapRenderer::~MapRenderer() {
-  if (device_ != nullptr && ground_texture_ != nullptr) {
-    SDL_ReleaseGPUTexture(device_, ground_texture_);
+  clear_ground_chunks();
+}
+
+void MapRenderer::clear_ground_chunks() {
+  for (const auto& [key, chunk] : ground_chunks_) {
+    if (chunk.texture != nullptr) SDL_ReleaseGPUTexture(device_, chunk.texture);
   }
+  ground_chunks_.clear();
 }
 
 // --------------------------------------------------------------------------
@@ -171,7 +179,7 @@ bool MapRenderer::load(const core::WorldMap& map, std::string_view season,
   // map change; the composited ground cache does not, because a cell's
   // contents are a property of the map.
   tiles_.clear();
-  frame_valid_ = false;
+  clear_ground_chunks();
 
   stats_.objects = map.objects().objects().size();
   stats_.placed = 0;
@@ -432,7 +440,18 @@ void MapRenderer::invalidate_ground(std::int32_t cx0, std::int32_t cy0, std::int
   for (std::int32_t cy = cy0; cy <= cy1; ++cy) {
     for (std::int32_t cx = cx0; cx <= cx1; ++cx) tiles_.erase(cell_key(cx, cy));
   }
-  frame_valid_ = false;
+  for (auto it = ground_chunks_.begin(); it != ground_chunks_.end();) {
+    const auto [cx, cy] = it->first;
+    const int x = cx * kGroundChunk;
+    const int y = cy * kGroundChunk;
+    if (x < (cx1 + 1) * kCellWidth && x + kGroundChunk > cx0 * kCellWidth &&
+        y < (cy1 + 1) * kCellHeight && y + kGroundChunk > cy0 * kCellHeight - kMaxGroundLift) {
+      if (it->second.texture != nullptr) SDL_ReleaseGPUTexture(device_, it->second.texture);
+      it = ground_chunks_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 const std::vector<std::uint8_t>* MapRenderer::cell_tile(std::int32_t cx, std::int32_t cy) {
@@ -513,7 +532,8 @@ const std::vector<std::uint8_t>* MapRenderer::cell_tile(std::int32_t cx, std::in
   return inserted->second.empty() ? nullptr : &inserted->second;
 }
 
-MapRenderer::ZoomStats MapRenderer::compose_zoom(std::uint32_t divisor, core::ui::Image& out) {
+MapRenderer::ZoomStats MapRenderer::compose_zoom(std::uint32_t divisor, core::ui::Image& out,
+                                                       bool keep_samples) {
   ZoomStats stats;
   out = core::ui::Image{};
   if (map_ == nullptr || divisor == 0 || map_->terrain_cells() == 0) return stats;
@@ -522,7 +542,8 @@ MapRenderer::ZoomStats MapRenderer::compose_zoom(std::uint32_t divisor, core::ui
   // `minimap` tile, `%season%` resolved as its ground texture's is, under
   // `MINIMAP\ZOOM<divisor>\TERRAIN\`, and the C and D masks beside it.
   // Loaded for the call: the picture is composed once per map and zoom.
-  const std::string root = "MINIMAP\\ZOOM" + std::to_string(divisor) + "\\TERRAIN\\";
+  const auto art_divisor = keep_samples ? divisor * 2 : divisor;
+  const std::string root = "MINIMAP\\ZOOM" + std::to_string(art_divisor) + "\\TERRAIN\\";
   const auto load = [&](const std::string& path, core::ui::Image& image) {
     const ByteSpan bytes = vfs_->read(path);
     if (bytes.empty()) return false;
@@ -561,24 +582,16 @@ MapRenderer::ZoomStats MapRenderer::compose_zoom(std::uint32_t divisor, core::ui
   }
   const core::ZoomGroundStats drawn =
       core::compose_zoom_ground(map_->terrain(), map_->light(), divisor, art, out,
-                                std::span<const bool>(road.get(), tiles.size()));
+                                keep_samples ? std::span<const bool>{}
+                                             : std::span<const bool>(road.get(), tiles.size()),
+                                !keep_samples);
   stats.road_pixels = drawn.counted_pixels;
   return stats;
 }
 
-bool MapRenderer::compose_ground(std::uint32_t width, std::uint32_t height) {
-  if (frame_valid_ && frame_width_ == width && frame_height_ == height &&
-      frame_view_x_ == view_x_ && frame_view_y_ == view_y_) {
-    return false;
-  }
-  frame_width_ = width;
-  frame_height_ = height;
-  frame_view_x_ = view_x_;
-  frame_view_y_ = view_y_;
-  frame_valid_ = true;
-  frame_.assign(static_cast<std::size_t>(width) * height * 4, 0);
-  frame_world_.assign(static_cast<std::size_t>(width) * height * 2, 0);
-  shaded_generation_ = ~0ull;
+void MapRenderer::compose_ground(GroundChunk& chunk, std::int32_t origin_x, std::int32_t origin_y) {
+  chunk.pixels.resize(kGroundChunk * kGroundChunk * 4);
+  chunk.world.resize(kGroundChunk * kGroundChunk * 2);
 
   // The ground is a mesh: each cell is drawn as four quads of 32 world
   // units whose corners are lifted by the height layer at the corner
@@ -618,27 +631,27 @@ bool MapRenderer::compose_ground(std::uint32_t width, std::uint32_t height) {
   const std::uint8_t* gains = light_table().data();
 
   const auto cells = static_cast<std::int32_t>(map_->terrain_cells());
-  const std::int32_t first_x = std::max(0, view_x_ / kCellWidth - 1);
-  const std::int32_t first_y = std::max(0, view_y_ / kCellHeight - 1);
+  const std::int32_t first_x = std::max(0, origin_x / kCellWidth - 1);
+  const std::int32_t first_y = std::max(0, origin_y / kCellHeight - 1);
   const std::int32_t last_x =
-      std::min(cells, (view_x_ + static_cast<std::int32_t>(width)) / kCellWidth + 1);
+      std::min(cells, (origin_x + kGroundChunk) / kCellWidth + 1);
   // Rows below the view lift into it: the tallest ground lifts 255 rows,
   // which is twelve cells.
-  const std::int32_t reach = lifted ? 255 / kCellHeight + 2 : 1;
+  const std::int32_t reach = lifted ? kMaxGroundLift / kCellHeight + 2 : 1;
   const std::int32_t last_y =
-      std::min(cells, (view_y_ + static_cast<std::int32_t>(height)) / kCellHeight + reach);
+      std::min(cells, (origin_y + kGroundChunk) / kCellHeight + reach);
 
   constexpr std::int32_t kHalfWidth = kCellWidth / 2;    // 32
   constexpr std::int32_t kHalfHeight = kCellHeight / 2;  // 23
-  const auto frame_width = static_cast<std::int32_t>(width);
-  const auto frame_height = static_cast<std::int32_t>(height);
+  const auto frame_width = kGroundChunk;
+  const auto frame_height = kGroundChunk;
 
   for (std::int32_t cy = first_y; cy < last_y; ++cy) {
     for (std::int32_t cx = first_x; cx < last_x; ++cx) {
       const std::vector<std::uint8_t>* tile = cell_tile(cx, cy);
       if (tile == nullptr) continue;
-      const std::int32_t x = cx * kCellWidth - view_x_;
-      const std::int32_t y = cy * kCellHeight - view_y_;
+      const std::int32_t x = cx * kCellWidth - origin_x;
+      const std::int32_t y = cy * kCellHeight - origin_y;
       for (std::int32_t qy = 0; qy < 2; ++qy) {
         for (std::int32_t qx = 0; qx < 2; ++qx) {
           // The quad's four corner heights, and its flat screen box.
@@ -690,8 +703,8 @@ bool MapRenderer::compose_ground(std::uint32_t width, std::uint32_t height) {
               v = std::clamp(v, 0, kHalfHeight - 1);
               const std::int32_t tile_y = qy * kHalfHeight + v;
               const std::size_t source = (static_cast<std::size_t>(tile_y) * kCellWidth + tile_x) * 4;
-              const std::size_t pixel = static_cast<std::size_t>(row) * width + static_cast<std::size_t>(column);
-              std::uint8_t* out = frame_.data() + pixel * 4;
+              const std::size_t pixel = static_cast<std::size_t>(row) * kGroundChunk + static_cast<std::size_t>(column);
+              std::uint8_t* out = chunk.pixels.data() + pixel * 4;
               std::memcpy(out, tile->data() + source, 4);
               if (!neutral) {
                 const std::int32_t level =
@@ -704,98 +717,150 @@ bool MapRenderer::compose_ground(std::uint32_t width, std::uint32_t height) {
                 }
               }
               const std::int32_t world_y = world_y0 + std::clamp(along * kHalfWidth / rows, 0, kHalfWidth - 1);
-              frame_world_[pixel * 2] = static_cast<std::uint16_t>(std::clamp(world_x, 0, 65535));
-              frame_world_[pixel * 2 + 1] = static_cast<std::uint16_t>(std::clamp(world_y, 0, 65535));
+              chunk.world[pixel * 2] = static_cast<std::uint16_t>(std::clamp(world_x, 0, 65535));
+              chunk.world[pixel * 2 + 1] = static_cast<std::uint16_t>(std::clamp(world_y, 0, 65535));
             }
           }
         }
       }
     }
   }
+}
+
+bool MapRenderer::upload_ground(SDL_GPUCommandBuffer* commands, GroundChunk& chunk) {
+  if (chunk.texture == nullptr) {
+    SDL_GPUTextureCreateInfo info{};
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = static_cast<SDL_GPUTextureFormat>(render_target_format());
+    info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    info.width = kGroundChunk;
+    info.height = kGroundChunk;
+    info.layer_count_or_depth = 1;
+    info.num_levels = 1;
+    chunk.texture = SDL_CreateGPUTexture(device_, &info);
+    if (chunk.texture == nullptr) return false;
+  }
+  if (fog_ != nullptr) shade_ground(chunk);
+  const auto& pixels = fog_ != nullptr ? shaded_ground_ : chunk.pixels;
+
+  SDL_GPUTransferBufferCreateInfo info{};
+  info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+  info.size = static_cast<Uint32>(pixels.size());
+  SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &info);
+  if (transfer == nullptr) return false;
+  void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+  if (mapped == nullptr) {
+    SDL_ReleaseGPUTransferBuffer(device_, transfer);
+    return false;
+  }
+  std::memcpy(mapped, pixels.data(), pixels.size());
+  SDL_UnmapGPUTransferBuffer(device_, transfer);
+
+  SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
+  SDL_GPUTextureTransferInfo source{};
+  source.transfer_buffer = transfer;
+  source.pixels_per_row = kGroundChunk;
+  source.rows_per_layer = kGroundChunk;
+  SDL_GPUTextureRegion destination{};
+  destination.texture = chunk.texture;
+  destination.w = kGroundChunk;
+  destination.h = kGroundChunk;
+  destination.d = 1;
+  SDL_UploadToGPUTexture(copy, &source, &destination, true);
+  SDL_EndGPUCopyPass(copy);
+  SDL_ReleaseGPUTransferBuffer(device_, transfer);
+  chunk.uploaded = true;
+  chunk.shaded = fog_ != nullptr;
   return true;
 }
 
-bool MapRenderer::ensure_ground_texture(std::uint32_t width, std::uint32_t height) {
-  if (ground_texture_ != nullptr && ground_texture_width_ == width &&
-      ground_texture_height_ == height) {
-    return true;
-  }
-  if (ground_texture_ != nullptr) {
-    SDL_ReleaseGPUTexture(device_, ground_texture_);
-    ground_texture_ = nullptr;
-  }
-  // A fresh texture holds nothing, whatever the composite thinks.
-  ground_uploaded_ = false;
-
-  SDL_GPUTextureCreateInfo info{};
-  info.type = SDL_GPU_TEXTURETYPE_2D;
-  info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-  info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-  info.width = width;
-  info.height = height;
-  info.layer_count_or_depth = 1;
-  info.num_levels = 1;
-  ground_texture_ = SDL_CreateGPUTexture(device_, &info);
-  ground_texture_width_ = width;
-  ground_texture_height_ = height;
-  return ground_texture_ != nullptr;
+bool MapRenderer::prepare_ground(SDL_GPUCommandBuffer* commands, std::int32_t cx, std::int32_t cy) {
+  const auto x = cx * kGroundChunk;
+  const auto y = cy * kGroundChunk;
+  auto [entry, inserted] = ground_chunks_.try_emplace(std::pair{cx, cy});
+  GroundChunk& chunk = entry->second;
+  if (inserted) compose_ground(chunk, x, y);
+  if (ground_fog_changed(chunk, x, y)) chunk.uploaded = false;
+  return chunk.uploaded || upload_ground(commands, chunk);
 }
 
 bool MapRenderer::draw_terrain(SDL_GPUCommandBuffer* commands, SDL_GPUTexture* target,
                                std::uint32_t width, std::uint32_t height) {
-  if (map_ == nullptr || commands == nullptr || target == nullptr) return false;
-  if (width == 0 || height == 0) return false;
-  if (!ensure_ground_texture(width, height)) return false;
+  if (map_ == nullptr || commands == nullptr || target == nullptr || width == 0 || height == 0) return false;
 
-  // The ground is a still image between camera moves, and the texture holding
-  // it survives the frame. Upload only what has changed: a frame that neither
-  // panned nor resized keeps the copy already on the GPU and goes straight to
-  // the blit.
-  if (compose_ground(width, height)) ground_uploaded_ = false;
-  if (shade_ground()) ground_uploaded_ = false;
-  const std::vector<std::uint8_t>& pixels = fog_ != nullptr ? frame_shaded_ : frame_;
-
-  if (!ground_uploaded_) {
-    SDL_GPUTransferBufferCreateInfo info{};
-    info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    info.size = static_cast<Uint32>(pixels.size());
-    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device_, &info);
-    if (transfer == nullptr) return false;
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
-    if (mapped == nullptr) {
-      SDL_ReleaseGPUTransferBuffer(device_, transfer);
-      return false;
+  const auto right = view_x_ + static_cast<std::int32_t>(width);
+  const auto bottom = view_y_ + static_cast<std::int32_t>(height);
+  const auto first_x = view_x_ / kGroundChunk;
+  const auto first_y = view_y_ / kGroundChunk;
+  const auto last_x = (right - 1) / kGroundChunk;
+  const auto last_y = (bottom - 1) / kGroundChunk;
+  // Keep one row and column around the view so small reversals can reuse
+  // the chunks that just left the screen. Teleports discard distant chunks.
+  for (auto it = ground_chunks_.begin(); it != ground_chunks_.end();) {
+    const auto [cx, cy] = it->first;
+    if (cx < first_x - 1 || cx > last_x + 1 || cy < first_y - 1 || cy > last_y + 1) {
+      if (it->second.texture != nullptr) SDL_ReleaseGPUTexture(device_, it->second.texture);
+      it = ground_chunks_.erase(it);
+    } else {
+      ++it;
     }
-    std::memcpy(mapped, pixels.data(), pixels.size());
-    SDL_UnmapGPUTransferBuffer(device_, transfer);
-
-    SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
-    SDL_GPUTextureTransferInfo source{};
-    source.transfer_buffer = transfer;
-    source.pixels_per_row = width;
-    source.rows_per_layer = height;
-    SDL_GPUTextureRegion destination{};
-    destination.texture = ground_texture_;
-    destination.w = width;
-    destination.h = height;
-    destination.d = 1;
-    SDL_UploadToGPUTexture(copy, &source, &destination, true);
-    SDL_EndGPUCopyPass(copy);
-    SDL_ReleaseGPUTransferBuffer(device_, transfer);
-    ground_uploaded_ = true;
   }
 
-  SDL_GPUBlitInfo blit{};
-  blit.source.texture = ground_texture_;
-  blit.source.w = width;
-  blit.source.h = height;
-  blit.destination.texture = target;
-  blit.destination.w = width;
-  blit.destination.h = height;
-  blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-  blit.filter = SDL_GPU_FILTER_NEAREST;
-  SDL_BlitGPUTexture(commands, &blit);
+  for (auto cy = first_y; cy <= last_y; ++cy) {
+    for (auto cx = first_x; cx <= last_x; ++cx) {
+      if (!prepare_ground(commands, cx, cy)) return false;
+    }
+  }
+
+  // Integer crops with matching formats can share one GPU copy pass. The
+  // chunks cover the full target, including the empty ground at map edges.
+  SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands);
+  for (auto cy = first_y; cy <= last_y; ++cy) {
+    for (auto cx = first_x; cx <= last_x; ++cx) {
+      const auto x = cx * kGroundChunk;
+      const auto y = cy * kGroundChunk;
+      const auto left = std::max(x, view_x_);
+      const auto top = std::max(y, view_y_);
+      SDL_GPUTextureLocation source{};
+      source.texture = ground_chunks_.find({cx, cy})->second.texture;
+      source.x = left - x;
+      source.y = top - y;
+      SDL_GPUTextureLocation destination{};
+      destination.texture = target;
+      destination.x = left - view_x_;
+      destination.y = top - view_y_;
+      SDL_CopyGPUTextureToTexture(copy, &source, &destination,
+                                  std::min(x + kGroundChunk, right) - left,
+                                  std::min(y + kGroundChunk, bottom) - top, 1, false);
+    }
+  }
+  SDL_EndGPUCopyPass(copy);
+
+  // Warm at most one chunk ahead per frame. A whole new column arriving
+  // together at the viewport edge would otherwise concentrate the work
+  // into one frame of a steady pan.
+  const auto dx = view_x_ - last_ground_view_x_;
+  const auto dy = view_y_ - last_ground_view_y_;
+  last_ground_view_x_ = view_x_;
+  last_ground_view_y_ = view_y_;
+  if ((dx != 0 || dy != 0) && std::abs(dx) < kGroundChunk && std::abs(dy) < kGroundChunk) {
+    const auto map_width = core::world_to_screen_x(map_->geometry().size_x);
+    const auto map_height = core::world_to_screen_y(map_->geometry().size_y);
+    const auto ahead_x = std::clamp(view_x_ + std::clamp(dx * 8, -192, 192),
+                                    0, std::max(0, map_width - static_cast<int>(width)));
+    const auto ahead_y = std::clamp(view_y_ + std::clamp(dy * 8, -192, 192),
+                                    0, std::max(0, map_height - static_cast<int>(height)));
+    const auto ahead_right = ahead_x + static_cast<int>(width) - 1;
+    const auto ahead_bottom = ahead_y + static_cast<int>(height) - 1;
+    for (auto cy = ahead_y / kGroundChunk; cy <= ahead_bottom / kGroundChunk; ++cy) {
+      for (auto cx = ahead_x / kGroundChunk; cx <= ahead_right / kGroundChunk; ++cx) {
+        if (!ground_chunks_.contains({cx, cy})) {
+          (void)prepare_ground(commands, cx, cy);
+          return true;
+        }
+      }
+    }
+  }
   return true;
 }
 
@@ -914,35 +979,67 @@ void MapRenderer::set_fog(const core::sim::FogLight* fog, std::uint64_t generati
   fog_generation_ = generation;
 }
 
-/// The fog laid over the composed ground: each pixel darkened by the fog
-/// sampled at the world point under it. Redone when the frame or the fog
-/// changed; true when the upload has to follow.
-bool MapRenderer::shade_ground() {
+bool MapRenderer::ground_fog_changed(GroundChunk& chunk, std::int32_t x, std::int32_t y) {
   if (fog_ == nullptr) {
-    const bool was = !frame_shaded_.empty();
-    frame_shaded_.clear();
-    shaded_generation_ = ~0ull;
-    return was;
+    chunk.fog_words.clear();
+    return chunk.shaded;
   }
-  if (shaded_generation_ == fog_generation_ && frame_shaded_.size() == frame_.size()) return false;
-  shaded_generation_ = fog_generation_;
-  frame_shaded_.resize(frame_.size());
-  const std::size_t pixels = frame_.size() / 4;
+  if (chunk.shaded && chunk.fog_generation == fog_generation_) return false;
+  chunk.fog_generation = fog_generation_;
+
+  // Compare just the light words this chunk can sample, including the next
+  // grid point for bilinear filtering and any ground elevated into the chunk.
+  constexpr auto cell = core::sim::FogLight::kCell;
+  const auto x0 = std::min(x / cell, fog_->columns() - 1);
+  const auto x1 = std::min((x + kGroundChunk - 1) / cell + 1, fog_->columns() - 1);
+  const auto y0 = std::min(std::max(0, core::screen_to_world_y(y) - 2) / cell, fog_->rows() - 1);
+  const auto y1 = std::min((core::screen_to_world_y(y + kGroundChunk + kMaxGroundLift) + 2) / cell + 1,
+                           fog_->rows() - 1);
+  const auto words = fog_->displayed();
+  const auto stride = static_cast<std::size_t>(x1 - x0 + 1);
+  bool changed = !chunk.shaded || chunk.fog_words.size() != stride * (y1 - y0 + 1);
+  chunk.fog_words.resize(stride * (y1 - y0 + 1));
+  for (auto row = y0; row <= y1; ++row) {
+    const auto source = words.subspan(static_cast<std::size_t>(row) * fog_->columns() + x0, stride);
+    auto stored = std::span(chunk.fog_words).subspan(static_cast<std::size_t>(row - y0) * stride, stride);
+    if (changed || !std::ranges::equal(source, stored)) {
+      std::ranges::copy(source, stored.begin());
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+void MapRenderer::shade_ground(const GroundChunk& chunk) {
+  shaded_ground_.resize(chunk.pixels.size());
+  const std::size_t pixels = chunk.pixels.size() / 4;
+#ifndef __EMSCRIPTEN__
+  if (workers_ != nullptr && pixels >= 65536) {
+    workers_->split(pixels, [&](std::size_t first, std::size_t last) {
+      shade_pixels(chunk, first, last);
+    });
+    return;
+  }
+#endif
+  shade_pixels(chunk, 0, pixels);
+}
+
+void MapRenderer::shade_pixels(const GroundChunk& chunk, std::size_t first, std::size_t last) {
   const std::span<const std::uint16_t> words = fog_->displayed();
   const std::int32_t columns = fog_->columns();
   const std::int32_t rows = fog_->rows();
   constexpr std::int32_t kCell = core::sim::FogLight::kCell;
-  for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
-    const std::uint8_t* in = frame_.data() + pixel * 4;
-    std::uint8_t* out = frame_shaded_.data() + pixel * 4;
+  for (std::size_t pixel = first; pixel < last; ++pixel) {
+    const std::uint8_t* in = chunk.pixels.data() + pixel * 4;
+    std::uint8_t* out = shaded_ground_.data() + pixel * 4;
     if (in[3] == 0) {
       std::memcpy(out, in, 4);
       continue;
     }
     // `FogLight::sample`, inline: the four corner words blended, then the
     // factor over 32.
-    const std::int32_t wx = frame_world_[pixel * 2];
-    const std::int32_t wy = frame_world_[pixel * 2 + 1];
+    const std::int32_t wx = chunk.world[pixel * 2];
+    const std::int32_t wy = chunk.world[pixel * 2 + 1];
     const std::int32_t cx = wx / kCell;
     const std::int32_t cy = wy / kCell;
     std::int32_t factor = 0;
@@ -968,7 +1065,6 @@ bool MapRenderer::shade_ground() {
     out[2] = static_cast<std::uint8_t>(in[2] * factor / 32);
     out[3] = in[3];
   }
-  return true;
 }
 
 std::int32_t MapRenderer::ground_height(std::int32_t world_x, std::int32_t world_y) const noexcept {
@@ -982,15 +1078,8 @@ std::int32_t MapRenderer::ground_height(std::int32_t world_x, std::int32_t world
 }
 
 void MapRenderer::set_view(std::int32_t x, std::int32_t y) noexcept {
-  // Only a view that actually moved invalidates the composited ground. Saying
-  // "invalid" unconditionally is not conservative here, it is wrong by a whole
-  // frame's work: `clamp_view` runs every frame from the play loop, so the
-  // ground was recomposited and re-uploaded on every frame of a camera that
-  // was standing still.
-  if (view_x_ == x && view_y_ == y) return;
   view_x_ = x;
   view_y_ = y;
-  frame_valid_ = false;
 }
 
 void MapRenderer::move_view(std::int32_t dx, std::int32_t dy) noexcept {

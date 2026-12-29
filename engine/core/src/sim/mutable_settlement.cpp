@@ -120,8 +120,16 @@ bool convert(World& world, EconomySystem& economy, const SettlementTemplateLibra
              std::int32_t race, std::vector<Converted>& converted,
              std::vector<TemplateStamp>& stamps) {
   const ClassGraph& graph = *world.class_graph();
-  const std::vector<std::size_t> matches =
+  std::vector<std::size_t> matches =
       library.matching(settlement_template_prefix(race, target.village));
+  if (matches.empty()) {
+    // The early pack uses these names for the same three nations.
+    constexpr std::string_view legacy_towns[] = {"", "Rome Town", "Carthage Town", "Iberia Town"};
+    constexpr std::string_view legacy_villages[] = {"", "Rome Village", "Carthage Village", "Iberia Village"};
+    if (race > 0 && race < 4) {
+      matches = library.matching(target.village ? legacy_villages[race] : legacy_towns[race]);
+    }
+  }
   if (matches.empty()) return false;
   // The draw happens before anything else is looked at, as 0x0058dfc0's
   // does, so that a template refused below still moved the stream the way

@@ -500,6 +500,7 @@ class SquadTable {
 
   void clear() noexcept {
     squads_.clear();
+    member_keys_.clear();
     for (AiOrderQueue& queue : orders_) queue.reset();
     filed_.clear();
     routes_.clear();
@@ -677,6 +678,15 @@ class SquadTable {
   /// Every entry for `key` off every deque: a squad leaving the table.
   void forget(SquadKey key);
 
+  // Derived lookup by object ID. Duplicate memberships are legal, so
+  // keep the first key in table order and repair it when that member leaves.
+  void index_member(ObjectId id, SquadKey key);
+  void unindex_member(ObjectId id, SquadKey key);
+  struct Membership {
+    SquadKey first{};
+    std::size_t count = 0;
+  };
+  std::vector<Membership> member_keys_;
   std::vector<Squad> squads_;  ///< sorted by squad_key_less; iteration order is state
   std::array<AiOrderQueue, kPlayerCount> orders_{};  ///< by player; see `AiOrderQueue`
   /// The node deques, by node id; see `filed_under`. Saved, not hashed: like

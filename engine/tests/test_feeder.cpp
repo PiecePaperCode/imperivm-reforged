@@ -13,9 +13,12 @@
 // world state that must survive being chopped up.
 
 #include <cstdint>
+#include <span>
+#include <string_view>
 #include <vector>
 
 #include "imperivm/core/script/host.hpp"
+#include "imperivm/core/sim/combat.hpp"
 #include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/feeder.hpp"
@@ -238,6 +241,55 @@ TEST(feeder_starves_a_unit_down_to_the_bound_and_no_further) {
   CHECK(world.state(id)->health == 20);
 }
 
+TEST(feeder_starvation_persists_with_combat_enabled) {
+  constexpr std::string_view unit_xml = R"(<class id="Unit" cpp_class="CVXUnit" parent="">
+    <properties maxhealth="200" max_food="20" feeds="1"/>
+  </class>)";
+  ClassGraph classes;
+  classes.add(std::as_bytes(std::span(unit_xml)), "test_feeder.cpp");
+  classes.link();
+
+  World world;
+  world.set_class_graph(&classes);
+  CombatSystem combat;
+  combat.set_class_graph(&classes);
+  combat.set_world_bound(true);
+  FeederSystem feeder;
+  feeder.set_world_bound(true);
+  REQUIRE(world.add_system(&combat));
+  REQUIRE(world.add_system(&feeder));
+
+  const ObjectId id = world.spawn(NativeClass::unit, nullptr, classes.lookup("Unit"));
+  REQUIRE(world.set_health(id, 200));
+  world.start();
+  REQUIRE(combat.find(id) != nullptr);
+  REQUIRE(feeder.set_food(id, 1));
+
+  run(world, 500, 9500);
+  CHECK(world.state(id)->health == 200);
+  run(world, 500, 1000);
+  CHECK(feeder.food(id) == 0);
+  CHECK(world.state(id)->health == 195);
+  CHECK(combat.health(id) == 195);
+
+  REQUIRE(feeder.set_food(id, 20));
+  run(world, 500, 10000);
+  CHECK(world.state(id)->health == 195);
+  CHECK(combat.health(id) == 195);
+
+  REQUIRE(feeder.set_food(id, 0));
+  run(world, 799, 500000);
+  REQUIRE(combat.find(id) != nullptr);
+  CHECK(combat.find(id)->alive);
+  CHECK(world.state(id)->health == 20);
+  CHECK(combat.health(id) == 20);
+
+  CHECK(combat.apply_damage(world, id, 10, kNoObject) == 10);
+  run(world, 500, 10000);
+  CHECK(world.state(id)->health == 10);
+  CHECK(combat.health(id) == 10);
+}
+
 /// A fed unit takes no starvation damage at all.
 TEST(feeder_does_not_starve_a_fed_unit) {
   World world;
@@ -260,6 +312,30 @@ TEST(feeder_does_not_starve_a_fed_unit) {
 // the food search
 // --------------------------------------------------------------------------
 
+TEST(imperivm_ii_a_refed_unit_recovers_health_in_the_field) {
+  World world;
+  FeederRules rules;
+  rules.health_in_holder_factor = 4;
+  FeederSystem feeder(rules);
+  feeder.set_world_bound(false);
+  REQUIRE(world.add_system(&feeder));
+  const ObjectId soldier = world.spawn(NativeClass::unit, nullptr);
+  world.set_position(soldier, {500, 500});
+  world.set_health(soldier, 100);
+  FeedingUnit link = unit(soldier);
+  link.food = 0;
+  feeder.enrol(link);
+  feeder.start(world);
+
+  run(world, 200, rules.health_drop_interval);
+  CHECK(world.state(soldier)->health == 100 - rules.health_decrease_step);
+  REQUIRE(feeder.set_food(soldier, 20));
+  run(world, 200, rules.health_drop_interval);
+  CHECK(world.state(soldier)->health == 100);
+  run(world, 200, rules.health_drop_interval);
+  CHECK(world.state(soldier)->health == 100 + rules.health_decrease_step);
+}
+
 /// The engine path: a hungry unit inside a settlement's holder draws from that
 /// settlement's warehouse. This is what makes a stronghold's store a **sink** --
 /// `BASETOWNHALL.SC.XML` ships `produces_food="0"` and `max_units="10000"`, so
@@ -267,7 +343,9 @@ TEST(feeder_does_not_starve_a_fed_unit) {
 TEST(feeder_draws_a_garrisoned_unit_from_the_settlement_store) {
   World world;
   EconomySystem economy;
-  FeederSystem feeder;
+  FeederRules rules;
+  rules.health_in_holder_factor = 4;
+  FeederSystem feeder(rules);
   feeder.set_world_bound(false);
   REQUIRE(world.add_system(&economy));
   REQUIRE(world.add_system(&feeder));
@@ -298,6 +376,9 @@ TEST(feeder_draws_a_garrisoned_unit_from_the_settlement_store) {
   CHECK(feeder.food(soldier) == 20);
   CHECK(economy.resource(id, Resource::food) == before - 20);
   CHECK(world.state(soldier)->health == 200);  // fed before it could starve
+  REQUIRE(world.set_health(soldier, 175));
+  run(world, 500, 5000);
+  CHECK(world.state(soldier)->health == 195);
 
   // And a town hall's store really does only fall. `produces_food="0"` means
   // production adds nothing to it, so over ten seconds the settlement pays the
@@ -305,6 +386,7 @@ TEST(feeder_draws_a_garrisoned_unit_from_the_settlement_store) {
   const std::int32_t after_feeding = economy.resource(id, Resource::food);
   run(world, 800, 10000);
   CHECK(economy.resource(id, Resource::food) <= after_feeding);
+  CHECK(world.state(soldier)->health == 200);
 }
 
 /// A unit in the open that can see nothing is **not** fed by this system: its
@@ -413,6 +495,34 @@ TEST(feeder_feeds_a_unit_in_the_open_from_what_its_search_finds) {
   CHECK(feeder.food(eater) == 20);
   CHECK(economy.resource(town, Resource::food) == stock - 20);
   CHECK(world.find(wagon)->state.cargo == 30);
+
+  // The original settlement visitor walks every building, retaining the
+  // last fully stocked hall. Confirm the same withdrawal for a serial
+  // traversal and for batches prepared in reverse order.
+  SettlementId last = town;
+  for (int i = 0; i < 12; ++i) {
+    init.anchor = world.spawn(NativeClass::building, nullptr);
+    world.set_health(init.anchor, 3000);
+    world.set_position(init.anchor, Point{1000, 1200});
+    world.set_owner(init.anchor, 1);
+    last = economy.create(world, init);
+    REQUIRE(last != kNoSettlement);
+  }
+  REQUIRE(feeder.write_food(eater, 0));
+  run(world, 200, 200);
+  CHECK(economy.resource(last, Resource::food) == stock - 20);
+  bool split = false;
+  world.set_range_executor([&](auto count, const auto& visit) {
+    split = true;
+    visit(count / 2, count);
+    visit(0, count / 2);
+  });
+  REQUIRE(feeder.write_food(eater, 0));
+  run(world, 200, 200);
+  CHECK(split);
+  CHECK(feeder.food(eater) == 20);
+  CHECK(economy.resource(last, Resource::food) == stock - 40);
+  CHECK(economy.resource(town, Resource::food) == stock - 20);
 }
 
 /// The search delay is drawn from `World::rng()` and from nowhere else: one

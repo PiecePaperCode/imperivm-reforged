@@ -119,6 +119,31 @@ TEST(localization_keys_include_the_context_suffix) {
   CHECK(table.translate("Mend") == "Mend");
 }
 
+TEST(localization_prefers_modern_context_then_legacy_then_plain_text) {
+  constexpr std::string_view xml =
+      "<translationtable>"
+      "<translationtableentry text=\"Credits\" justtext=\"Credits\" context=\"\" "
+      "result=\"Crédito\"/>"
+      "<translationtableentry text=\"Credits@/Menu/mainmenu.ini:MenuCaption:Text\" "
+      "result=\"Modern\"/>"
+      "<translationtableentry text=\"Credits@MainMenu Params:Credits\" "
+      "result=\"Créditos\"/>"
+      "<translationtableentry text=\"Other\" result=\"Otro\"/>"
+      "</translationtable>";
+  const auto parsed = game::TranslationTable::parse(bytes_of(xml));
+  REQUIRE(parsed.ok());
+  const game::TranslationTable& table = parsed.value();
+
+  CHECK(table.translate_in_context("Credits", "/Menu/mainmenu.ini:MenuCaption:Text",
+                                   "MainMenu Params:Credits") == "Modern");
+  CHECK(table.translate_in_context("Credits", "/Menu/mainmenu.ini:Other:Text",
+                                   "MainMenu Params:Credits") == "Cr\xE9" "ditos");
+  CHECK(table.translate_in_context("Other", "/Menu/mainmenu.ini:Other:Text",
+                                   "MainMenu Params:Other") == "Otro");
+  CHECK(table.translate_in_context("Missing", "/Menu/mainmenu.ini:Other:Text",
+                                   "MainMenu Params:Other") == "Missing");
+}
+
 TEST(localization_falls_back_to_the_source_string) {
   const auto parsed = game::TranslationTable::parse(bytes_of(kTable));
   REQUIRE(parsed.ok());
@@ -127,6 +152,11 @@ TEST(localization_falls_back_to_the_source_string) {
   // survivable.
   CHECK(parsed.value().translate("no such key") == "no such key");
   CHECK(!parsed.value().contains("no such key"));
+}
+
+TEST(localization_converts_language_picker_accents_to_cp1252) {
+  CHECK(game::cp1252_from_utf8("Español") == std::string("Espa\xF1ol", 7));
+  CHECK(game::cp1252_from_utf8("Inglés") == std::string("Ingl\xE9s", 6));
 }
 
 TEST(localization_rejects_a_document_that_is_not_a_translation_table) {

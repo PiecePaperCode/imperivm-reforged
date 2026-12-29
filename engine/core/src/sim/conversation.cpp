@@ -688,21 +688,7 @@ enum class SnippetResult {
 
 /// Pick one candidate under a mode, or `npos` for none.
 ///
-/// **`choice` takes the first eligible option not yet taken in this run, and
-/// ends the conversation when every option has been**, which is a decision
-/// and not a reading: the original asks the player. A headless deterministic
-/// simulation has nobody to ask, and the alternatives are worse -- drawing one
-/// would spend the world RNG on a question the player answers, and refusing
-/// would stall 11 phrases across 9 documents. Taking the first is what the
-/// same document means by "pick one" and it is the option the author wrote at
-/// the top; taking it *once* is what keeps a menu whose options all lead back
-/// to the prompt from being asked for ever. The Tutorial's `1 Welcome` is
-/// exactly that shape -- `Commands;Selection;Done`, the first two of which
-/// loop to `repeat` -- and the first-always rule played it against the phrase
-/// cap and reported a conversation that did not end. A run that has read every
-/// option stops at the prompt, which is the player closing the window, and is
-/// the bound the original has. An interface layer that wants to ask is the
-/// seam this leaves open.
+/// Headless conversations take the first eligible option they have not read.
 [[nodiscard]] std::size_t choose(script::CallContext& ctx, World& world,
                                  const ConversationDefinition& definition,
                                  std::span<const std::size_t> pool, ConversationMode mode,
@@ -739,7 +725,8 @@ enum class SnippetResult {
 ConversationRun play_conversation(script::CallContext& ctx,
                                   const ConversationDefinition& definition,
                                   std::span<const ConversationActor> actors,
-                                  std::string_view previous_result) {
+                                  std::string_view previous_result,
+                                  std::int32_t pending_choice) {
   ConversationRun run;
   run.result = std::string(previous_result);
 
@@ -748,20 +735,51 @@ ConversationRun play_conversation(script::CallContext& ctx,
     run.refusal = "no world";
     return run;
   }
-  // The actors are not read by anything here yet: the simulation does not move
-  // a camera and does not draw a name. They are carried because `ActorPresent`
-  // answers on them and because the interface layer will need them, and they
-  // are taken as a parameter rather than looked up so that `RunConv`, which
-  // binds none, goes down the same path.
-  (void)actors;
-
-  // The options this run has already taken; see `choose`.
+  const auto* host = static_cast<const HostContext*>(ctx.user);
+  const bool interactive = ctx.scratch != nullptr && host != nullptr &&
+                           host->choose_conversation_phrase != nullptr;
+  constexpr auto no_phrase = static_cast<std::size_t>(-1);
   std::vector<std::size_t> taken;
   const std::string context = phrase_context(definition);
-  std::size_t at =
-      choose(ctx, *world, definition,
-             candidates(definition, definition.startup_phrases, definition.startup, 0, true),
-             definition.startup, taken);
+  const bool startup = pending_choice >= -1;
+  const auto prompt = startup ? 0 : static_cast<std::size_t>(-(pending_choice + 2));
+  if (!startup && prompt >= definition.phrases.size()) return run;
+  const auto& list = startup ? definition.startup_phrases : definition.phrases[prompt].followup_phrases;
+  const auto mode = startup ? definition.startup : definition.phrases[prompt].followup;
+
+  const auto actor_for = [&](const ConversationPhrase& phrase) -> const ConversationActor* {
+    const auto actor = std::find_if(actors.begin(), actors.end(), [&](const ConversationActor& bound) {
+      return bound.role == phrase.actor;
+    });
+    return actor == actors.end() ? nullptr : &*actor;
+  };
+  const auto select = [&](std::span<const std::size_t> pool, ConversationMode selection,
+                          std::int32_t resume_token, bool resume) {
+    if (!interactive || selection != ConversationMode::choice) {
+      return choose(ctx, *world, definition, pool, selection, taken);
+    }
+    std::vector<ConversationChoice> options;
+    for (const auto index : pool) {
+      const auto& phrase = definition.phrases[index];
+      if (eligible(ctx, definition, phrase)) {
+        options.push_back({index, phrase.choice_text.empty() ? phrase.text : phrase.choice_text});
+      }
+    }
+    if (resume) {
+      const auto* question = startup ? nullptr : &definition.phrases[prompt];
+      const auto answer = host->choose_conversation_phrase(
+          host->conversation_audio, ctx.script, definition.name, options,
+          question, question != nullptr ? actor_for(*question) : nullptr);
+      if (answer && std::any_of(options.begin(), options.end(),
+                                [&](const auto& option) { return option.phrase == *answer; })) {
+        return *answer;
+      }
+    }
+    if (!options.empty()) run.pending_choice = resume_token;
+    return no_phrase;
+  };
+  std::size_t at = select(candidates(definition, list, mode, prompt, startup), mode,
+                          pending_choice == 0 ? -1 : pending_choice, pending_choice < 0);
 
   while (at != static_cast<std::size_t>(-1)) {
     if (run.phrases >= kMaxPhrasesPerRun) {
@@ -775,6 +793,12 @@ ConversationRun play_conversation(script::CallContext& ctx,
     }
     const ConversationPhrase& phrase = definition.phrases[at];
     ++run.phrases;
+    if (host != nullptr && host->present_conversation_phrase != nullptr) {
+      run.last_phrase_ticket = std::max(
+          run.last_phrase_ticket,
+          host->present_conversation_phrase(host->conversation_audio, definition.name, at,
+                                            phrase.actor, phrase.text, actor_for(phrase)));
+    }
 
     // The action runs whether or not the phrase says anything, and before the
     // followup is resolved: the next phrase's condition may read what it wrote,
@@ -812,9 +836,8 @@ ConversationRun play_conversation(script::CallContext& ctx,
     }
 
     if (phrase.followup == ConversationMode::end) break;
-    at = choose(ctx, *world, definition,
-                candidates(definition, phrase.followup_phrases, phrase.followup, at, false),
-                phrase.followup, taken);
+    at = select(candidates(definition, phrase.followup_phrases, phrase.followup, at, false),
+                phrase.followup, -static_cast<std::int32_t>(at) - 2, false);
   }
 
   run.ran = true;
@@ -896,13 +919,30 @@ struct Self {
   const ConversationDefinition* definition = self.campaign->conversations().find(name);
   if (definition == nullptr) return HostOutcome::ok_with(Value::string(""));
 
+  const auto* host = static_cast<const HostContext*>(ctx.user);
+  const auto wait_for_phrase = [&] {
+    return host != nullptr && host->conversation_pending != nullptr && ctx.scratch != nullptr &&
+           host->conversation_pending(host->conversation_audio, *ctx.scratch);
+  };
+  const HostOutcome retry{script::HostStatus::retry, Value::nil(), 1, nullptr};
+  const std::int32_t pending_choice = ctx.scratch != nullptr ? std::min(0, *ctx.scratch) : 0;
+  if (!ctx.first_call && pending_choice == 0) {
+    if (wait_for_phrase()) return retry;
+    return HostOutcome::ok_with(Value::string(std::string(self.campaign->results().get(name))));
+  }
+
   const ConversationRun run =
-      play_conversation(ctx, *definition, actors, self.campaign->results().get(name));
+      play_conversation(ctx, *definition, actors, self.campaign->results().get(name), pending_choice);
   if (run.refusal != nullptr) return HostOutcome::failed(run.refusal);
 
   // Keyed on the conversation's own name, which is what `ConvResult` is called
   // with -- not on the receiver, which is a local a script reuses.
   self.campaign->results().set(name, run.result);
+  if (ctx.scratch != nullptr) {
+    *ctx.scratch = run.pending_choice != 0 ? run.pending_choice : run.last_phrase_ticket;
+    if (run.pending_choice != 0) return retry;
+    if (wait_for_phrase()) return retry;
+  }
   return HostOutcome::ok_with(Value::string(run.result));
 }
 
@@ -964,8 +1004,8 @@ HostOutcome set_actor_impl(CallContext& ctx) {
   return HostOutcome::ok_void();
 }
 
-/// `C_Conv.Run()` -- 54 sites. See `play_conversation` for why it finishes
-/// inside the call rather than suspending the way the original's does.
+/// `C_Conv.Run()` -- 54 sites. The front end may suspend the caller until
+/// queued phrases are dismissed.
 ///
 /// 0x005098c0 is registered with the suspending registrar and reads its
 /// receiver by reference. A variable holding no conversation prints "Use of
@@ -977,8 +1017,8 @@ HostOutcome set_actor_impl(CallContext& ctx) {
 /// to **1 ms** and suspends; the call is retried on every resumption until the
 /// conversation has finished. So the calling script polls the conversation
 /// one millisecond at a time and its next statement runs on the first
-/// millisecond after the dialogue closes. Here the dialogue is played inside
-/// the call and the next statement runs at once; the variable is not cleared.
+/// millisecond after the dialogue closes. The app waits on the final phrase
+/// ticket. Without an app presenter, the call completes immediately.
 HostOutcome run_impl(CallContext& ctx) {
   Self self = resolve(ctx);
   if (!self.ok()) return HostOutcome::failed(self.error);

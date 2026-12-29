@@ -18,14 +18,17 @@
 
 #include "imperivm/core/game/localization.hpp"
 #include "imperivm/core/script/scheduler.hpp"
+#include "imperivm/core/sim/ai.hpp"
 #include "imperivm/core/sim/anim.hpp"
 #include "imperivm/core/sim/combat.hpp"
 #include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/entrance.hpp"
 #include "imperivm/core/sim/hero.hpp"
+#include "imperivm/core/sim/globals.hpp"
 #include "imperivm/core/sim/host_context.hpp"
 #include "imperivm/core/sim/objlist.hpp"
+#include "imperivm/core/sim/reforged_ai.hpp"
 #include "imperivm/core/sim/world_host.hpp"
 #include "imperivm/core/xml.hpp"
 
@@ -41,6 +44,17 @@ constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
 /// one matching, since a bucket here only narrows a search whose every
 /// candidate is then measured exactly.
 constexpr std::int32_t kBucket = 256;
+
+/// The inclusive bucket range covered by a coordinate interval.
+void bucket_span(std::int64_t from, std::int64_t to, std::int32_t count, std::int32_t& lo,
+                 std::int32_t& hi) noexcept {
+  const auto clamp = [count](std::int64_t value) {
+    const std::int64_t bucket = value < 0 ? 0 : value / kBucket;
+    return static_cast<std::int32_t>(std::min<std::int64_t>(bucket, count - 1));
+  };
+  lo = clamp(from);
+  hi = clamp(to);
+}
 
 /// How a route is walked this turn.
 
@@ -256,6 +270,7 @@ void MovementSystem::set_static_locks(std::vector<StaticLock> locks) {
 void MovementSystem::set_grid(ObstructionGrid grid) {
   grid_ = std::move(grid);
   ++grid_generation_;
+  lock_buckets_valid_ = false;
 }
 
 ObstructionGrid& MovementSystem::mutable_grid() noexcept {
@@ -303,6 +318,7 @@ MoveState* MovementSystem::find(ObjectId id) noexcept {
 void MovementSystem::forget(ObjectId id) {
   const std::size_t at = lower_bound(id);
   if (at < states_.size() && states_[at].id == id) {
+    remove_endpoint(id, states_[at].state);
     states_.erase(states_.begin() + static_cast<std::ptrdiff_t>(at));
   }
   drop_formation(id);
@@ -373,18 +389,62 @@ void MovementSystem::mark_path(World& world, ObjectId id, bool active) const noe
 namespace {
 void reset_cooperation(MoveState& move) noexcept { move.retry_time = 0; }
 
+}  // namespace
+
+std::span<const MovementSystem::Endpoint> MovementSystem::endpoints_in_x(
+    std::int64_t lo, std::int64_t hi) const {
+  if (hi < lo) return {};
+  const auto first = std::lower_bound(endpoints_.begin(), endpoints_.end(), lo,
+      [](const Endpoint& e, std::int64_t x) { return e.at.x < x; });
+  const auto last = std::upper_bound(first, endpoints_.end(), hi,
+      [](std::int64_t x, const Endpoint& e) { return x < e.at.x; });
+  return {first, last};
+}
+
+void MovementSystem::add_endpoint(ObjectId id, const MoveState& move) {
+  if (!move.has_path || move.route.points.empty()) return;
+  const Point end = move.route.points.back();
+  const auto it = std::lower_bound(endpoints_.begin(), endpoints_.end(), end.x,
+      [](const Endpoint& e, std::int32_t x) { return e.at.x < x; });
+  endpoints_.insert(it, Endpoint{end, id});
+}
+
+void MovementSystem::remove_endpoint(ObjectId id, const MoveState& move) {
+  if (!move.has_path || move.route.points.empty()) return;
+  const auto x = move.route.points.back().x;
+  auto it = std::lower_bound(endpoints_.begin(), endpoints_.end(), x,
+      [](const Endpoint& e, std::int32_t value) { return e.at.x < value; });
+  for (; it != endpoints_.end() && it->at.x == x; ++it) {
+    if (it->id == id) {
+      endpoints_.erase(it);
+      return;
+    }
+  }
+}
+
 /// The media dropped: no sampled route left to step.
-void drop_media(MoveState& move) noexcept {
+void MovementSystem::drop_media(ObjectId id, MoveState& move) {
+  remove_endpoint(id, move);
   move.has_path = false;
   move.route = FormationRoute{};
   move.gate_crossings.clear();
   move.path_length = 0;
   reset_cooperation(move);
 }
-}  // namespace
 
 namespace {
 [[nodiscard]] std::int32_t object_goto_reach(const World& world, ObjectId mover, ObjectId target);
+
+bool reforged_transport_goal(World& world, ObjectId id, Point to) {
+  const auto* boat = world.find(id);
+  if (boat == nullptr || boat->object == nullptr || !boat->object->is_a(NativeClass::ship) ||
+      boat->state.owner >= kNeutralWildlife ||
+      !is_reforged_ai_profile(world.players().setup(boat->state.owner).ai_script)) return false;
+  const auto* ai = ai_system_of(world);
+  if (ai == nullptr) return false;
+  const auto& transport = ai->ship_transport(id);
+  return !transport.order.empty() && transport.where == to;
+}
 }  // namespace
 
 MoveOutcome MovementSystem::lay_path(World& world, ObjectId id, MoveState& move, Point dest,
@@ -404,7 +464,7 @@ MoveOutcome MovementSystem::lay_path(World& world, ObjectId id, MoveState& move,
   move.arrived_mark = false;
 
   const auto arrived_here = [&]() {
-    drop_media(move);
+    drop_media(id, move);
     move.path_complete = true;
     move.last_outcome = MoveOutcome::arrived;
     return MoveOutcome::arrived;
@@ -444,13 +504,32 @@ MoveOutcome MovementSystem::lay_path(World& world, ObjectId id, MoveState& move,
   request.goal_points_given = true;
   request.ignore_passability = ignores_passability(world, id);
   request.owner = owner ? &owner_test : nullptr;
+  const auto* mover = world.find(id);
+  request.wagon_detour = mover && mover->object && mover->object->is_a(NativeClass::wagon) &&
+                         !request.ignore_passability && !traits_of(world, id).water_unit;
   // One search, as 0x00419110 runs it: the gates the route crosses, and the
   // search again round those that bar this mover (a mover that ignores
   // passability walks its straight line regardless; see `sim/gate.hpp`). A
   // route that owns a lock and does not arrive is cut back to a free spot
   // inside the search (0x0041ba00).
   bool cut = false;
+  const auto& areas = world.lsa();
+  const auto water = !request.ignore_passability && traits_of(world, id).water_unit ?
+      areas.at(from) : kNoLsa;
+  const bool naval = areas.water(water) && areas.at(dest) == water &&
+                     reforged_transport_goal(world, id, dest);
+  if (naval && transport_grid_generation_ != grid_generation_) {
+    transport_water_ = grid_;
+    for (std::int32_t y = 0; y < grid_.height(); ++y) {
+      for (std::int32_t x = 0; x < grid_.width(); ++x) {
+        const Point cell{ObstructionGrid::centre_of(x), ObstructionGrid::centre_of(y)};
+        if (!areas.water(areas.at(cell))) transport_water_.set_cell(x, y, true);
+      }
+    }
+    transport_grid_generation_ = grid_generation_;
+  }
   const auto search = [&]() {
+    if (naval) return transport_finder_.find(transport_water_, request);
     Path found = finder_.find(grid_, request);
     if (!request.ignore_passability) {
       world.gate_lines().refresh(world);
@@ -525,7 +604,7 @@ MoveOutcome MovementSystem::lay_path(World& world, ObjectId id, MoveState& move,
     // A route aimed at a formation keeps what it had, and answers the failure
     // to the formation's step (0x00419b20), which takes no step on it.
     if (formation && walking_on) return MoveOutcome::blocked;
-    drop_media(move);
+    drop_media(id, move);
     move.path_complete = false;
     // Cut back to where it stands: the way is open and the end is taken. The
     // unit is not arrived, and not walled off either.
@@ -545,6 +624,7 @@ MoveOutcome MovementSystem::lay_path(World& world, ObjectId id, MoveState& move,
   // The media: the route cut by the unit's walk stride (`CVXSPath`, built
   // in 0x00419730 with 0x005d2920's step), its length the sum of its legs'
   // roots.
+  remove_endpoint(id, move);
   formation_route_lay(move.route, std::move(path.waypoints), move.path_complete,
                       walk_stride(world, id, move));
   move.path_length = 0;
@@ -557,6 +637,7 @@ MoveOutcome MovementSystem::lay_path(World& world, ObjectId id, MoveState& move,
     world.gate_lines().crossings(move.route.points, move.gate_crossings);
   }
   move.has_path = true;
+  add_endpoint(id, move);
   move.last_outcome = move.path_complete ? MoveOutcome::moving : MoveOutcome::exhausted;
   return move.last_outcome;
 }
@@ -721,7 +802,7 @@ void MovementSystem::stop(World& world, ObjectId id) {
   mark_path(world, id, false);
   MoveState* move = find(id);
   if (move == nullptr) return;
-  drop_media(*move);
+  drop_media(id, *move);
   move->goto_active = false;
   move->target_object = kNoObject;
   move->free_spot_tried = false;
@@ -945,11 +1026,10 @@ MovementSystem::RingGoal MovementSystem::ring_goal(const World& world, ObjectId 
     for (const StaticLock& lock : static_locks_) {
       if (in_box(lock.at)) takers.push_back(lock);
     }
-    for (const Entry& entry : states_) {
+    for (const Endpoint& endpoint : endpoints_in_x(x0, x1)) {
+      if (endpoint.id == owner || !in_box(endpoint.at)) continue;
       StaticLock lock;
-      if (entry.id != owner && owned_lock(world, entry.id, lock) && in_box(lock.at)) {
-        takers.push_back(lock);
-      }
+      if (owned_lock(world, endpoint.id, lock)) takers.push_back(lock);
     }
   }
 
@@ -1018,17 +1098,20 @@ bool MovementSystem::free_spot(World& world, ObjectId id, Point centre, Point& o
 
 bool MovementSystem::owned_lock(const World& world, ObjectId id, StaticLock& lock) const {
   const MoveState* move = find(id);
-  // A route that exists has at least two points.
-  if (move == nullptr || !move->has_path || !lock_owner(id, *move)) return false;
+  const Point* at = move == nullptr ? nullptr : owned_lock_position(id, *move);
+  if (at == nullptr) return false;
+  lock = StaticLock{*at, radius_of(world, id)};
+  return true;
+}
+
+const Point* MovementSystem::owned_lock_position(ObjectId id, const MoveState& move) const noexcept {
   // A route aimed at a formation holds the lock its own search made, if that
   // search named an owner: one laid while the march was on holds none.
-  if (move->form_aimed && !move->form_lock_laid) return false;
+  if (!move.has_path || (move.form_aimed && !move.form_lock_laid) || !lock_owner(id, move)) return nullptr;
   // `SetMedia` puts it at the route's last point (`vtbl+0x10` of the media),
   // and `0x0040a580` leaves its own radius at 0, which `0x0040a880` reads as
   // the owner's class radius.
-  lock.at = move->route.points.back();
-  lock.radius = radius_of(world, id);
-  return true;
+  return &move.route.points.back();
 }
 
 bool MovementSystem::spot_free(const World& world, ObjectId asker, Point at,
@@ -1067,13 +1150,24 @@ bool MovementSystem::spot_free(const World& world, ObjectId asker, Point at,
     if (taken(st.position, radius_of(world, other))) return false;
   }
   // `... or a lock that is not the asker's own.`
-  for (const StaticLock& lock : static_locks_) {
-    if (taken(lock.at, lock.radius)) return false;
+  if (!static_locks_.empty()) {
+    if (!lock_buckets_valid_) index_static_locks();
+    const auto& buckets = lock_buckets_;
+    std::int32_t x0, x1, y0, y1;
+    bucket_span(at.x - reach, at.x + reach, buckets.columns, x0, x1);
+    bucket_span(at.y - reach, at.y + reach, buckets.rows, y0, y1);
+    for (std::int32_t y = y0; y <= y1; ++y) {
+      const auto row = static_cast<std::size_t>(y) * buckets.columns;
+      for (std::uint32_t i = buckets.first[row + x0]; i < buckets.first[row + x1 + 1]; ++i) {
+        const auto& lock = static_locks_[buckets.items[i]];
+        if (taken(lock.at, lock.radius)) return false;
+      }
+    }
   }
-  for (const Entry& entry : states_) {
-    if (entry.id == asker) continue;
+  for (const Endpoint& endpoint : endpoints_in_x(at.x - reach, at.x + reach)) {
+    if (endpoint.id == asker || dist_sq(endpoint.at, at) > reach * reach) continue;
     StaticLock lock;
-    if (owned_lock(world, entry.id, lock) && taken(lock.at, lock.radius)) return false;
+    if (owned_lock(world, endpoint.id, lock) && taken(lock.at, lock.radius)) return false;
   }
   return true;
 }
@@ -1126,22 +1220,6 @@ MovementSystem::OverlapCensus MovementSystem::overlap_census(const World& world)
   }
   return census;
 }
-
-namespace {
-
-/// The inclusive bucket range `[lo, hi]` a coordinate interval covers, clamped
-/// to `count` buckets.
-void bucket_span(std::int64_t from, std::int64_t to, std::int32_t count, std::int32_t& lo,
-                 std::int32_t& hi) noexcept {
-  const auto clamp = [count](std::int64_t v) {
-    const std::int64_t b = v < 0 ? 0 : v / kBucket;
-    return static_cast<std::int32_t>(b >= count ? count - 1 : b);
-  };
-  lo = clamp(from);
-  hi = clamp(to);
-}
-
-}  // namespace
 
 namespace {
 void end_commands(World& world, ObjectId id);
@@ -1473,8 +1551,30 @@ bool MovementSystem::media_step(World& world, ObjectId id, MoveState& move, Poin
     const std::int64_t gap = dist_sq(s.position, at);
     if (gap > reach * reach) continue;
     const std::int32_t r = radius_of(world, other);
-    neighbours_.push_back(Neighbour{s.position, r});
     const std::int64_t sum = static_cast<std::int64_t>(radius) + r;
+    if (gap < sum * sum && self && self->state.owner == s.owner &&
+        s.flags.has_active_path && self->class_index == slot->class_index &&
+        world.anim_timer_pending(*slot) && slot->clock.timer_at <= world.time()) {
+      // Walk timers run serially. On a straight group move, the next rank
+      // may still occupy its old position until its turn in this same step.
+      // Equal remaining translations preserve separation. Never assume this
+      // around corners, on a shared goal, or when the leader is waiting.
+      const auto straight = [](const MoveState& m) {
+        return m.goto_active && m.has_path && m.path_complete && !m.stopping() &&
+               m.party == kNoObject && m.target_object == kNoObject && m.range == 0 &&
+               m.route.points.size() == 2 && m.gate_crossings.empty();
+      };
+      const auto* ahead = find(other);
+      if (ahead && straight(move) && straight(*ahead) && !ahead->retry_time &&
+          ahead->speed == move.speed && ahead->speed_factor == move.speed_factor &&
+          ahead->route.stride == move.route.stride && dist_sq(here, s.position) >= sum * sum) {
+        const Point goal = move.route.points.back();
+        const Point next = ahead->route.points.back();
+        if (goal.x - here.x == next.x - s.position.x && goal.y - here.y == next.y - s.position.y)
+          continue;
+      }
+    }
+    neighbours_.push_back(Neighbour{s.position, r});
     if (gap < sum * sum) {
       blocked = true;
       if (!s.flags.has_active_path) hard = true;
@@ -1547,7 +1647,7 @@ bool MovementSystem::media_step(World& world, ObjectId id, MoveState& move, Poin
   return true;
 }
 
-void MovementSystem::index_static_locks() {
+void MovementSystem::index_static_locks() const {
   Buckets& b = lock_buckets_;
   std::int32_t max_x = grid_.extent_x();
   std::int32_t max_y = grid_.extent_y();
@@ -1732,6 +1832,10 @@ struct Self {
     return self;
   }
   self.id = object_of(ctx.arg(0));
+  if (ctx.arg(0).is_object() && ctx.arg(0).as_object().type == kTypeNamedObj) {
+    const auto index = static_cast<std::int32_t>(ctx.arg(0).as_object().id);
+    if (self.world->named_objects().valid(index)) self.id = self.world->named_objects().object(index);
+  }
   if (self.id != kNoObject && self.world->find(self.id) != nullptr) return self;
   if (self.id != kNoObject || receiver_departed(*self.world, ctx.arg(0))) {
     self.departed = true;
@@ -1874,6 +1978,9 @@ HostOutcome goto_impl(CallContext& ctx) {
     ctx.out(1) = pack_point(order.dest);
     order.range = point_route_range(range);
     order.drop_target = true;
+    // A ferry has to reach the designated water cell to put the gangplank
+    // in range. A destination lock can reject that cell near the dock.
+    order.lock_destination = !reforged_transport_goal(*self.world, self.id, order.dest);
     return run_goto(ctx, *self.world, *self.movement, self.id, order);
   }
 
@@ -2592,6 +2699,17 @@ namespace {
   return screen_to_world(world, screen);
 }
 
+// Imperivm II 0x004ff060 uses the same inset clamp, then moves the
+// object directly. The WatchEye script repeats this without resetting orders.
+HostOutcome set_pos_simple_impl(CallContext& ctx) {
+  const Self self = resolve(ctx);
+  if (!self.ok()) return unresolved(self, HostOutcome::ok_void());
+  if (!is_point(ctx.arg(1))) return HostOutcome::failed(kNoPoint);
+  const Point to = set_pos_clamp(*self.world, self.movement->grid(), unpack_point(ctx.arg(1)));
+  (void)self.world->set_position(self.id, to);
+  return HostOutcome::ok_void();
+}
+
 /// `SetPos(pt)` (0x005ac130) -- 32 sites: nothing for a receiver that names
 /// nothing; otherwise, in order:
 ///
@@ -2854,7 +2972,9 @@ constexpr std::int32_t kAnimLookAround = 20;
   if (slot == nullptr) return goto_wait(ctx, wait, laid ? kGotoLaid : kGotoNoRoute);
   if (laid) {
     world.set_anim_mode(id, 3);
-    if (world.anim_timer_left(*slot, now) == 0) world.arm_anim_timer(id, now, 1);
+    // A script can resume at the same instant as an animation phase. Let
+    // the pending phase fire so the next walk step can be scheduled.
+    if (!world.anim_timer_pending(*slot)) world.arm_anim_timer(id, now, 1);
     wait_on_walk(ctx, world, id);
     return goto_wait(ctx, wait, kGotoLaid);
   }
@@ -3122,6 +3242,7 @@ void register_movement_host(HostRegistry& registry) {
   registry.define(member, "TimeWithoutWalking", 0, &time_without_walking_impl);
   registry.define(member, "GetDir", 0, &get_dir_impl);
   registry.define(member, "SetPos", 1, &set_pos_impl);
+  registry.define(member, "SetPosSimple", 1, &set_pos_simple_impl);
   registry.define(member, "SetFormation", 1, &set_formation_impl);
   registry.define(member, "dest", 0, &dest_impl);
   registry.define(member, "speed", 0, &speed_impl);
@@ -3143,6 +3264,10 @@ namespace {
 /// and how near it may come before the next sample is made, while the
 /// formation's path goes on: 0x85 (0x00419c78, 0x00419e7a, 0x005f589e).
 constexpr std::int64_t kSampleShort = 133;
+
+// The front ranks can reach their stations first, but they must leave the
+// formation time to regroup if its hero is delayed at an obstacle.
+constexpr std::int64_t kHeroMarchReach = kFormationRouteStride + kSampleShort;
 
 /// How near the end of the formation's path a settled orientation takes over
 /// the formation's direction (0x005f5c7d, `< 200`).
@@ -3291,6 +3416,12 @@ void MovementSystem::step_pair(const World& world, ObjectId id, std::int64_t& st
                                std::int64_t& time) const {
   // 0x005d4630: the walk stride, and the default step time times the speed
   // factor over 100.
+  // A paused unit still has a normal march pace once it starts walking.
+  // Using a zero step time here would cache a near-instant pace for the march.
+  const auto step_time = [&](const MoveState& move) {
+    const auto factor = move.speed_factor > 0 ? move.speed_factor : kDefaultSpeedFactor;
+    return default_step_time(world, id, move) * factor / 100;
+  };
   // Every unit has its class's speed; one never ordered has no state here
   // yet, so its class is read for it.
   const MoveState* found = find(id);
@@ -3310,11 +3441,11 @@ void MovementSystem::step_pair(const World& world, ObjectId id, std::int64_t& st
       }
     }
     stride = walk_stride(world, id, fresh);
-    time = default_step_time(world, id, fresh) * fresh.speed_factor / 100;
+    time = step_time(fresh);
     return;
   }
   stride = walk_stride(world, id, *found);
-  time = default_step_time(world, id, *found) * found->speed_factor / 100;
+  time = step_time(*found);
 }
 
 void MovementSystem::update_min_speed(const World& world, Formation& form, bool force) const {
@@ -3485,7 +3616,7 @@ bool MovementSystem::relay_to_station(World& world, ObjectId id, MoveState& move
   const Point station = station_of(*form, id);
   // **Engine guard:** a member with no slot has no station to walk to.
   if (station == kNoSample || here == station) {
-    drop_media(move);
+    drop_media(id, move);
     return true;
   }
   move.form_seen = form->samples;
@@ -3535,6 +3666,13 @@ bool MovementSystem::member_step(World& world, ObjectId id, MoveState& move, Poi
     if (!formation_going_on(hero) ||
         formation_route_left(move.route) > stride / 2 + kSampleShort) {
       break;
+    }
+    if (id != hero) {
+      const ObjectState* commander = world.state(hero);
+      if (commander == nullptr || commander->is_held() ||
+          dist_sq(commander->position, form->centre) > kHeroMarchReach * kHeroMarchReach) {
+        break;
+      }
     }
     if (!formation_next_sample(world, hero, now)) return false;
     form = formation(hero);

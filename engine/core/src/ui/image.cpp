@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include <cstring>
+#include <limits>
 #include <string_view>
 
 #include "imperivm/core/formats/color.hpp"
@@ -25,9 +26,7 @@ std::uint16_t read_u16(std::span<const std::byte> bytes, std::size_t offset) noe
       (static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[offset + 1])) << 8));
 }
 
-}  // namespace
-
-Result<Image> decode_bmp(std::span<const std::byte> bytes) {
+Result<Image> decode_bmp_impl(std::span<const std::byte> bytes, const Rgb888* coverage_tint) {
   constexpr std::size_t kFileHeader = 14;
   constexpr std::size_t kInfoHeader = 40;
   if (bytes.size() < kFileHeader + kInfoHeader) return FormatError::truncated;
@@ -45,7 +44,10 @@ Result<Image> decode_bmp(std::span<const std::byte> bytes) {
   const std::uint32_t compression = read_u32(bytes, kFileHeader + 16);
 
   if (compression != 0) return FormatError::unsupported;
-  if (width <= 0 || signed_height == 0) return FormatError::malformed;
+  if (width <= 0 || signed_height == 0 || signed_height == std::numeric_limits<std::int32_t>::min()) {
+    return FormatError::malformed;
+  }
+  if (coverage_tint != nullptr && bpp != 16) return FormatError::unsupported;
   if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return FormatError::unsupported;
 
   const bool bottom_up = signed_height > 0;
@@ -53,12 +55,14 @@ Result<Image> decode_bmp(std::span<const std::byte> bytes) {
       static_cast<std::uint32_t>(bottom_up ? signed_height : -signed_height);
   const std::uint32_t uwidth = static_cast<std::uint32_t>(width);
 
-  // Rows are padded to a four-byte boundary. `(w * bpp + 31) / 32 * 4` is the
-  // usual spelling and cannot overflow at these sizes.
-  const std::size_t stride =
-      ((static_cast<std::size_t>(uwidth) * bpp + 31u) / 32u) * 4u;
-  const std::size_t needed = static_cast<std::size_t>(data_offset) + stride * height;
-  if (needed > bytes.size()) return FormatError::truncated;
+  // Rows are padded to four bytes. Check sizes before narrowing to a host index.
+  const std::uint64_t stride = ((std::uint64_t{uwidth} * bpp + 31u) / 32u) * 4u;
+  if (data_offset > bytes.size() || stride > (bytes.size() - data_offset) / height) {
+    return FormatError::truncated;
+  }
+  if (std::uint64_t{uwidth} * height > std::numeric_limits<std::size_t>::max() / 4u) {
+    return FormatError::unsupported;
+  }
 
   std::uint32_t palette[256] = {};
   if (bpp == 8) {
@@ -87,7 +91,7 @@ Result<Image> decode_bmp(std::span<const std::byte> bytes) {
   bool any_alpha = false;
   for (std::uint32_t y = 0; y < height; ++y) {
     const std::uint32_t source_row = bottom_up ? height - 1 - y : y;
-    const std::size_t row = static_cast<std::size_t>(data_offset) + stride * source_row;
+    const auto row = static_cast<std::size_t>(data_offset + stride * source_row);
     std::uint8_t* destination = out.pixel(0, y);
     for (std::uint32_t x = 0; x < uwidth; ++x) {
       std::uint8_t r = 0;
@@ -103,7 +107,13 @@ Result<Image> decode_bmp(std::span<const std::byte> bytes) {
           break;
         }
         case 16: {
-          const Rgb888 colour = expand_x1r5g5b5(read_u16(bytes, row + 2u * x));
+          const std::uint16_t word = read_u16(bytes, row + 2u * x);
+          if (coverage_tint != nullptr) {
+            constexpr std::uint32_t kFullCoverage = 4096;
+            if (word > kFullCoverage) return FormatError::malformed;
+            a = static_cast<std::uint8_t>((word * 255u + kFullCoverage / 2) / kFullCoverage);
+          }
+          const Rgb888 colour = coverage_tint == nullptr ? expand_x1r5g5b5(word) : *coverage_tint;
           r = colour.red;
           g = colour.green;
           b = colour.blue;
@@ -134,6 +144,16 @@ Result<Image> decode_bmp(std::span<const std::byte> bytes) {
     for (std::size_t i = 3; i < out.rgba.size(); i += 4) out.rgba[i] = 0xFF;
   }
   return out;
+}
+
+}  // namespace
+
+Result<Image> decode_bmp(std::span<const std::byte> bytes) {
+  return decode_bmp_impl(bytes, nullptr);
+}
+
+Result<Image> decode_bmp_coverage(std::span<const std::byte> bytes, Rgb888 tint) {
+  return decode_bmp_impl(bytes, &tint);
 }
 
 Result<IndexImage> decode_bmp_indices(std::span<const std::byte> bytes) {

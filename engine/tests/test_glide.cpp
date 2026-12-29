@@ -112,14 +112,17 @@ TEST(glide_draws_a_walk_step_where_its_animation_has_it) {
   // Outside the window: held to its ends.
   CHECK(glide.position(w.world, w.slot(w.unit), 900) == pt(139, 100));
 
-  // The next step begins at 2,001: before it, the first one's end.
-  w.world.advance(1600);
+  // The first step still owns the part of the turn before the next starts.
+  w.world.advance(1400);
   glide.observe(w.world);
-  CHECK(glide.position(w.world, w.slot(w.unit), 2000) == pt(299, 100));
-  w.world.advance(400);
+  CHECK(glide.position(w.world, w.slot(w.unit), 1800) == pt(279, 100));
+  w.world.advance(600);
   glide.observe(w.world);
   REQUIRE(w.world.resolve_position(w.unit) == pt(500, 100));
-  CHECK(glide.position(w.world, w.slot(w.unit), 2000) == pt(300, 100));
+  CHECK(glide.position(w.world, w.slot(w.unit), 1800) == pt(279, 100));
+  CHECK(glide.position(w.world, w.slot(w.unit), 1901) == pt(290, 100));
+  CHECK(glide.position(w.world, w.slot(w.unit), 2000) == pt(299, 100));
+  CHECK(glide.position(w.world, w.slot(w.unit), 2001) == pt(300, 100));
   CHECK(glide.position(w.world, w.slot(w.unit), 2201) == pt(320, 100));
 }
 

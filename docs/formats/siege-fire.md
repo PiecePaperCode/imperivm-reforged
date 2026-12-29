@@ -221,6 +221,50 @@ This engine keeps the counter (`Combatant::danger`). The sweep walks the
 world's grid as the original's does: cell rows, then cells, then each cell's
 list in the order its objects came into it ([`spatial-index.md`](spatial-index.md)).
 
+### Imperivm II tower arrow damage
+
+REA resolves the Imperivm II arrow constructor at `0x005abff0` calling the
+blow calculator at `0x004ff8f0` when the arrow is launched. For a non-unit
+tower attacker against a non-ram unit, the attacker level is 1 and damage is
+`(minattack + (maxattack - minattack) * clamp(21 - defender_level - armour, 0, 20) / 20) * counter_percent / 100`.
+The armour channel follows the tower's damage type. The II `Tower` values are
+12–40 pierce, so an unarmoured level-1 defender takes 40 damage, and a
+level-5 defender with 2 pierce armour takes 31. This path does not roll unit
+concealment, misses, specials or stamina effects. The counter percentage is
+included in this engine's arrow calculation; it was previously only applied
+to catapult ground splash.
+
+**At a building** (the Roman tower's `Fire_Arrow` at a gate) neither side is
+a unit, so both count as level 1 in the same calculator: the step is
+`1 - 1 + 20 = 20` and the blow is the whole `maxattack` times the counter
+percent (0x005ace70, 100 for any pair `COUNTERUNITS.XML` does not name, which
+is every building). The armour, `MinDamage` and every special sit behind the
+calculator's both-units test and do not apply. So a `CatapultTower` arrow takes
+40 from a gate. This engine had dealt the class `damage`, the 12-40 midpoint of
+26, which made a gate last half as long again. At the tower's best rate (crew
+of 9 or 10: three shots a second, held to one per 400 ms by `attack_delay`) a
+full 5,000-HP gate is broken (tier 3) after 98 arrows, about 39 s, and
+destroyed after 125, about 50 s. With a crew of 1 to 3 it is one arrow a
+second: about 98 s and 125 s.
+
+**How the hit is taken.** The arrow keeps the amount it was launched with and
+applies it at impact (0x005ac440) through the target's damage virtual
+(`vtbl+0x84`), the same one `Obj::Damage` (0x004fc4b0) calls. For the
+building family (vtables 0x0073a5e8 and its heirs, the town-hall family's
+0x0073abb0 among them) that virtual is 0x004d7200: when the class says
+`is_central_building` (`[class+0x410]`) the hit is split first, the share
+`amount - health * amount / maxhealth` going to the settlement (0x00506b00),
+which deals `share * DamageAmplify / 100` to one unit of its holder drawn
+`Range(0, count - 1)`, and the building keeping the rest, at least 1.
+`CVXCatapult` overrides the virtual (0x004deee0) with a bare health store, so
+the Roman tower takes every point. A gate or a wall tower is not central and
+takes every point too: a 1,500-HP wall tower falls to 38 of the Roman tower's
+arrows, about 15 s at the full rate and 38 s with a crew of 1 to 3.
+
+The native terrain-12/global-flag case, which forces `maxattack *
+counter_percent / 100`, is not modelled. Hero defenders' flag-8 level bonus
+(the value at `+0x146`) is also not modelled.
+
 ## What is still unknown
 
 * `[settlement+0x40]`, which the impact and the `IsValidTarget` virtual both
@@ -233,3 +277,69 @@ list in the order its objects came into it ([`spatial-index.md`](spatial-index.m
   0x005f81d0) agree on every heading. Both put a wedge on each of the
   entity's facings; a heading on a wedge's edge can pick the neighbouring
   type-3 point, which moves the launch by a few tens of units.
+
+## Imperivm II fort checks
+
+REA analysis of the Spanish Imperivm II executable resolves
+`Building::Attack` via the registration at `0x004dabd8` to `0x004d81c0`.
+Its fire-rate helper at `0x00507ef0` counts the settlement holder's
+military and civilian occupants and caps the civilian contribution at ten.
+Its range helper at `0x004f7520` subtracts both objects' radii before checking
+the minimum and maximum. The Roman siege tower's gun uses the
+`building_projectile_class` from `CatapultTower` for building targets.
+`Catapult::Attack(point)` at `0x004dd040` schedules the throw and its
+projectile constructor at `0x004dd0f0` reads the entity's launch markers.
+
+`Building::IsBroken` and `Gate::CloseNow` check tier 3 in the building
+field at `+0x1a8`. The shipped Carthaginian gate sheets carry their damage
+poses in four rows. Gates such as `CGateNEE` supply two type-7 axis markers
+without the type-10 alignment markers discussed in the Imperivm III notes.
+Placing that axis at the gate's position keeps the blocking segment in the
+passage on those maps.
+
+REA decompilation of Imperivm II at `0x005adc70` shows that ground
+impact resolves the explosion class at class offset `+0x3d8` and starts
+it at the impact position. The class parser reads `projectile_explosion`
+into that field at `0x005d85ae`. The Gallic class names `Gule_explosion`,
+whose entity supplies a 1,400 ms animation. The native view plays it once
+at impact without adding a selectable or synchronized world object.
+
+The shipped `CATAPULT_IDLE.VS` checks for a crew every 500 ms. Its
+already-built branch loses its local empty counter when idle restarts.
+The native combat state keeps that deadline for completed engines.
+Recrewing clears the deadline. The II defaults give an empty engine
+20 seconds of grace, followed by 10 percent of maximum health per second.
+The existing death animation and removal handle the last decay tick.
+
+The same fire-rate helper governs city towers. On the Carthage campaign
+map, the tower guard script returned false with an empty town holder.
+Adding one defender to that holder made the active city towers fire.
+The Carthaginian wall tower class also declares a minimum surface range
+of 250 and a maximum of 500.
+
+## City baseline and gate siege timing
+
+Reforged gives an empty stronghold a fire rate equivalent to one defender.
+The cadence is shared across the city's towers, and a larger garrison
+continues to use the square-root rule. Outposts retain the garrison
+requirement.
+
+In the Imperivm II executable, `Catapult::AttackWait` at `0x004de300`
+uses `600000 / (base + (crew - 1) * extra)` before subtracting the attack
+animation duration. The shipped inputs are 40 and 28. Impact at
+`0x005adc70` calls the splash sweep at `0x00500360`, whose victim helper
+`0x00500570` subtracts the victim radius and applies quadratic falloff.
+A standard gate has 5,000 HP. A standard catapult deals up to 120 damage
+with a splash radius of 100, and the scripts add up to 200 world units
+of dispersion before firing. A gate already at tier 2 moves to tier 3
+when its truncated health percentage reaches 22 or lower under the
+shipped threshold and hysteresis. With unmodified full-damage impacts,
+that takes 33 hits from full health.
+
+Imperivm II's automatic settlement repair runs every 2,000 ms.
+The repair budget at `0x004e9160` is the integer square root of
+`population * PopulationRepairBase + sum of occupant repair rates + anchor repair rate`.
+At population 200 with no repair-rate contributions that is 20 HP per interval.
+The timer at `0x00507360` spends the budget across damaged buildings in cursor
+order. The building repair routine at `0x004d7340` skips tier-3 ruins when their
+class has `auto_repair="no"`; the retail Gate class carries that setting.

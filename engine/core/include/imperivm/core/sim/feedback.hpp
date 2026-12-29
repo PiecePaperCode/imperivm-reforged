@@ -244,6 +244,18 @@ struct ViewState {
   /// header for why it is here anyway.
   bool input_blocked = false;
 
+  // An adventure map change is applied by the app after this frame.
+  struct Notification {
+    std::string key;
+    Point position;
+  };
+  std::vector<Notification> notifications;
+  bool adventure = false;
+  std::int32_t map_activation = 0;
+  std::string next_map;
+  std::string next_map_entry;
+  std::string adventure_save;
+
   /// `SetFog(bool)` -- whether the fog of war is drawn.
   ///
   /// **Display, not the explored map.** 0x006a51e0 allocates a 16-byte command

@@ -209,6 +209,20 @@ TEST(touching_areas_are_joined_by_a_run_between_their_seeds) {
   }
 }
 
+TEST(a_wagon_can_detour_around_a_wall_beyond_the_normal_grid_budget) {
+  ObstructionGrid grid = long_wall();
+  PathRequest request;
+  request.start = centre(20, 10);
+  request.goal = centre(140, 10);
+  PathFinder finder;
+  CHECK(finder.find(grid, request).status == PathStatus::partial);
+  request.wagon_detour = true;
+  const Path route = finder.find(grid, request);
+  REQUIRE(route.status == PathStatus::found);
+  CHECK(route.waypoints.back() == request.goal);
+  CHECK(legs_clear(grid, route.waypoints));
+}
+
 TEST(a_far_route_round_a_long_wall_arrives_where_the_grid_search_runs_out) {
   // The grid search's 8,000 cells do not reach round the wall; the area
   // search does, and the route it lays crosses nothing.

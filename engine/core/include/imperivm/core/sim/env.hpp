@@ -522,7 +522,7 @@ class UnitCatalog {
   /// `table + race*6 + type` with only `type` checked, so a race past 7 reads
   /// on into the next table; this answers that read for any index inside the
   /// block. Outside it -- the memory before the first table or after the
-  /// last -- and for a catalog that is not the eight-race shape, it is empty.
+  /// last -- it is empty. Imperivm II uses four races in each column.
   [[nodiscard]] std::string_view block(std::int64_t index) const noexcept;
 
   void set_races(std::vector<RaceUnits> races) { races_ = std::move(races); }
@@ -552,7 +552,7 @@ class UnitCatalog {
 /// its slinger before its defender in `IBARRACKS.XML` — the binary and
 /// `COUNTERUNITS.XML` agree with each other and with `ESH_ENABLEDUNITS.VS`, so
 /// the file order is a display order and this is the table.
-[[nodiscard]] UnitCatalog shipped_unit_catalog();
+[[nodiscard]] UnitCatalog shipped_unit_catalog(bool imperivm_ii = false);
 
 // --------------------------------------------------------------------------
 // the system

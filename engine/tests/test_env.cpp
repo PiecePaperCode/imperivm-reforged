@@ -645,6 +645,18 @@ TEST(ts_research_is_the_poll_loop_the_tactic_scripts_run) {
 // unit availability
 // --------------------------------------------------------------------------
 
+TEST(imperivm_ii_ai_catalog_uses_the_installed_training_and_research_ids) {
+  const UnitCatalog catalog = shipped_unit_catalog(true);
+  REQUIRE(catalog.races().size() == 4);
+  REQUIRE(catalog.row(1, 0) != nullptr);
+  CHECK(catalog.row(1, 0)->type == "RHastatus");
+  CHECK(catalog.row(1, 0)->train_cmd == "trainRSwordsman");
+  CHECK(catalog.block(24 + 6 + 4) == "Roman Horseman");
+  CHECK(catalog.block(48 + 6 + 5) == "trainRPretorian");
+  CHECK(catalog.block(72 + 1) == "RLiberatus");
+  CHECK(catalog.block(76) == "Hire Viking Lord");
+}
+
 TEST(the_shipped_unit_catalog_is_the_table_the_binary_carries) {
   const UnitCatalog catalog = shipped_unit_catalog();
   REQUIRE(catalog.races().size() == 8);

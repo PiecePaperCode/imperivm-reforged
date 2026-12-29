@@ -4,7 +4,10 @@
 
 #include "imperivm/core/sim/ai.hpp"
 
+#include "imperivm/core/sim/reforged_ai.hpp"
+
 #include <algorithm>
+#include <array>
 #include <utility>
 
 #include "imperivm/core/script/bytecode.hpp"
@@ -41,21 +44,6 @@ using script::Value;
   out.reserve(text.size());
   for (const char c : text) {
     out.push_back(c >= 'a' && c <= 'z' ? static_cast<char>(c - ('a' - 'A')) : c);
-  }
-  return out;
-}
-
-/// Lowercased, with `\` folded to `/`, which is how the scheduler compares two
-/// script paths. Restated here rather than shared because `script/scheduler.cpp`
-/// keeps its copy private, and a *second* normalisation that disagreed would be
-/// worse than one that is checked by test.
-[[nodiscard]] std::string normalise(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (const char c : text) {
-    const char folded = c == '\\' ? '/' : c;
-    out.push_back(folded >= 'A' && folded <= 'Z' ? static_cast<char>(folded + ('a' - 'A'))
-                                                 : folded);
   }
   return out;
 }
@@ -167,6 +155,29 @@ bool GaikaView::adopt(std::vector<std::int32_t> map, std::vector<Laika> records)
 // AiSystem
 // --------------------------------------------------------------------------
 
+namespace {
+struct VisibilitySweep {
+  World& world;
+  HeroSystem* heroes;
+  const EconomySystem* economy;
+  std::array<GaikaView*, kPlayerCount> views{};
+  std::array<std::uint32_t, kPlayerCount> seers{};
+
+  VisibilitySweep(World& w, AiSystem& ai, HeroSystem* h)
+      : world(w), heroes(h), economy(economy_of(w)) {
+    for (PlayerId p = 0; p < kPlayerCount; ++p) {
+      views[p] = ai.gaika_view(p);
+      seers[p] = 1u << p;
+      for (PlayerId q = 0; q < kPlayerCount; ++q) {
+        if (q != p && w.players().has(p, q, Relation::share_view)) seers[p] |= 1u << q;
+      }
+    }
+  }
+
+  void visit(GaikaId node, GameTime now, std::uint32_t present) const;
+};
+}  // namespace
+
 void AiSystem::advance(World& world, const Turn& turn) {
   // The AI is its scripts and the scheduler runs those; the original's `CVXAI`
   // has no per-frame tick either -- `CVXAI::Start` runs `Main.vs` and stops.
@@ -194,10 +205,21 @@ void AiSystem::advance(World& world, const Turn& turn) {
   //
   // The view is saved and not hashed; the sweep is a function of it and of
   // the squads, so a load continues identically.
-  (void)turn;
-  const std::int32_t nodes = world.gaika().count();
+  const auto nodes = world.gaika().count();
+  if (nodes <= 0) return;
+  // Only standing squads contribute to visibility. Gather them once in
+  // table order instead of reconciling every node's order queue every turn.
+  auto* heroes = hero_system_of(world);
+  std::vector<std::uint32_t> owners(static_cast<std::size_t>(nodes) + 1);
+  if (heroes != nullptr) {
+    for (const Squad& squad : heroes->squads().squads()) {
+      if (squad.gaika_in > 0 && squad.gaika_in <= nodes && squad.key.player < kPlayerCount)
+        owners[static_cast<std::size_t>(squad.gaika_in)] |= 1u << squad.key.player;
+    }
+  }
+  const VisibilitySweep sweep{world, *this, heroes};
   for (GaikaId id = 1; id <= static_cast<GaikaId>(nodes); ++id) {
-    sweep_gaika(world, id, turn.time);
+    sweep.visit(id, turn.time, owners[static_cast<std::size_t>(id)]);
   }
 }
 
@@ -468,18 +490,17 @@ std::span<const AiSettlementScripts> AiSystem::settlement_scripts(PlayerId seat)
 
 std::uint32_t AiSystem::find_script(const script::Scheduler& scheduler, PlayerId player,
                                     std::string_view file) const {
-  const ProfileEntry* entry = profile_of_player(player);
+  const AiPlayer* ai = player_ai(player);
+  const ProfileEntry* entry = ai == nullptr ? nullptr : profile_entry(ai->profile);
   if (entry != nullptr && !entry->script_prefix.empty()) {
-    const std::string wanted = normalise(entry->script_prefix + std::string(file));
-    for (std::size_t i = 0; i < scheduler.chunk_count(); ++i) {
-      if (normalise(scheduler.chunk(static_cast<std::uint32_t>(i)).source_name) == wanted) {
-        return static_cast<std::uint32_t>(i);
-      }
-    }
+    const auto overlay = scheduler.find_chunk_exact(entry->script_prefix + std::string(file));
+    if (overlay != script::kNoChunk) return overlay;
   }
-  // No profile directory, or the profile does not override this file: fall back
-  // to the scheduler's own resolution, which is the root `DATA/AI` copy.
-  return scheduler.find_chunk(file);
+  const auto shared = scheduler.find_chunk_exact("DATA/AI/" + std::string(file));
+  if (shared != script::kNoChunk) return shared;
+  // Unqualified chunks are used by callers that supply their own library.
+  // An override belonging to another profile must never serve as a fallback.
+  return scheduler.find_chunk_exact(file);
 }
 
 std::string AiSystem::script_file_for(PlayerId player, AiEnum family, std::int32_t value) const {
@@ -783,7 +804,30 @@ bool laika_revealed(World& world, const Laika& record) noexcept {
   return (record.flags & kLaikaRevealed) != 0;
 }
 
-// 0x0044ecc0. See `AiSystem::advance` for when, and docs/formats/gaika.md.
+// 0x0044ecc0. See AiSystem::advance for when, and docs/formats/gaika.md.
+void VisibilitySweep::visit(GaikaId node, GameTime now, std::uint32_t present) const {
+  const GaikaNode* here = world.gaika().find(node);
+  if (here == nullptr) return;
+  if (here->settlement != kNoObject && economy != nullptr) {
+    const Settlement* set = economy->settlements().for_object(here->settlement);
+    if (set != nullptr && set->owner < kPlayerCount) present |= 1u << set->owner;
+  }
+  for (PlayerId p = 0; p < kPlayerCount; ++p) {
+    Laika* record = views[p] == nullptr ? nullptr : views[p]->find(node);
+    if (record == nullptr) continue;
+    if ((seers[p] & present) != 0) {
+      record->flags |= kLaikaExplored | kLaikaRevealed;
+      continue;
+    }
+    if ((record->flags & kLaikaRevealed) == 0) continue;
+    // Sight lost: remember when, and what enemy strength was standing there.
+    record->flags = static_cast<std::uint16_t>(record->flags & ~kLaikaRevealed);
+    record->last_seen = now;
+    record->enemies =
+        heroes == nullptr ? 0 : seen_enemy_staying(world, *heroes, node, static_cast<std::int32_t>(p));
+  }
+}
+
 void sweep_gaika(World& world, GaikaId node, GameTime now) {
   AiSystem* ai = ai_system_of(world);
   HeroSystem* heroes = hero_system_of(world);
@@ -801,33 +845,7 @@ void sweep_gaika(World& world, GaikaId node, GameTime now) {
       }
     }
   }
-  if (here->settlement != kNoObject) {
-    if (const EconomySystem* economy = economy_of(world); economy != nullptr) {
-      const Settlement* set = economy->settlements().for_object(here->settlement);
-      if (set != nullptr && set->owner < kPlayerCount) present |= 1u << set->owner;
-    }
-  }
-  const PlayerTable& players = world.players();
-  for (PlayerId p = 0; p < kPlayerCount; ++p) {
-    Laika* record = laika_for(world, static_cast<std::int32_t>(p), node);
-    if (record == nullptr) continue;
-    // The player sees with its own squads and with those of every player its
-    // row shares its view with (flag 0x10, `share_view`).
-    std::uint32_t seers = 1u << p;
-    for (PlayerId q = 0; q < kPlayerCount; ++q) {
-      if (q != p && players.has(p, q, Relation::share_view)) seers |= 1u << q;
-    }
-    if ((seers & present) != 0) {
-      record->flags |= kLaikaExplored | kLaikaRevealed;
-      continue;
-    }
-    if ((record->flags & kLaikaRevealed) == 0) continue;
-    // Sight lost: remember when, and what enemy strength was standing there.
-    record->flags = static_cast<std::uint16_t>(record->flags & ~kLaikaRevealed);
-    record->last_seen = now;
-    record->enemies =
-        heroes == nullptr ? 0 : seen_enemy_staying(world, *heroes, node, static_cast<std::int32_t>(p));
-  }
+  VisibilitySweep{world, *ai, heroes}.visit(node, now, present);
 }
 
 AiStartStatus ai_start(World& world, PlayerId player, std::string_view profile,
@@ -839,7 +857,12 @@ AiStartStatus ai_start(World& world, PlayerId player, std::string_view profile,
   // `AiSystem::start` because the node count is the world's and that method
   // takes only a scheduler. The original's constructor sizes both arrays from
   // `GAIKACount` in the same breath as allocating the AI object.
-  if (status == AiStartStatus::ok) ai->seed_gaika_view(player, world.gaika().count());
+  if (status == AiStartStatus::ok) {
+    ai->seed_gaika_view(player, world.gaika().count());
+    auto* env = env_of(world);
+    const auto* tuning = ai->profile_for(profile);
+    if (env != nullptr && tuning != nullptr) env->seed_ai_vars(player_to_script(player), *tuning, difficulty);
+  }
   // The order queue is the AI object's too (0x00449250, constructed with it),
   // so an AI that replaced another starts from an empty one -- and the timer
   // `CVXAI::Start` arms with no delay is the reset queue's own `due` of 0. The
@@ -861,7 +884,7 @@ bool ai_stop(World& world, PlayerId player, script::Scheduler& scheduler) {
 }
 
 std::size_t ai_start_players(World& world, script::Scheduler& scheduler,
-                             std::vector<std::pair<PlayerId, AiStartStatus>>* refused) {
+                             std::vector<std::pair<PlayerId, AiStartStatus>>* refused, PlayerId scripted_player) {
   AiSystem* ai = ai_system_of(world);
   if (ai == nullptr) return 0;
   // The manager exists from here on whether or not any player starts: the
@@ -871,7 +894,8 @@ std::size_t ai_start_players(World& world, script::Scheduler& scheduler,
   std::size_t started = 0;
   for (PlayerId player = 0; player < kPlayerCount; ++player) {
     const PlayerSetup& setup = world.players().setup(player);
-    if (setup.control != PlayerControl::computer) continue;
+    if (player == scripted_player || setup.control != PlayerControl::computer) continue;
+    if (is_reforged_ai_profile(setup.ai_script)) continue;
     const AiPlayer* existing = ai->player_ai(player);
     if (existing != nullptr && existing->active) continue;
     // Through `ai_start` rather than `AiSystem::start`, so that the player's
@@ -1352,6 +1376,7 @@ HostOutcome f_ai_start(CallContext& ctx) {
   }
   const PlayerId player = player_from_script(ctx.arg(0).as_integer());
   if (player == kNoPlayer) return HostOutcome::ok_void();
+  if (is_reforged_ai_profile(world->players().setup(player).ai_script)) return HostOutcome::ok_void();
   if (ctx.arg(1).as_string().empty()) return HostOutcome::ok_void();  // `invalid AI profile`
   // An exact match against uppercased names: a lower-case letter matches none.
   if (upper(ctx.arg(1).as_string()) != ctx.arg(1).as_string()) return HostOutcome::ok_void();
@@ -1385,6 +1410,7 @@ HostOutcome f_ai_start_profile(CallContext& ctx) {
   if (!ctx.arg(0).is_integer() || !ctx.arg(1).is_string()) return HostOutcome::ok_void();
   const PlayerId player = player_from_script(ctx.arg(0).as_integer());
   if (player == kNoPlayer) return HostOutcome::ok_void();
+  if (is_reforged_ai_profile(world->players().setup(player).ai_script)) return HostOutcome::ok_void();
   const std::string_view profile = ctx.arg(1).as_string();
   if (profile.empty() || upper(profile) != profile) return HostOutcome::ok_void();
   if (!ai->has_profile(profile)) return HostOutcome::ok_void();  // `invalid AI profile`
@@ -1411,6 +1437,7 @@ HostOutcome f_ai_start_seat(CallContext& ctx) {
   if (!ctx.arg(0).is_integer()) return HostOutcome::ok_void();
   const PlayerId player = player_from_script(ctx.arg(0).as_integer());
   if (player == kNoPlayer) return HostOutcome::ok_void();
+  if (is_reforged_ai_profile(world->players().setup(player).ai_script)) return HostOutcome::ok_void();
   const std::string& seat = world->players().setup(player).ai_script;
   const std::string_view profile = ai->has_profile(seat) ? std::string_view(seat) : "";
   (void)ai_start(*world, player, profile, seat_default_difficulty(*world, player),
@@ -2989,6 +3016,33 @@ HostOutcome m_gaika_dist_to_players(CallContext& ctx) {
   return HostOutcome::ok_void();
 }
 
+/// Imperivm II 0x006bfeb0 searches non-hostile players' armies worth over 4000.
+HostOutcome m_gaika_dist_to_armies(CallContext& ctx) {
+  World* world = world_of(ctx);
+  const GaikaNode* node = node_of(ctx);
+  constexpr std::int32_t kNoArmyDistance = 32000;
+  if (world == nullptr || node == nullptr || ctx.count() < 2 || !ctx.arg(1).is_integer()) {
+    return HostOutcome::ok_with(Value::integer(kNoArmyDistance));
+  }
+  const auto player = player_from_script(ctx.arg(1).as_integer());
+  const auto* heroes = hero_system_of(*world);
+  if (player == kNoPlayer || heroes == nullptr) {
+    return HostOutcome::ok_with(Value::integer(kNoArmyDistance));
+  }
+  std::int64_t nearest = std::int64_t{kNoArmyDistance} * kNoArmyDistance;
+  for (const auto& squad : heroes->squads().squads()) {
+    if (squad.eval <= 4000 || !PlayerTable::is_valid(squad.key.player) ||
+        world->players().is_enemy(player, squad.key.player)) continue;
+    const auto* leader = world->find(squad.leader);
+    if (leader == nullptr) continue;
+    const auto at = world->resolve_position(squad.leader);
+    const auto dx = std::int64_t{at.x} - node->center.x;
+    const auto dy = std::int64_t{at.y} - node->center.y;
+    nearest = std::min(nearest, dx * dx + dy * dy);
+  }
+  return HostOutcome::ok_with(Value::integer(isqrt(nearest)));
+}
+
 /// `u.BestTargetInGAIKA()` -- 70 sites, the sole blocker of `HERO_AI_KILLALL.VS`
 /// and `UNIT_AI_KILLALL.VS`, and the last member of the target-selection family
 /// to be bound. `sim/combat.cpp` holds the other six and says why this one is
@@ -3310,17 +3364,38 @@ HostOutcome m_gaika_can_explore(CallContext& ctx) {
   return HostOutcome::ok_with(no);
 }
 
-/// And one written. `Set*` takes the value as its second argument.
+template <std::uint16_t kBit>
+void set_laika_flag(Laika* record, bool on) {
+  if (record != nullptr) {
+    if (on) {
+      record->flags |= kBit;
+    } else {
+      record->flags = static_cast<std::uint16_t>(record->flags & ~kBit);
+    }
+  }
+}
+
 template <std::uint16_t kBit>
 HostOutcome m_laika_set_flag(CallContext& ctx) {
-  Laika* record = laika_of(ctx, 1);
-  if (record == nullptr) return HostOutcome::ok_void();
   const bool on = ctx.count() > 2 && ctx.arg(2).is_integer() && ctx.arg(2).as_integer() != 0;
-  if (on) {
-    record->flags |= kBit;
-  } else {
-    record->flags = static_cast<std::uint16_t>(record->flags & ~kBit);
+  set_laika_flag<kBit>(laika_of(ctx, 1), on);
+  return HostOutcome::ok_void();
+}
+
+// Imperivm II's SetNoAttack (0x006bcc10) and SetNoRecruit (0x006bcda0)
+// resolve a settlement name and update its node in the requested player's AI view.
+template <std::uint16_t kBit>
+HostOutcome f_set_settlement_ai_flag(CallContext& ctx) {
+  World* world = world_of(ctx);
+  GaikaView* view = view_of(ctx, 1);
+  EconomySystem* economy = world != nullptr ? economy_of(*world) : nullptr;
+  if (economy == nullptr || view == nullptr || !ctx.arg(0).is_string() || !ctx.arg(2).is_integer()) {
+    return HostOutcome::ok_void();
   }
+  const auto settlements = economy->settlements().all();
+  const auto named = std::ranges::find(settlements, ctx.arg(0).as_string(), &Settlement::name);
+  if (named == settlements.end()) return HostOutcome::ok_void();
+  set_laika_flag<kBit>(view->find(world->gaika().for_settlement(named->object)), ctx.arg(2).as_integer() != 0);
   return HostOutcome::ok_void();
 }
 
@@ -3608,11 +3683,7 @@ HostOutcome f_area_ai(CallContext& ctx) {
       Laika* laika = view->find(node);
       if (laika == nullptr) continue;
       if constexpr (kWrite == AreaAiWrite::no_recruit) {
-        if (value != 0) {
-          laika->flags |= kLaikaNoRecruit;
-        } else {
-          laika->flags = static_cast<std::uint16_t>(laika->flags & ~kLaikaNoRecruit);
-        }
+        set_laika_flag<kLaikaNoRecruit>(laika, value != 0);
       } else {
         laika->optimism = value;
       }
@@ -4257,6 +4328,16 @@ HostOutcome f_check_lsa_path(CallContext& ctx) {
 /// second squad (the original's search passes the caller's order) and one
 /// boarding for another crossing did (it carries an order, and the old test
 /// accepted any boarding ship).
+ObjectId prepare_ai_transport_ship(World& world, LsaId source, LsaId destination,
+                                   PlayerId player, std::string_view order, Point where) {
+  AiSystem* ai = ai_system_of(world);
+  const LsaRoute route = lsa_route(world, ai, source, destination, player, order, where);
+  if (route.answer != 3 || route.path.size() != 3) return kNoObject;
+  const ObjectId ship = ship_for_crossing(world, ai, player, route.path[1], order, where);
+  if (ship != kNoObject) ai->set_ship_transport(ship, order, where);
+  return ship;
+}
+
 HostOutcome f_prepare_ai_transport_ship(CallContext& ctx) {
   World* world = world_of(ctx);
   if (world == nullptr) return HostOutcome::failed("PrepareAiTransportShip: no world");
@@ -4276,25 +4357,9 @@ HostOutcome f_prepare_ai_transport_ship(CallContext& ctx) {
   const Point where =
       ctx.count() > 4 && is_point(ctx.arg(4)) ? unpack_point(ctx.arg(4)) : Point{-1, -1};
 
-  AiSystem* ai = host_ai(ctx);
-  const LsaRoute route = lsa_route(*world, ai, ctx.arg(0).as_integer(), ctx.arg(1).as_integer(),
-                                   player, order, where);
-  // Three, and nothing else: one land hop is a march and more than one sea is
-  // a crossing this entry point has no second ship for.
-  //
-  // **The length guard is also what makes the route's direction not matter.**
-  // Element 1 of a three-element path is the middle whichever end it was built
-  // from, so the `reverse` in `lsa_route` is unobservable *here* -- it is there
-  // because the route is a route and a caller that ever wants element 2 would
-  // need it. Injected as a fault and survived, for that reason.
-  if (route.answer != 3 || route.path.size() < 2) return none;
-  const LsaId crossing = route.path[1];
-
-  const ObjectId found = ship_for_crossing(*world, ai, player, crossing, order, where);
+  const ObjectId found = prepare_ai_transport_ship(*world, ctx.arg(0).as_integer(),
+                                                   ctx.arg(1).as_integer(), player, order, where);
   if (found == kNoObject) return none;
-
-  // 0x005c7dd0 and its neighbour, the pair `Ship::HasAiTransport` reads.
-  if (ai != nullptr) ai->set_ship_transport(found, order, where);
   return HostOutcome::ok_with(Value::object(script::ObjectRef{kTypeObj, found}));
 }
 
@@ -5312,6 +5377,7 @@ std::size_t register_ai_host(script::HostRegistry& registry) {
   registry.define(kFree, "SS_STR", 1, &f_ss_str);                //  3
   registry.define(kFree, "SetMAIKA", 3, &f_set_maika);           //  3
   registry.define(kMember, "GetDistToPlayers", 4, &m_gaika_dist_to_players);  // 3
+  registry.define(kMember, "GetDistToArmies", 1, &m_gaika_dist_to_armies);
   // Registered on `Unit` in `gbr.exe` and reached from `Hero` too; one entry
   // either way, because the registry is keyed on the name and the arity. It
   // lives in this file rather than beside the other six because the candidate
@@ -5357,6 +5423,8 @@ std::size_t register_ai_host(script::HostRegistry& registry) {
   registry.define(kMember, "NoRecruit", 1, &m_laika_flag<kLaikaNoRecruit>);        //  1
   registry.define(kMember, "LastSeen", 1, &m_gaika_last_seen);                     //  1
   registry.define(kMember, "GetControlFlag", 1, &m_laika_flag<kLaikaControlFlag>);  // 1
+  registry.define(kFree, "SetNoAttack", 3, &f_set_settlement_ai_flag<kLaikaNoAttack>);
+  registry.define(kFree, "SetNoRecruit", 3, &f_set_settlement_ai_flag<kLaikaNoRecruit>);
   // The strategy trio: one field, one script, one spawn.
   registry.define(kMember, "GetStrat", 1, &m_gaika_get_strat);       // 11
   registry.define(kMember, "StratRunning", 1, &m_gaika_strat_running);  // 5

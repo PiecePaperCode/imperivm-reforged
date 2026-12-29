@@ -87,6 +87,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -445,6 +446,7 @@ class Scheduler {
   /// scripts never end, and a second `Heroes' Wisdom` research finishing for
   /// the same player must not start a second copy of its loop.
   ScriptId start_player_script(std::int32_t player, std::string_view name, const Value& argument);
+  void stop_player_script(std::int32_t player, std::string_view name);
 
   /// Advance game time by `delta` milliseconds and run everything that falls
   /// due on the way, each at its own wake time, in `(wake time, armed)` order.
@@ -485,9 +487,15 @@ class Scheduler {
   /// interpreter holds a reference to another chunk, and a vector's
   /// reallocation would pull it out from under it. See `call`.
   std::deque<Chunk> chunks_;
+  // Append-only, like chunks_. Duplicate paths and leaves retain their first match.
+  std::map<std::string, std::uint32_t, std::less<>> chunk_paths_, chunk_leaves_;
   /// Sorted by id, ascending, because ids are issued in order and spawns
   /// append. Iteration is therefore stable without sorting anything.
   std::vector<ScriptRecord> scripts_;
+  // Bounded lookup hints only. Recheck the ID after compaction, restore
+  // or a collision. Execution order always comes from scripts_.
+  static constexpr std::size_t kLookupSlots = 8192;
+  std::vector<std::uint32_t> slot_hints_ = std::vector<std::uint32_t>(kLookupSlots);
   /// See `report_trap`. Not state: emptied by every pass.
   std::vector<FailedScript> call_traps_;
   ScriptId next_id_ = 1;
@@ -498,6 +506,7 @@ class Scheduler {
   struct PlayerScriptSlot {
     std::int32_t player = 0;
     std::string name;
+    ScriptId script = kNoScript;  ///< Recovered from the saved coroutine when needed.
   };
   std::vector<PlayerScriptSlot> player_scripts_;
 

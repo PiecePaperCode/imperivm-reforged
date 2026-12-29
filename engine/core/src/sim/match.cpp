@@ -7,8 +7,11 @@
 
 #include "imperivm/core/game/class_graph.hpp"
 #include "imperivm/core/script/scheduler.hpp"
+#include "imperivm/core/sim/ai.hpp"
 #include "imperivm/core/sim/combat.hpp"
+#include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/economy.hpp"
+#include "imperivm/core/sim/env.hpp"
 #include "imperivm/core/sim/host_context.hpp"
 #include "imperivm/core/sim/netcmds.hpp"
 #include "imperivm/core/sim/player_host.hpp"
@@ -59,7 +62,25 @@ HostOutcome fn_end_game(CallContext& ctx) {
   if (player == kNoPlayer) return HostOutcome::ok_void();
   // Any non-zero integer is `true`; the language has no separate bool value.
   const bool lost = ctx.arg(1).is_integer() && ctx.arg(1).as_integer() != 0;
-  match->end_game(*world_of(ctx), player, lost);
+  World& world = *world_of(ctx);
+  const auto before = match->outcome(player);
+  match->end_game(world, player, lost);
+  if (before == MatchOutcome::undecided && match->outcome(player) == MatchOutcome::lost &&
+      match->rules().condition == VictoryCondition::elimination) {
+    if (ctx.scheduler != nullptr) (void)ai_stop(world, player, *ctx.scheduler);
+    if (auto* commands = command_system(world)) {
+      std::vector<ObjectId> ordered;
+      for (const auto& object : world.objects()) {
+        if (object.state.owner == player && commands->command_count(object.id) > 0) {
+          ordered.push_back(object.id);
+        }
+      }
+      for (const auto id : ordered) {
+        commands->clear_commands(world, id);
+        commands->kill_command(world, id);
+      }
+    }
+  }
   return HostOutcome::ok_void();
 }
 
@@ -320,9 +341,28 @@ MatchOptions::MatchOptions() noexcept {
 // the system
 // --------------------------------------------------------------------------
 
-void MatchSystem::advance(World& world, const Turn& turn) {
-  (void)world;
-  (void)turn;
+void MatchSystem::advance(World& world, const Turn&) {
+  // Combat has resolved the turn and mirrored projectile damage to the
+  // building tiers. Attribute the opening to the last damaging strike.
+  const auto* combat = combat_system_of(world);
+  if (!combat) return;
+  std::erase_if(broken_gates_, [&](ObjectId gate) {
+    const auto* state = world.state(gate);
+    return !state || (state->health > 0 && state->damage_state < 3);
+  });
+  const auto hits = combat->events();
+  for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
+    if (it->kind != CombatEvent::Kind::strike || it->damage <= 0) continue;
+    const auto* target = world.find(it->defender);
+    if (!target || (target->state.health > 0 && target->state.damage_state < 3) ||
+        !target->object || !target->object->is_a(NativeClass::gate) ||
+        !broken_gates_.insert(it->defender).second) continue;
+    const auto* attacker = world.state(it->attacker);
+    if (attacker && attacker->owner < kNeutralWildlife && target->state.owner < kNeutralWildlife &&
+        world.players().is_enemy(attacker->owner, target->state.owner)) {
+      progress_[attacker->owner].gates.insert(it->defender);
+    }
+  }
 }
 
 void MatchSystem::hash(std::uint64_t& accumulator) const {
@@ -362,6 +402,8 @@ bool MatchSystem::set_difficulty(std::int32_t value) noexcept {
 }
 
 void MatchSystem::configure(const MatchRules& rules, PlayerId human, bool multiplayer) {
+  progress_ = {};
+  broken_gates_.clear();
   rules_ = rules;
   human_ = human;
   multiplayer_ = multiplayer;
@@ -483,11 +525,16 @@ bool MatchSystem::over(const World& world) const {
       players_[human_].participates && players_[human_].outcome != MatchOutcome::undecided) {
     return true;
   }
+  // The Senate's actors share a ceasefire during the dialogue.
+  if (!multiplayer_ && rules_.map_name == "Senate") return false;
   // At most one alliance group standing. Ascending index, both loops: the
   // answer must not depend on which side of a pair is asked first.
-  for (std::size_t a = 0; a < kPlayerCount; ++a) {
+  // Elimination scripts and EndGame count the eight playable seats.
+  const std::size_t seats = rules_.condition == VictoryCondition::elimination
+                                ? kTeamScanSlots : kPlayerCount;
+  for (std::size_t a = 0; a < seats; ++a) {
     if (!players_[a].participates || players_[a].outcome == MatchOutcome::lost) continue;
-    for (std::size_t b = a + 1; b < kPlayerCount; ++b) {
+    for (std::size_t b = a + 1; b < seats; ++b) {
       if (!players_[b].participates || players_[b].outcome == MatchOutcome::lost) continue;
       if (!world.players().are_allied(static_cast<PlayerId>(a), static_cast<PlayerId>(b))) {
         return false;
@@ -499,7 +546,9 @@ bool MatchSystem::over(const World& world) const {
 
 PlayerId MatchSystem::winner(const World& world) const {
   if (!over(world)) return kNoPlayer;
-  for (std::size_t i = 0; i < kPlayerCount; ++i) {
+  const std::size_t seats = rules_.condition == VictoryCondition::elimination
+                                ? kTeamScanSlots : kPlayerCount;
+  for (std::size_t i = 0; i < seats; ++i) {
     if (players_[i].participates && players_[i].outcome != MatchOutcome::lost) {
       return static_cast<PlayerId>(i);
     }
@@ -514,6 +563,48 @@ MatchSystem* match_system_of(World& world) noexcept {
     }
   }
   return nullptr;
+}
+
+void MatchSystem::record_city_transfer(const World& world, ObjectId anchor, PlayerId from, PlayerId to) {
+  if (to < kNeutralWildlife) progress_[to].last_conqueror = kNoPlayer;
+  if (from >= kNeutralWildlife || to >= kNeutralWildlife || !world.players().is_enemy(from, to)) return;
+  progress_[to].cities.insert(anchor);
+  progress_[from].last_conqueror = to;
+}
+
+std::array<MatchHoldings, kPlayerCount> match_holdings(const World& world) {
+  std::array<MatchHoldings, kPlayerCount> totals{};
+  if (const auto* economy = economy_of(const_cast<World&>(world))) {
+    for (const auto& settlement : economy->settlements().all()) {
+      if (settlement.owner >= kNeutralWildlife) continue;
+      const auto* anchor = world.state(settlement.anchor);
+      if (anchor == nullptr || anchor->health <= 0) continue;
+      auto& count = totals[settlement.owner];
+      count.cities += settlement.is_stronghold();
+      count.villages += settlement.is_village();
+      count.forts += settlement.is_outpost() || settlement.is_teuton_tent();
+    }
+  }
+  const auto military = ClassFilter::parse("Military", world.class_graph());
+  for (const auto& slot : world.objects()) {
+    const auto& unit = slot.state;
+    if (unit.owner >= kNeutralWildlife || !unit.flags.is_unit ||
+        unit.flags.unspawned || unit.health <= 0) continue;
+    if (unit.flags.is_hero || world.matches_filter(slot, military)) ++totals[unit.owner].army;
+  }
+  if (const auto* match = match_system_of(world)) {
+    for (PlayerId p = 0; p < kNeutralWildlife; ++p) {
+      const auto& progress = match->progress(p);
+      totals[p].breaches = static_cast<int>(progress.gates.size());
+      totals[p].captures = static_cast<int>(progress.cities.size());
+      // Losing the last city starts a grace period. Wait for actual defeat.
+      if (progress.last_conqueror < kNeutralWildlife && totals[p].cities == 0 &&
+          match->player(p).participates && match->outcome(p) == MatchOutcome::lost) {
+        ++totals[progress.last_conqueror].eliminations;
+      }
+    }
+  }
+  return totals;
 }
 
 const MatchSystem* match_system_of(const World& world) noexcept {
@@ -561,7 +652,8 @@ MatchStatus match_status(const World& world, PlayerId viewer) {
 std::size_t setup_match(World& world, MatchSystem& match, const MatchRules& rules,
                         const MatchOptions& options) {
   PlayerId human = options.human;
-  if (human == kNoPlayer) human = rules.start_player;
+  if (options.all_computer) human = kNoPlayer;
+  else if (human == kNoPlayer) human = rules.start_player;
   if (!PlayerTable::is_valid(human)) human = kNoPlayer;
 
   MatchRules chosen = rules;
@@ -667,6 +759,15 @@ std::size_t start_victory_scripts(World& world, script::Scheduler& scheduler) {
     if (scheduler.spawn_by_name(path, args) != script::kNoScript) ++started;
   }
   return started;
+}
+
+std::int32_t elimination_countdown(World& world, PlayerId player) {
+  const auto* match = match_system_of(world);
+  const auto* env = env_of(world);
+  if (match == nullptr || env == nullptr || !PlayerTable::is_valid(player) ||
+      match->rules().condition != VictoryCondition::elimination ||
+      !still_playing(match->player(player))) return 0;
+  return env->env().read_int(EnvScope::for_player(player_to_script(player)), "elimination");
 }
 
 /// `GetTeamMilitaryScore(player)` -- 2 sites, both in

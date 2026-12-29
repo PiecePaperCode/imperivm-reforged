@@ -1,4 +1,5 @@
 #include "imperivm/core/sim/netlobby.hpp"
+#include "imperivm/core/sim/reforged_ai.hpp"
 
 #include <algorithm>
 
@@ -192,6 +193,8 @@ std::vector<std::byte> encode(const Start& start, bool final) {
     bytes::put_u8(out, row.team);
     bytes::put_u8(out, row.bonus);
     bytes::put_u8(out, row.ready ? 1u : 0u);
+    bytes::put_u16(out, row.colour);
+    bytes::put_u8(out, row.fixed_race ? 1u : 0u);
   }
   const LobbyRules& r = start.rules;
   put_text(out, r.victory, kMaxText);
@@ -254,11 +257,11 @@ DecodeStatus decode(std::span<const std::byte> data, Start& out) {
       return status;
     }
     if (!get_i32(reader, row.race) || !reader.u8(row.difficulty) || !reader.u8(row.team) ||
-        !reader.u8(row.bonus) || !get_bool(reader, row.ready, bad)) {
+        !reader.u8(row.bonus) || !get_bool(reader, row.ready, bad) || !reader.u16(row.colour) || !get_bool(reader, row.fixed_race, bad)) {
       return DecodeStatus::truncated;
     }
     if (row.slot >= kPlayerCount || row.race < kNoRace || row.race >= kRaceCount ||
-        row.difficulty > 2 || row.team > 4 || row.bonus > 3) {
+        row.difficulty > kNeuralLobbyDifficulty || row.team > 4 || row.bonus > 3) {
       bad = true;
     }
     // An open seat is a lobby's; a match is never started with one.
@@ -311,6 +314,7 @@ std::vector<std::byte> encode(const Choice& choice) {
   bytes::put_u8(out, choice.team);
   bytes::put_u8(out, choice.bonus);
   bytes::put_u8(out, choice.ready ? 1u : 0u);
+  bytes::put_u16(out, choice.colour);
   put_chat(out, choice.chat);
   return out;
 }
@@ -323,7 +327,7 @@ DecodeStatus decode(std::span<const std::byte> data, Choice& out) {
   }
   bool bad = false;
   if (!get_i32(reader, out.race) || !reader.u8(out.team) || !reader.u8(out.bonus) ||
-      !get_bool(reader, out.ready, bad)) {
+      !get_bool(reader, out.ready, bad) || !reader.u16(out.colour)) {
     return DecodeStatus::truncated;
   }
   if (const DecodeStatus status = get_chat(reader, out.chat); status != DecodeStatus::ok) {
@@ -336,12 +340,13 @@ DecodeStatus decode(std::span<const std::byte> data, Choice& out) {
 
 bool apply_choice(SeatRow& row, const Choice& choice) noexcept {
   const SeatRow before = row;
-  row.race = choice.race >= 0 && choice.race < kRaceCount ? choice.race : kNoRace;
+  if (!row.fixed_race) row.race = choice.race >= 0 && choice.race < kRaceCount ? choice.race : kNoRace;
   if (choice.team <= 4) row.team = choice.team;
   if (choice.bonus <= 3) row.bonus = choice.bonus;
+  if (choice.colour <= 0x7fff) row.colour = choice.colour;
   row.ready = choice.ready;
   return row.race != before.race || row.team != before.team || row.bonus != before.bonus ||
-         row.ready != before.ready;
+         row.ready != before.ready || row.colour != before.colour;
 }
 
 // -- refuse -------------------------------------------------------------------

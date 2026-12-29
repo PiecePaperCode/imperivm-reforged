@@ -48,8 +48,9 @@ HostOutcome pr_impl(CallContext& ctx) {
   if (context == nullptr) return HostOutcome::failed(kNoContext);
   // No sink is not an error. A conformance run has none on purpose: debug
   // output is the one thing in the engine that may legitimately go nowhere.
-  if (context->debug != nullptr && ctx.count() >= 1) {
-    context->debug->write(text_of(ctx.arg(0)));
+  const std::size_t message = ctx.kind == CallKind::member ? 1 : 0;
+  if (context->debug != nullptr && ctx.count() > message) {
+    context->debug->write(text_of(ctx.arg(message)));
   }
   return HostOutcome::ok_void();
 }
@@ -226,6 +227,7 @@ std::size_t register_text_host(script::HostRegistry& registry) {
   const std::size_t before = registry.implemented();
 
   registry.define(free_fn, "pr", 1, &pr_impl);
+  registry.define(CallKind::member, "pr", 1, &pr_impl);  // II arena and unit scripts
   registry.define(free_fn, "ClearDebug", 0, &clear_debug_impl);
   registry.define(free_fn, "Translate", 1, &translate_impl);
   registry.define(free_fn, "Translatef", 2, &translatef_impl);

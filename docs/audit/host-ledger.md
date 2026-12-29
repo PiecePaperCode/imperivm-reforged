@@ -860,7 +860,7 @@ Batches are by the file that implements them, most-called file first.
 | `CreateFeedback` | `0x005187c0` | 72 | free/2 | `engine/core/src/sim/feedback.cpp:517` | yes | verified | CreateFeedback(unit,class,ms): as the 2-argument form with an expiry; unbound, no site |
 | `CreateFeedback` | `0x005188a0` | 72 | free/2 | `engine/core/src/sim/feedback.cpp:517` | yes | verified | CreateFeedback(point,class): effect at a point, unsynced slot, no answer |
 | `CreateFeedback` | `0x005189d0` | 72 | free/2 | `engine/core/src/sim/feedback.cpp:517` | yes | verified | CreateFeedback(point,class,ms): as the point form with an expiry; unbound, no site |
-| `View` | `0x004c6cb0` | 35 | free/2 | `engine/core/src/sim/feedback.cpp:524` | yes | verified | View: camera move and lock flag 0x00996ff8=bLock only for a point inside the map rect, inclusive (fixed: was unconditional) |
+| `View` | `0x004c6cb0` | 35 | free/2 | `engine/core/src/sim/feedback.cpp:524` | yes | verified | View: camera move and lock flag 0x00996ff8=bLock only for a point inside the map rect, inclusive (fixed: was unconditional); script moves remain active while player input is locked |
 | `ShowHint` | `0x006b80f0` | 26 | free/3 | `engine/core/src/sim/feedback.cpp:525` |  | verified | ShowHint: 0 without a hint manager, never suspends; result discarded at every site |
 | `PlayMovie` | `0x004c7da0` | 24 | free/1 | `engine/core/src/sim/feedback.cpp:527` | yes | partial | PlayMovie: synchronous with the game paused, answers whether it played, always ends with input unblocked 0x004c7f35 (fixed); engine plays nothing and answers false |
 | `SetShortcutSel` | `0x006a6d00` | 24 | free/3 | `engine/core/src/sim/feedback.cpp:526` | yes | partial | SetShortcutSel: p-1 in 0..15 and num in 0..9 else nothing, non-empty list ORs 1<<num into /Player<p>/SelectionAssigned (fixed); gap: the group is copied as given, not refilled through the selection-add rules (0x005b9170) |
@@ -879,8 +879,8 @@ Batches are by the file that implements them, most-called file first.
 | `HideAnnouncement` | `0x004d4ac0` | 6 | free/1 | `engine/core/src/sim/feedback.cpp:538` |  | verified | HideAnnouncement(key): hides the entry in table 0 |
 | `HideAnnouncement` | `0x004d4bc0` | 6 | free/1 | `engine/core/src/sim/feedback.cpp:538` |  | verified | HideAnnouncement(player,key): per-player table 1..16; unbound, no shipped site |
 | `cls` | `0x006a3fe0` | 3 | free/0 | `engine/core/src/sim/feedback.cpp:531` | yes | verified | cls: blanks every line of the console pr writes to and zeroes the count (0x00618a10 on [0x00996ff4]+0x44cc) (fixed: was a no-op) |
-| `LockView` | `0x004c6570` | 2 | free/0 | `engine/core/src/sim/feedback.cpp:540` |  | verified | LockView: 0x00996ff8 = 1 |
-| `UnlockView` | `0x004c6580` | 2 | free/0 | `engine/core/src/sim/feedback.cpp:539` |  | verified | UnlockView: 0x00996ff8 = 0 |
+| `LockView` | `0x004c6570` | 2 | free/0 | `engine/core/src/sim/feedback.cpp:540` |  | verified | LockView: 0x00996ff8 = 1; stops player camera movement and recentering |
+| `UnlockView` | `0x004c6580` | 2 | free/0 | `engine/core/src/sim/feedback.cpp:539` |  | verified | UnlockView: 0x00996ff8 = 0; restores player camera movement |
 | `_ZoomMapLastShownTime` | `0x0060e650` | 1 | free/0 | `engine/core/src/sim/feedback.cpp:553` |  | partial | _ZoomMapLastShownTime: settings key /Player<local+1>/ZoomMapShown minus 1 (no map prefix, -1 in multiplayer), written now+1 by the panel; engine keeps a per-session stamp and answers -1 with no interface |
 | `rollover_desc` | `0x005b4080` | 1 | free/3 | `engine/core/src/sim/feedback.cpp:520` | yes | partial | rollover_desc: title + newline + translated msg + (bool ? description : ""), no costs; engine treats bool as show-costs |
 

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -65,65 +64,19 @@ std::uint8_t choose_transparent_index(const RleImage& image,
 }
 
 std::vector<std::uint32_t> palette_rows(const RleImage& image, std::uint8_t transparent,
-                                        const core::Rgb888* team) {
+                                        const core::Rgb888* team,
+                                        core::VeteranTint tint = core::VeteranTint::none,
+                                        bool imperivm_ii = false, int brightness = 0) {
   std::vector<std::uint32_t> out(256, 0);
   const std::size_t size = image.palette_size();
+  const bool remap_team = image.image_class() == RleImageClass::player_color;
+  const auto ramp = team ? core::rle_player_ramp(*team) : core::rle_neutral_ramp();
   for (std::size_t i = 0; i < size && i < 256; ++i) {
-    const core::Rgb888 colour = image.palette_color(i);
+    const auto base = remap_team && i < ramp.size() ? ramp[i] : image.palette_color(i);
+    auto colour = tint == core::VeteranTint::none
+        ? base : core::rle_veteran_color(base, tint, imperivm_ii);
+    if (brightness) colour = core::rle_selection_color(colour, brightness);
     out[i] = rgba(colour.red, colour.green, colour.blue, 255);
-  }
-  if (team != nullptr && image.image_class() == RleImageClass::player_color) {
-    // Keep each slot's brightness, take hue and saturation from the team
-    // colour. See the header for why a generated ramp would be wrong.
-    float team_h = 0.0F;
-    float team_s = 0.0F;
-    {
-      const float r = static_cast<float>(team->red) / 255.0F;
-      const float g = static_cast<float>(team->green) / 255.0F;
-      const float b = static_cast<float>(team->blue) / 255.0F;
-      const float hi = std::max({r, g, b});
-      const float lo = std::min({r, g, b});
-      const float span = hi - lo;
-      team_s = hi > 0.0F ? span / hi : 0.0F;
-      if (span > 0.0F) {
-        if (hi == r) {
-          team_h = std::fmod((g - b) / span, 6.0F);
-        } else if (hi == g) {
-          team_h = (b - r) / span + 2.0F;
-        } else {
-          team_h = (r - g) / span + 4.0F;
-        }
-        team_h /= 6.0F;
-        if (team_h < 0.0F) team_h += 1.0F;
-      }
-    }
-
-    for (std::size_t i = 0; i < core::kRlePlayerColorSlots && i < size; ++i) {
-      const core::Rgb888 colour = image.palette_color(i);
-      const float value = static_cast<float>(std::max({colour.red, colour.green, colour.blue})) /
-                          255.0F;
-
-      const float h = team_h * 6.0F;
-      const int sector = static_cast<int>(h) % 6;
-      const float f = h - std::floor(h);
-      const float p = value * (1.0F - team_s);
-      const float q = value * (1.0F - team_s * f);
-      const float t = value * (1.0F - team_s * (1.0F - f));
-      float r = 0.0F;
-      float g = 0.0F;
-      float b = 0.0F;
-      switch (sector) {
-        case 0: r = value; g = t; b = p; break;
-        case 1: r = q; g = value; b = p; break;
-        case 2: r = p; g = value; b = t; break;
-        case 3: r = p; g = q; b = value; break;
-        case 4: r = t; g = p; b = value; break;
-        default: r = value; g = p; b = q; break;
-      }
-      out[i] = rgba(static_cast<std::uint8_t>(std::lround(r * 255.0F)),
-                    static_cast<std::uint8_t>(std::lround(g * 255.0F)),
-                    static_cast<std::uint8_t>(std::lround(b * 255.0F)), 255);
-    }
   }
 
   // The transparency the format does not have an alpha channel for.
@@ -340,6 +293,12 @@ const SpriteFrame* upload_sprite_frame(SpriteRenderer& renderer, const RleImage&
 PaletteRow upload_team_palette(SpriteRenderer& renderer, const RleImage& image,
                                core::Rgb888 team, std::uint8_t transparent_index) {
   return renderer.upload_palette(palette_rows(image, transparent_index, &team));
+}
+
+PaletteRow upload_effect_palette(SpriteRenderer& renderer, const RleImage& image,
+                                  const core::Rgb888* team, std::uint8_t transparent_index,
+                                  core::VeteranTint tint, bool imperivm_ii, int brightness) {
+  return renderer.upload_palette(palette_rows(image, transparent_index, team, tint, imperivm_ii, brightness));
 }
 
 PaletteRow upload_mask_palette(SpriteRenderer& renderer) {

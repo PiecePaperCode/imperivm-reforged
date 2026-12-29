@@ -911,7 +911,9 @@ class MovementSystem : public System {
   /// route's end, or gone, is laid again.
   [[nodiscard]] bool object_goal_drifted(const World& world, ObjectId id,
                                          const MoveState& move) const;
-  void index_static_locks();
+  void index_static_locks() const;
+
+  [[nodiscard]] const Point* owned_lock_position(ObjectId id, const MoveState& move) const noexcept;
 
   [[nodiscard]] ClassTraits traits_of(const World& world, ObjectId id) const;
   /// The unit's walk stride: its walk animation's `step` (0x005d2920), or
@@ -920,12 +922,27 @@ class MovementSystem : public System {
   [[nodiscard]] std::int32_t walk_stride(const World& world, ObjectId id,
                                          const MoveState& move) const;
 
+  // Derived from active route endpoints. Ownership can change as formations
+  // march, so it is checked live only for candidates in the query rectangle.
+  struct Endpoint {
+    Point at;
+    ObjectId id;
+  };
+  std::vector<Endpoint> endpoints_;  // ordered by x, independent of states_ relocation
+  void add_endpoint(ObjectId id, const MoveState& move);
+  void remove_endpoint(ObjectId id, const MoveState& move);
+  void drop_media(ObjectId id, MoveState& move);
+  [[nodiscard]] std::span<const Endpoint> endpoints_in_x(std::int64_t lo, std::int64_t hi) const;
+
   std::vector<Entry> states_;  ///< sorted by id; iteration order is world state
   ObstructionGrid grid_;
   const ClassGraph* classes_ = nullptr;
   FormationTable formations_;
   PathFinder finder_;
   std::uint32_t grid_generation_ = 1;
+  ObstructionGrid transport_water_;
+  PathFinder transport_finder_;
+  std::uint32_t transport_grid_generation_ = 0;
 
   /// World state, saved and (the radius) hashed: see `formation`.
   std::vector<Formation> formation_objects_;
@@ -960,8 +977,8 @@ class MovementSystem : public System {
     std::vector<std::uint32_t> first;  ///< columns * rows + 1 offsets
     std::vector<std::uint32_t> items;
   };
-  Buckets lock_buckets_;
-  bool lock_buckets_valid_ = false;
+  mutable Buckets lock_buckets_;
+  mutable bool lock_buckets_valid_ = false;
 };
 
 // --------------------------------------------------------------------------

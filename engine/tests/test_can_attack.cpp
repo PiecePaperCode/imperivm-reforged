@@ -510,3 +510,36 @@ TEST(a_beasts_blow_on_a_non_enemy_is_not_a_training_blow) {
   CHECK(imperivm::test::fight(b.world, b.combat, sword, other, 20) > 0);
   CHECK(b.combat.health(other) == 20);
 }
+
+/// Imperivm II's building damage virtual (0x004d7200): a central building
+/// passes `amount - health * amount / maxhealth` of a hit, doubled by
+/// `DamageAmplify`, to one unit of its holder and keeps the rest; a building
+/// that is not central, and a catapult whatever its class says (its own
+/// virtual, 0x004deee0), takes the whole hit.
+TEST(an_imperivm_ii_central_building_passes_a_share_of_a_hit_to_its_garrison) {
+  Bench b(true);
+  b.combat.enable_central_building_share();
+  const ObjectId hall = b.spawn(NativeClass::town_hall, "TownHall", Point{9000, 9000}, kThem, 3000);
+  const ObjectId gate = b.spawn(NativeClass::building, "Gate", Point{9000, 9600}, kThem, 3000);
+  b.settle(hall, SettlementKind::stronghold, {gate});
+  const ObjectId guard = b.unit("Swordsman", Point{9100, 9100}, kThem);
+  b.world.start();
+  b.run(1);
+  Settlement* town = b.economy.settlements().for_object(b.world.find(hall)->settlement);
+  REQUIRE(town != nullptr);
+  REQUIRE(town->holder.force_add(guard));
+
+  // Whole: no share, the hall takes every point (and the guard none).
+  CHECK(b.combat.apply_damage(b.world, hall, 100) == 100);
+  CHECK(b.combat.health(guard) == 200);
+  // At 1500 of 3000 a hit of 100 is split 50/50; the guard takes 50 * 2.
+  b.world.set_health(hall, 1500);
+  b.combat.find(hall)->health = 1500;
+  CHECK(b.combat.apply_damage(b.world, hall, 100) == 50);
+  CHECK(b.combat.health(hall) == 1450);
+  CHECK(b.combat.health(guard) == 100);
+  // A gate is not central: every point.
+  b.combat.find(gate)->health = 1500;
+  CHECK(b.combat.apply_damage(b.world, gate, 100) == 100);
+  CHECK(b.combat.health(guard) == 100);
+}

@@ -25,10 +25,14 @@ import pytest
 
 import corpus
 from conftest import requires_game
+from imperivm import png
 
 pytestmark = requires_game
 
 CROSSROADS = "Scenarios/Crossroads.BFHP"
+GOLDEN_LAND = "Scenarios/Golden land.BFHP"
+ARENA = "Scenarios/Arena of Sorrow.BFHP"
+NUMANTIA = "Adventures/Numantia.BFHP"
 ZOOM = re.compile(
     r"^zoom map:\s+(\d+)x(\d+) at 1/(\d+), (\d+) tiles, (\d+) masks, (\d+) pixels of road$",
     re.MULTILINE,
@@ -36,7 +40,7 @@ ZOOM = re.compile(
 
 
 @pytest.fixture(scope="module")
-def app(game_dir) -> Path:
+def app() -> Path:
     candidates = [
         path
         for directory in corpus.tool_directories()
@@ -44,12 +48,12 @@ def app(game_dir) -> Path:
     ]
     if not candidates:
         pytest.skip("the app is not built")
-    if not (game_dir / CROSSROADS).is_file():
-        pytest.skip(f"{CROSSROADS} is not in this installation")
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
 def test_the_roads_are_drawn_on_the_zoom_map(app, game_dir):
+    if not (game_dir / CROSSROADS).is_file():
+        pytest.skip(f"{CROSSROADS} is not in this installation")
     done = subprocess.run(
         [str(app), "--game", str(game_dir), "--map", CROSSROADS, "--play",
          "--width", "1100", "--height", "850", "--input", "wait:5;key:Space;wait:5",
@@ -72,3 +76,163 @@ def test_the_roads_are_drawn_on_the_zoom_map(app, game_dir):
     # them at this scale, and the old rule drew a road only in a cell it
     # wholly covered.
     assert road > 13000
+
+
+def test_overview_draws_ownership_and_tracks_supply_changes(app, game_dir, tmp_path):
+    if not (game_dir / GOLDEN_LAND).is_file():
+        pytest.skip(f"{GOLDEN_LAND} is not in this installation")
+
+    before, sending, after = (tmp_path / f"{name}.png" for name in ("before", "sending", "after"))
+    # Golden Land's player-one village and castle fitted between the HUD bars
+    # in a 1100 x 850 display. Fog stays enabled.
+    village = (247, 122)
+    castle = (176, 190)
+    script = (
+        f"wait:8;key:Space;wait:4;shot:{before};"
+        f"click:{village[0]},{village[1]};wait:6;"
+        f"rclick:{castle[0]},{castle[1]};move:500,400;wait:65;shot:{sending};"
+        f"click:437,821;wait:55;shot:{after}"
+    )
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", GOLDEN_LAND, "--play",
+         "--player", "0", "--user-dir", str(tmp_path / "user"),
+         "--width", "1100", "--height", "850", "--frames", "210", "--input", script],
+        capture_output=True, text=True, timeout=45,
+    )
+    out = done.stdout + done.stderr
+    assert done.returncode == 0, out
+    assert "order: 1 issued" in out, out
+    assert "command: stoptribute issued" in out, out
+
+    def rgb(image: png.Image, x: int, y: int) -> bytes:
+        start = (y * image.width + x) * image.channels
+        return image.pixels[start:start + 3]
+
+    initial = png.read(before)
+    def owner_red(pixel: bytes) -> bool:
+        red, green, blue = pixel
+        return red >= 145 and red >= 2 * max(green, blue)
+
+    for centre_x, centre_y in (castle, village):
+        assert sum(
+            owner_red(rgb(initial, x, y))
+            for x in range(centre_x - 35, centre_x + 36)
+            for y in range(centre_y - 30, centre_y + 31)
+        ) > 15
+    assert rgb(initial, 4, 220) == rgb(initial, 540, 500)
+    assert rgb(initial, 4, 20) != rgb(initial, 4, 220)
+    assert rgb(initial, 4, 824) != rgb(initial, 4, 220)
+
+    def route_columns(file: Path) -> set[int]:
+        image = png.read(file)
+        ink = bytes((20, 18, 14))
+        return {
+            x for x in range(199, 224)
+            if any(rgb(image, x, y) == ink for y in range(143, 174))
+        }
+
+    assert not route_columns(before)
+    assert 6 <= len(route_columns(sending)) < 24
+    assert not route_columns(after)
+
+
+def test_overview_targets_castle_listed_after_its_walls(app, game_dir, tmp_path):
+    if not (game_dir / ARENA).is_file():
+        pytest.skip(f"{ARENA} is not in this installation")
+
+    # The declared town hall is at (3131, 2543). This settlement lists a
+    # tower and wall pieces before it in the object list.
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", ARENA, "--play",
+         "--player", "0", "--user-dir", str(tmp_path / "user"),
+         "--width", "1100", "--height", "850", "--frames", "92",
+         "--input", "wait:8;key:Space;wait:4;click:123,113;wait:6;key:T;wait:5;"
+                    "click:241,190"],
+        capture_output=True, text=True, timeout=45,
+    )
+    out = done.stdout + done.stderr
+    assert done.returncode == 0, out
+    assert "command: tribute issued at the target" in out, out
+
+
+def test_overview_hides_ai_supply_arrows_even_without_fog(app, game_dir, tmp_path):
+    if not (game_dir / ARENA).is_file():
+        pytest.skip(f"{ARENA} is not in this installation")
+    screenshot = tmp_path / "overview.png"
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", ARENA, "--play",
+         "--player", "0", "--no-fog", "--user-dir", str(tmp_path / "user"),
+         "--width", "1100", "--height", "850", "--frames", "100",
+         "--input", f"wait:8;key:Space;wait:75;shot:{screenshot}"],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert done.returncode == 0, done.stderr
+    image = png.read(screenshot)
+    stride = image.width * image.channels
+    route_ink = bytes((20, 18, 14))
+    ink_pixels = set()
+    for y in range(80, 794):
+        for x in range(image.width):
+            offset = y * stride + x * image.channels
+            if image.pixels[offset:offset + 3] == route_ink:
+                ink_pixels.add((x, y))
+    # Terrain may contain individual matches. A route draws solid 3x3 dots.
+    assert not any(
+        all((x + dx, y + dy) in ink_pixels for dx in range(3) for dy in range(3))
+        for x, y in ink_pixels
+    )
+
+
+def test_overview_shows_both_armies_in_player_colours(app, game_dir, tmp_path):
+    if not (game_dir / NUMANTIA).is_file():
+        pytest.skip(f"{NUMANTIA} is not in this installation")
+
+    screenshot = tmp_path / "armies.png"
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", NUMANTIA,
+         "--play", "--player", "0", "--no-fog", "--user-dir", str(tmp_path / "user"),
+         "--width", "1100", "--height", "850", "--frames", "30",
+         "--input", f"wait:6;key:P;wait:4;key:Space;wait:4;shot:{screenshot}"],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert done.returncode == 0, done.stderr
+    image = png.read(screenshot)
+    stride = image.width * image.channels
+    pixels = image.pixels[80 * stride:793 * stride]
+    colours = [pixels[i:i + 3] for i in range(0, len(pixels), image.channels)]
+    assert colours.count(bytes((255, 255, 0))) > 2000
+    assert colours.count(bytes((255, 16, 16))) > 850
+
+
+def test_overview_keeps_selected_troops_and_accepts_successive_orders(app, game_dir, tmp_path):
+    if not (game_dir / NUMANTIA).is_file():
+        pytest.skip(f"{NUMANTIA} is not in this installation")
+
+    before, after, detail, double = (tmp_path / f"{name}.png" for name in ("before", "after", "detail", "double"))
+    script = (
+        f"wait:6;select:class:Unit;wait:4;key:Space;wait:5;shot:{before};"
+        "rclick:605,469;wait:5;rclick:817,644;wait:6;"
+        f"shot:{after};click:605,469;wait:5;shot:{detail};"
+        f"key:Space;wait:4;dblclick:817,644;wait:5;shot:{double}"
+    )
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", NUMANTIA, "--play",
+         "--player", "0", "--no-fog", "--user-dir", str(tmp_path / "user"),
+         "--width", "1100", "--height", "850", "--frames", "70", "--input", script],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert done.returncode == 0, done.stderr
+    orders = re.findall(r"^queue:\s+object (\d+) holds \d+ \| (\w+)", done.stdout, re.M)
+    assert len(orders) == 2, done.stdout
+    assert orders[0][0] == orders[1][0]
+    assert orders[0][1] == "move"
+    assert orders[1][1] in ("capture", "attack", "approach"), done.stdout
+
+    def map_margin(path):
+        image = png.read(path)
+        start = (400 * image.width + 4) * image.channels
+        return image.pixels[start:start + 3]
+
+    assert map_margin(before) == map_margin(after)
+    assert map_margin(after) != map_margin(detail)
+    assert map_margin(after) != map_margin(double)

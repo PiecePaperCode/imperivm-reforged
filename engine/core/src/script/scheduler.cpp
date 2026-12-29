@@ -204,35 +204,39 @@ HostOutcome builtin_start_player_script(CallContext& context) {
   return HostOutcome::ok_void();
 }
 
+HostOutcome builtin_stop_player_script(CallContext& context) {
+  if (context.scheduler == nullptr || context.count() != 2 ||
+      !context.arg(0).is_integer() || !context.arg(1).is_string()) {
+    return HostOutcome::failed("StopPlayerScript expects a player and a script name");
+  }
+  context.scheduler->stop_player_script(context.arg(0).as_integer(), context.arg(1).as_string());
+  return HostOutcome::ok_void();
+}
+
 }  // namespace
 
 // -- library ----------------------------------------------------------------
 
 std::uint32_t Scheduler::add_chunk(Chunk chunk) {
+  const auto index = static_cast<std::uint32_t>(chunks_.size());
+  const auto path = normalise(chunk.source_name);
   chunks_.push_back(std::move(chunk));
-  return static_cast<std::uint32_t>(chunks_.size() - 1);
+  chunk_paths_.try_emplace(path, index);
+  chunk_leaves_.try_emplace(std::string(basename(path)), index);
+  return index;
 }
 
 std::uint32_t Scheduler::find_chunk_exact(std::string_view path) const {
-  const std::string wanted = normalise(path);
-  for (std::size_t i = 0; i < chunks_.size(); ++i) {
-    if (normalise(chunks_[i].source_name) == wanted) return static_cast<std::uint32_t>(i);
-  }
-  return kNoChunk;
+  const auto it = chunk_paths_.find(normalise(path));
+  return it != chunk_paths_.end() ? it->second : kNoChunk;
 }
 
 std::uint32_t Scheduler::find_chunk(std::string_view name) const {
-  const std::string wanted = normalise(name);
-  for (std::size_t i = 0; i < chunks_.size(); ++i) {
-    if (normalise(chunks_[i].source_name) == wanted) return static_cast<std::uint32_t>(i);
-  }
-  const std::string_view wanted_leaf = basename(wanted);
-  for (std::size_t i = 0; i < chunks_.size(); ++i) {
-    if (basename(normalise(chunks_[i].source_name)) == wanted_leaf) {
-      return static_cast<std::uint32_t>(i);
-    }
-  }
-  return kNoChunk;
+  const auto wanted = normalise(name);
+  const auto exact = chunk_paths_.find(wanted);
+  if (exact != chunk_paths_.end()) return exact->second;
+  const auto leaf = chunk_leaves_.find(basename(wanted));
+  return leaf != chunk_leaves_.end() ? leaf->second : kNoChunk;
 }
 
 // -- lifetime ---------------------------------------------------------------
@@ -252,6 +256,7 @@ ScriptId Scheduler::spawn(std::uint32_t chunk_index, std::span<const Value> args
   // Ids are issued in order and this only ever appends, so the vector stays
   // sorted by id without anyone sorting it. That is the whole of the
   // deterministic iteration order.
+  slot_hints_[record.id % kLookupSlots] = static_cast<std::uint32_t>(scripts_.size());
   scripts_.push_back(std::move(record));
   return scripts_.back().id;
 }
@@ -275,11 +280,37 @@ ScriptId Scheduler::start_player_script(std::int32_t player, std::string_view na
   if (taken >= kSlotsPerPlayer) return kNoScript;  // "No free slot"
   const std::uint32_t index = find_chunk(name);
   if (index == kNoChunk) return kNoScript;  // "Error compiling player script"
-  player_scripts_.push_back(PlayerScriptSlot{player, std::string(name)});
-  return spawn(index, std::span<const Value>(&argument, 1));
+  const auto script = spawn(index, std::span<const Value>(&argument, 1));
+  player_scripts_.push_back(PlayerScriptSlot{player, std::string(name), script});
+  return script;
+}
+
+void Scheduler::stop_player_script(std::int32_t player, std::string_view name) {
+  const auto key = normalise(name);
+  const auto slot = std::ranges::find_if(player_scripts_, [&](const auto& candidate) {
+    return candidate.player == player && normalise(candidate.name) == key;
+  });
+  if (slot == player_scripts_.end()) return;
+  ScriptId script = slot->script;
+  if (script == kNoScript) {
+    // Existing saves keep the slot name and the live coroutine's bound
+    // player separately. Reassociate the shipped player scripts on demand.
+    const auto index = find_chunk(slot->name);
+    const auto record = std::ranges::find_if(scripts_, [&](const auto& candidate) {
+      if (candidate.dead || candidate.chunk_index != index || candidate.execution.frames.empty()) return false;
+      const auto& locals = candidate.execution.frames.front().locals;
+      return !locals.empty() && locals.front() == Value::integer(player);
+    });
+    if (record != scripts_.end()) script = record->id;
+  }
+  if (!stop(script)) (void)kill(script);
+  player_scripts_.erase(slot);
 }
 
 const ScriptRecord* Scheduler::find(ScriptId id) const {
+  if (id == kNoScript) return nullptr;
+  const auto hint = slot_hints_[id % kLookupSlots];
+  if (hint < scripts_.size() && scripts_[hint].id == id) return &scripts_[hint];
   const auto at = std::lower_bound(scripts_.begin(), scripts_.end(), id,
                                    [](const ScriptRecord& record, ScriptId target) {
                                      return record.id < target;
@@ -379,20 +410,24 @@ RunReport Scheduler::run_window(std::int64_t from, std::int64_t to) {
   // in the order the scripts were armed"). Transient: it is empty before and
   // after every pass, so it is never saved -- between passes each script's
   // wake time and `armed` are the whole of its place in it.
-  using Due = std::tuple<std::int64_t, std::uint64_t, ScriptId>;
+  // During a pass scripts only append. Indices survive reallocations and
+  // preserve ID order until compact() runs after the queue is drained.
+  using Due = std::tuple<std::int64_t, std::uint64_t, std::size_t>;
   std::priority_queue<Due, std::vector<Due>, std::greater<Due>> due;
 
   // What is runnable as the pass opens. Anything that became so outside a
   // pass, or whose wait ended at or before the last pass's end (a zero
   // wait), runs at the end: see "A script wakes on its own millisecond".
-  for (const ScriptRecord& record : scripts_) {
+  for (std::size_t i = 0; i < scripts_.size(); ++i) {
+    const ScriptRecord& record = scripts_[i];
+    slot_hints_[record.id % kLookupSlots] = static_cast<std::uint32_t>(i);
     if (record.dead) continue;
     const ExecStatus status = record.execution.status;
     if (status == ExecStatus::ready) {
-      due.emplace(to, record.armed, record.id);
+      due.emplace(to, record.armed, i);
     } else if (status == ExecStatus::suspended && record.execution.wake_time <= to) {
       due.emplace(record.execution.wake_time > from ? record.execution.wake_time : to, record.armed,
-                  record.id);
+                  i);
     }
   }
 
@@ -408,7 +443,7 @@ RunReport Scheduler::run_window(std::int64_t from, std::int64_t to) {
           record->execution.status != ExecStatus::suspended) {
         continue;
       }
-      due.emplace(record->execution.wake_time, record->armed, woken);
+      due.emplace(record->execution.wake_time, record->armed, record - scripts_.data());
     }
     woken_.clear();
   };
@@ -427,10 +462,11 @@ RunReport Scheduler::run_window(std::int64_t from, std::int64_t to) {
       timers_->fire_timer();
       continue;
     }
-    const auto [instant, armed, id] = due.top();
+    const auto [instant, armed, index] = due.top();
     due.pop();
-    ScriptRecord* queued = find(id);
-    if (queued == nullptr || queued->dead) continue;
+    ScriptRecord* queued = &scripts_[index];
+    if (queued->dead) continue;
+    const ScriptId id = queued->id;
     // Re-armed since it was queued -- woken early -- and queued again then.
     if (queued->armed != armed) continue;
     if (queued->chunk_index >= chunks_.size()) continue;
@@ -463,8 +499,8 @@ RunReport Scheduler::run_window(std::int64_t from, std::int64_t to) {
     running_ = kNoScript;
     stop_ = false;
 
-    ScriptRecord* record = find(id);
-    if (record != nullptr) {
+    {
+      ScriptRecord* record = &scripts_[index];
       if (execution.status == ExecStatus::finished) {
         ++report.completed;
         record->dead = true;
@@ -490,14 +526,14 @@ RunReport Scheduler::run_window(std::int64_t from, std::int64_t to) {
     // Due again inside this pass: a wait that ends after the instant it began
     // and no later than the pass's end. Looked up again, because the step
     // hook may have killed it.
-    if (const ScriptRecord* again = find(id);
-        again != nullptr && !again->dead && again->execution.status == ExecStatus::suspended &&
+    if (const ScriptRecord* again = &scripts_[index];
+        !again->dead && again->execution.status == ExecStatus::suspended &&
         again->execution.wake_time > instant && again->execution.wake_time <= to) {
-      due.emplace(again->execution.wake_time, again->armed, id);
+      due.emplace(again->execution.wake_time, again->armed, index);
     }
     for (std::size_t i = known; i < scripts_.size(); ++i) {
       if (!scripts_[i].dead && scripts_[i].execution.status == ExecStatus::ready) {
-        due.emplace(instant, scripts_[i].armed, scripts_[i].id);
+        due.emplace(instant, scripts_[i].armed, i);
       }
     }
   }
@@ -810,6 +846,8 @@ void register_scheduler_builtins(HostRegistry& registry) {
   registry.define(CallKind::free_function, "KillScript", 0, &builtin_kill_script);
   registry.define(CallKind::free_function, "StartPlayerScript", 2,
                   &builtin_start_player_script);
+  registry.define(CallKind::free_function, "StopPlayerScript", 2,
+                  &builtin_stop_player_script);
 }
 
 }  // namespace imperivm::core::script

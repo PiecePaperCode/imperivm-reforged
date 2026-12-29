@@ -849,6 +849,10 @@ struct LsaRoute {
                                  PlayerId player, std::string_view order = {},
                                  Point where = Point{-1, -1});
 
+/// Reserve an available ship for a single-sea crossing and its onward order.
+[[nodiscard]] ObjectId prepare_ai_transport_ship(World& world, LsaId source, LsaId destination,
+                                                 PlayerId player, std::string_view order, Point where);
+
 /// The chunk `file` names on `player`'s AI search path -- the profile's own copy
 /// when it has one, the root `DATA/AI` copy otherwise -- or `script::kNoChunk`.
 /// `kNoPlayer`, or a world with no AI, resolves against the root alone.
@@ -873,7 +877,8 @@ bool ai_stop(World& world, PlayerId player, script::Scheduler& scheduler);
 /// was a candidate and was refused, so a caller can report *which* rather than
 /// only *how many*.
 std::size_t ai_start_players(World& world, script::Scheduler& scheduler,
-                             std::vector<std::pair<PlayerId, AiStartStatus>>* refused = nullptr);
+                             std::vector<std::pair<PlayerId, AiStartStatus>>* refused = nullptr,
+                             PlayerId scripted_player = kPlayerCount);
 
 /// Define this domain's entry points. Returns how many were newly implemented.
 ///

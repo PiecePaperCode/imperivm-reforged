@@ -187,7 +187,10 @@ struct Installation::Impl final : public core::sim::ScriptResolver,
   std::span<const std::byte> source(std::string_view path) override {
     const std::string wanted = normalise(path);
     const PakEntry* entry = lookup(by_path, wanted);
-    if (entry == nullptr) entry = lookup(by_base, std::string(basename_of(wanted)));
+    if (entry == nullptr && !wanted.starts_with("DATA\\AI\\DEFENSIVE\\") &&
+        !wanted.starts_with("DATA\\AI\\_TEUTON\\")) {
+      entry = lookup(by_base, std::string(basename_of(wanted)));
+    }
     if (entry == nullptr || pack == nullptr) return {};
     const auto blob = pack->read(*entry);
     return blob.ok() ? blob.value() : std::span<const std::byte>{};
@@ -560,6 +563,16 @@ core::sim::SessionInputs session_inputs(Installation& install, const MapPayloads
   inputs.items = install.items();
   inputs.custom_items = map.custom_items;
   inputs.ai_profile = install.ai_profile();
+  for (const std::string_view name : {"CHAOTIC", "DEFAULT"}) {
+    const std::string folder = "DATA\\AI\\" + std::string(name) + "\\";
+    if (!install.file(folder + "DUMMY.TXT").empty() && install.file(folder + "AI.INI").empty()) {
+      inputs.inherited_ai_profiles.push_back(name);
+    }
+  }
+  for (const std::string_view name : {"DEFENSIVE", "_TEUTON"}) {
+    const auto ini = install.file("DATA/AI/" + std::string(name) + "/AI.INI");
+    if (!ini.empty()) inputs.ai_overlays.emplace_back(name, ini);
+  }
   inputs.classes = &install.classes();
   inputs.scripts = &install.scripts();
   // The art definitions are simulation inputs too -- an animation's length is

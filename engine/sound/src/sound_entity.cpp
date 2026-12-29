@@ -229,7 +229,12 @@ SoundEntity* SoundBank::entity(std::string_view value) {
   entity->name = ref.stem;
   bool found = false;
   if (ref.kind == SoundRefKind::entity) {
-    const std::span<const std::uint8_t> bytes = reader_(ref.path);
+    auto bytes = reader_(ref.path);
+    // Imperivm II's Mountaineer names the hammer entity, which ships with
+    // Imperivm III. Use II's own blunt-weapon sounds when it is absent.
+    if (bytes.empty() && iequals(ref.stem, "UnitHammerFight")) {
+      bytes = reader_("DATA\\SOUND ENTITIES\\UNITMACEFIGHT.XML");
+    }
     found = !bytes.empty() && parse_sound_entity(bytes, entity.get());
   }
   if (!found) {

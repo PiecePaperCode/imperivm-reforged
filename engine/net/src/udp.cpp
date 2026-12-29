@@ -201,11 +201,11 @@ std::uint32_t local_address() {
   const int raw = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   if (raw < 0) return found;
 #endif
-  sockaddr_in far{};
-  far.sin_family = AF_INET;
-  far.sin_addr.s_addr = htonl(0x08080808u);  // any routable address; nothing is sent
-  far.sin_port = htons(53);
-  if (::connect(raw, reinterpret_cast<const sockaddr*>(&far), sizeof(far)) == 0) {
+  sockaddr_in destination{};
+  destination.sin_family = AF_INET;
+  destination.sin_addr.s_addr = htonl(0x08080808u);  // any routable address; nothing is sent
+  destination.sin_port = htons(53);
+  if (::connect(raw, reinterpret_cast<const sockaddr*>(&destination), sizeof(destination)) == 0) {
     sockaddr_in local{};
     socklen_t length = sizeof(local);
     if (getsockname(raw, reinterpret_cast<sockaddr*>(&local), &length) == 0 &&

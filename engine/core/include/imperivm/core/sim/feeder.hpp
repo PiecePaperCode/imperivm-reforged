@@ -20,7 +20,7 @@
 /// `HealthIncreaseStep`, `StaminaIncreaseStep`, `HealthInHolderFactor` and
 /// `StaminaInHolderFactor` sit in a separate cluster beside the `CVXUnit`
 /// member errors, so regeneration is the *unit's* business and not the feeder's.
-/// This system therefore drains and starves; it does not heal.
+/// Imperivm II instead heals fed garrison units on this same health pass.
 ///
 /// ## What one interval does
 ///
@@ -130,6 +130,8 @@ struct FeederRules {
   std::int32_t health_drop_interval = 5000;
   /// `HealthDecreaseStep = 5 ; when the unit starves`.
   std::int32_t health_decrease_step = 5;
+  /// Imperivm II's multiplier for fed garrison recovery. Zero disables it.
+  std::int32_t health_in_holder_factor = 0;
   /// `HealthDropBoundPercent = 10`: the floor starvation stops at, as a percent
   /// of the unit's maximum health. INFERRED from the name and from the fact
   /// that the constant sits in the feeder's own cluster next to
@@ -307,22 +309,23 @@ class FeederSystem final : public System {
   [[nodiscard]] Status deserialize(std::span<const std::byte> bytes);
 
  private:
+  struct FoodSearchBatch;
   /// One `FeedinQuantIvl`. `now` is the game time **of this step**, not of the
   /// end of the turn containing it; see `advance`.
-  void step(World& world, GameTime now);
+  void step(World& world, GameTime now, FoodSearchBatch& batch);
   /// Advance `cursor` over `count` links, applying `apply` to each, wrapping at
   /// the end of the chain. Returns the id to resume at.
   template <typename Apply>
   void walk(ObjectId& cursor, std::int64_t count, Apply apply);
 
   void drop_food(FeedingUnit& link, GameTime now);
-  void drop_health(World& world, FeedingUnit& link);
-  void run_searches(World& world, GameTime now);
+  void update_health(World& world, const FeedingUnit& link);
+  void run_searches(World& world, GameTime now, FoodSearchBatch& batch);
   /// The open-field food search (0x005dbba0) and its draw (0x005d3700) for a
   /// hungry `unit` standing in no holder: what it took, 0 for nothing. See
   /// the definition.
   std::int32_t search_open_field(World& world, EconomySystem* economy, ObjectId unit,
-                                 std::int32_t want);
+                                 std::int32_t want, FoodSearchBatch& batch);
   /// `FoodSearchFreq` ± `FoodSearchFreqVar`, drawn from the world's generator.
   void schedule_search(World& world, FeedingUnit& link, GameTime now);
   void mark_hungry(ObjectId unit);

@@ -435,6 +435,27 @@ TEST(the_bank_resolves_stems_and_files_and_remembers) {
   CHECK(reads == before);
 }
 
+TEST(the_bank_prefers_hammer_sounds_and_uses_installed_mace_sounds_as_a_fallback) {
+  const std::string hammer = R"(<entity type="UnitFight"><files>
+    <sound file="Sounds/Fight/hammer.wav" frequency="100"/>
+  </files></entity>)";
+  const std::string mace = R"(<entity type="UnitFight"><files>
+    <sound file="Sounds/Fight/mace.wav" frequency="100"/>
+  </files></entity>)";
+  for (const bool has_hammer : {false, true}) {
+    SoundBank bank([&](std::string_view path) -> std::span<const std::uint8_t> {
+      if (has_hammer && path == "DATA\\SOUND ENTITIES\\UNITHAMMERFIGHT.XML") return span_of(hammer);
+      if (path == "DATA\\SOUND ENTITIES\\UNITMACEFIGHT.XML") return span_of(mace);
+      return {};
+    });
+    const auto* sound = bank.entity("UnitHammerFight");
+    REQUIRE(sound != nullptr);
+    REQUIRE(sound->variants.size() == 1);
+    CHECK(sound->type == SoundType::unit_fight);
+    CHECK(sound->variants.front().file == (has_hammer ? "Sounds/Fight/hammer.wav" : "Sounds/Fight/mace.wav"));
+  }
+}
+
 TEST(config_ini_names_the_channels_of_each_type) {
   const std::string text =
       "[SoundConfig]\nSound = 1\nMusic = 0\nReverseSpeakers = 1\n\n"

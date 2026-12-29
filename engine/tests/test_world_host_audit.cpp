@@ -469,6 +469,7 @@ TEST(audit_set_last_attack_time_stamps_the_clock_time_without_attack_reads) {
   CHECK(h.integer("TimeWithoutAttack", {obj(sneak)}) == now);
   CHECK(h.member("SetLastAttackTime", {obj(sneak)}).status == script::HostStatus::ok);
   CHECK(combat.find(sneak)->last_attack_time == now);
+  CHECK(combat.find(sneak)->last_strike_time == 0);
   CHECK(h.integer("TimeWithoutAttack", {obj(sneak)}) == 0);
   CHECK(h.member("SetLastAttackTime", {obj(9999)}).status == script::HostStatus::ok);
 }

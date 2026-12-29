@@ -76,7 +76,8 @@ struct Machine {
     return true;
   }
 
-  void push(Value value) { frame->stack.push_back(std::move(value)); }
+  void push(const Value& value) { frame->stack.push_back(value); }
+  void push(Value&& value) { frame->stack.push_back(std::move(value)); }
 
   /// Constant indices come from the compiler, so an out-of-range one is a bug
   /// in this library rather than in a script. It still must not index past the
@@ -280,7 +281,10 @@ void Machine::do_call(const Instruction& instruction) {
     return;
   }
 
-  const std::string signature = name + "/" + to_decimal(static_cast<std::int32_t>(site.arity));
+  // Formatting a diagnostic allocates on the hottest successful host calls.
+  const auto signature = [&] {
+    return name + "/" + to_decimal(static_cast<std::int32_t>(site.arity));
+  };
 
   std::uint32_t index = site.host_index;
   if (index == kUnresolvedHost && env.registry != nullptr) {
@@ -289,12 +293,12 @@ void Machine::do_call(const Instruction& instruction) {
     index = env.registry->find(site.kind, name, site.arity);
   }
   if (index == kUnresolvedHost || env.registry == nullptr) {
-    trap(TrapCode::host_not_registered, "no host entry point " + signature, instruction.line);
+    trap(TrapCode::host_not_registered, "no host entry point " + signature(), instruction.line);
     return;
   }
   const HostEntry& entry = env.registry->entry(index);
   if (entry.fn == nullptr) {
-    trap(TrapCode::host_not_implemented, "host entry point " + signature + " is declared but "
+    trap(TrapCode::host_not_implemented, "host entry point " + signature() + " is declared but "
                                          "not implemented",
          instruction.line);
     return;
@@ -321,7 +325,7 @@ void Machine::do_call(const Instruction& instruction) {
   if (!execution.retrying) execution.retry_scratch = 0;
   context.scratch = &execution.retry_scratch;
 
-  const HostOutcome outcome = entry.fn(context);
+  HostOutcome outcome = entry.fn(context);
   if (env.call_trace != nullptr) {
     env.call_trace(env.trace_user, env.script, chunk.source_name, name, context.arguments,
                    outcome, instruction.line);
@@ -329,7 +333,7 @@ void Machine::do_call(const Instruction& instruction) {
 
   if (outcome.status == HostStatus::error) {
     trap(TrapCode::host_error,
-         signature + ": " + (outcome.error != nullptr ? outcome.error : "refused"),
+         signature() + ": " + (outcome.error != nullptr ? outcome.error : "refused"),
          instruction.line);
     return;
   }
@@ -383,7 +387,7 @@ void Machine::do_call(const Instruction& instruction) {
   }
 
   frame->stack.resize(frame->stack.size() - window);
-  push(outcome.value);
+  push(std::move(outcome.value));
   ++frame->ip;
 
   if (outcome.status == HostStatus::suspend) {
@@ -464,11 +468,8 @@ ExecStatus step(Execution& execution, const Chunk& chunk, const VmEnv& env) {
         machine.trap(TrapCode::bad_instruction, "local slot out of range", line);
         return execution.status;
       }
-      // `point` and `rect` are value types wearing handles, so the host gets to
-      // copy them here. Reference types (`Unit`, `ObjList`, `Query`) come back
-      // unchanged.
       frame.locals[instruction.a] =
-          env.host != nullptr ? env.host->clone_for_assign(value) : value;
+          env.host != nullptr ? env.host->clone_for_assign(value, env.script) : value;
       break;
     }
 
@@ -504,8 +505,11 @@ ExecStatus step(Execution& execution, const Chunk& chunk, const VmEnv& env) {
     }
 
     case Op::pop: {
-      Value discarded;
-      if (!machine.pop(discarded, line)) return execution.status;
+      if (frame.stack.empty()) {
+        machine.trap(TrapCode::stack_underflow, "operand stack empty", line);
+        return execution.status;
+      }
+      frame.stack.pop_back();
       break;
     }
 

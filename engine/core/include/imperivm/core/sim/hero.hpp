@@ -725,6 +725,8 @@ class HeroSystem final : public System, public UnitMoveHook {
   [[nodiscard]] bool has_army(ObjectId hero) const;
   /// The cap: `max_army + UnitsPerAdministrationLevel * Administration points`.
   [[nodiscard]] std::int32_t max_army(ObjectId hero) const;
+  /// Read the class cap for a newly recruited hero before its first attachment.
+  [[nodiscard]] std::int32_t max_army(const World& world, ObjectId hero) const;
   [[nodiscard]] std::int32_t army_size(ObjectId hero) const;
   /// `HeroArmiesFullPerc(player)`'s sum, 0x00443f50 over the player's squad
   /// vector (`[aiRecord+0x8c]`): every squad that is not empty and carries

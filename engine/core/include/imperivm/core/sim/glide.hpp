@@ -42,8 +42,8 @@
 //
 //   * **a walk step** is an animation with an origin (`sim/movement.hpp`):
 //     drawn where that animation has it at `at` (`World::current_position`,
-//     the original's 0x0053d830), and where it came from before the step
-//     began;
+//     the original's 0x0053d830). If a turn crosses a step boundary,
+//     the old step continues until the new one begins;
 //   * **any other position** -- a unit with no walk animation, put on each
 //     step's end at once (departure 1 in `sim/movement.hpp`) -- runs in a
 //     straight line from where the object stood at the end of the turn
@@ -136,6 +136,10 @@ class TurnGlide {
   struct Mark {
     ObjectId id = kNoObject;
     Point position;
+    Point step_origin;
+    GameTime step_start = 0;
+    std::int32_t step_duration = 0;
+    [[nodiscard]] Point step_position(GameTime at) const noexcept;
     bool moving = false;
     bool animating = false;
     std::int32_t anim_slot = kNoAnim;

@@ -907,6 +907,14 @@ TEST(sim_settlement_queries_split_units_from_buildings) {
   CHECK(found[0] == guard);
   CHECK(world.buildings_in_settlement(town.settlement, ClassFilter{}, found) == 1);
   CHECK(found[0] == hall);
+  const ObjectId gate = world.spawn(NativeClass::building, nullptr);
+  world.find(gate)->settlement = town.settlement;
+  CHECK(world.buildings_in_settlement(town.settlement, ClassFilter{}, found) == 2);
+  REQUIRE(world.despawn(hall));
+  REQUIRE(world.buildings_in_settlement(town.settlement, ClassFilter{}, found) == 1);
+  CHECK(found[0] == gate);
+  world.find(gate)->settlement = kNoObject;
+  CHECK(world.buildings_in_settlement(town.settlement, ClassFilter{}, found) == 0);
   CHECK(world.units_in_settlement(kNoObject, ClassFilter{}, found) == 0);
   (void)stray;
 }
@@ -1503,6 +1511,7 @@ TEST(sim_isqrt_is_exact_and_floors) {
   }
   // A full-map diagonal, squared, is well inside the range this must handle.
   CHECK(isqrt(16383LL * 16383LL) == 16383);
+  CHECK(isqrt(std::numeric_limits<std::int64_t>::max()) == 3037000499LL);
 }
 
 TEST(sim_host_registration_covers_the_object_model) {
@@ -5742,10 +5751,13 @@ TEST(rrepair_lifts_a_broken_building_just_clear_of_broken) {
 
   World world;
   EconomySystem economy;
+  CombatSystem combat;
+  combat.set_world_bound(true);
   script::HostRegistry registry;
   (void)register_all_hosts(registry);
   world.set_class_graph(&graph);
   REQUIRE(world.add_system(&economy));
+  REQUIRE(world.add_system(&combat));
   economy.start(world);
   HostContext context;
   context.world = &world;
@@ -5831,6 +5843,22 @@ TEST(rrepair_lifts_a_broken_building_just_clear_of_broken) {
   world.set_health(orphan, 100);
   CHECK(repair(orphan).status == script::HostStatus::ok);
   CHECK(world.find(orphan)->state.health == 100);
+
+  // A ruin the combat system holds -- a gate that was battered down -- is
+  // repaired in the combat system's store too, the one the world's copy
+  // follows; writing the world's alone left the ruin standing.
+  const ObjectId gate = build("Hut", town);
+  world.set_health(gate, 100);
+  Combatant held;
+  held.id = gate;
+  held.class_index = graph.find("Hut");
+  held.owner = 1;
+  held.health = 100;
+  combat.add(held);
+  REQUIRE(world.find(gate)->state.damage_state == 3);
+  CHECK(repair(gate).status == script::HostStatus::ok);
+  CHECK(combat.health(gate) == target);
+  CHECK(world.find(gate)->state.health == target);
 
   // A receiver naming no object runs and does nothing.
   CHECK(repair(static_cast<ObjectId>(9999)).status == script::HostStatus::ok);

@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <string>
 
+#include "imperivm/platform/window_geometry.hpp"
+
 struct SDL_Window;
 struct SDL_GPUDevice;
 struct SDL_GPUTexture;
@@ -106,13 +108,14 @@ class Window {
   void set_fullscreen(bool on);
   void set_borderless(bool on);
   /// Resize the window, in window coordinates; the options dialog's
-  /// resolution. No effect while fullscreen.
+  /// resolution. While fullscreen, remember the size for the next window.
   void set_size(int width, int height);
 
   /// Acquires a command buffer and the swapchain texture. SDL resizes the
   /// swapchain here, so a resize needs no handling beyond reading the width and
-  /// height back out of the returned frame every time.
-  [[nodiscard]] bool begin_frame(Frame& frame);
+  /// height back out of the returned frame every time. A nonwaiting native
+  /// caller can get an empty frame when the display is busy.
+  [[nodiscard]] bool begin_frame(Frame& frame, bool wait_for_swapchain = true);
 
   /// Submits the frame. Always call it, even for a frame that was not
   /// drawable, or the command buffer leaks.
@@ -120,10 +123,13 @@ class Window {
 
  private:
   bool open_headless(const Options& options);
+  [[nodiscard]] WindowSize fit_to_display(WindowSize requested) const;
 
   SDL_Window* window_ = nullptr;
   SDL_GPUDevice* device_ = nullptr;
   std::string error_;
+  WindowSize windowed_size_{};
+  bool fullscreen_ = false;
   // -- headless: the texture that stands in for the swapchain, its size, and
   // when the next frame is due.
   bool headless_ = false;

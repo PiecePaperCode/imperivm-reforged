@@ -126,7 +126,7 @@ class WorldHost : public script::Host {
   /// per iteration. Everything else forwards to the one-argument form, which is
   /// all a `point` or a handle ever wanted.
   script::Value default_value(std::string_view type_name, DeclarationSite site) override;
-  script::Value clone_for_assign(const script::Value& value) override;
+  script::Value clone_for_assign(const script::Value& value, script::ScriptId script) override;
   Result<bool> truthy(const script::Value& value) override;
   Result<script::Value> binary(script::BinaryOp op, const script::Value& lhs,
                                const script::Value& rhs) override;

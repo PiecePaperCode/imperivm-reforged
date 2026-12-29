@@ -1,5 +1,6 @@
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/game/class_graph.hpp"
+#include "imperivm/core/script/scheduler.hpp"
 
 #include "imperivm/core/sim/boarding.hpp"
 
@@ -37,6 +38,9 @@
 namespace imperivm::core::sim {
 
 namespace {
+
+void give_settlement_to(EconomySystem& economy, World& world, Settlement& settlement,
+                        PlayerId owner);
 
 /// The cargo of every selected wagon carrying `wanted`, summed. See
 /// `SelectionGold`.
@@ -258,6 +262,7 @@ std::int32_t EconomySystem::interval(SettlementTimer which) const noexcept {
 void EconomySystem::advance(World& world, const Turn& turn) {
   if (turn.length <= 0) return;
   if (stats_.size() < store_.size()) stats_.resize(store_.size());
+  if (imperivm_ii_capture_rules_) claim_unoccupied_settlements(world);
 
   std::int32_t left = turn.length;
   while (left > 0) {
@@ -445,9 +450,22 @@ void EconomySystem::burn(Settlement& s) {
 /// corpus and moves during a session, which is what a round-robin index does
 /// and what a fixed target does not. That the budget is population-scaled is
 /// what the constant's name says; the exact multiplication is INFERRED.
+/// Imperivm II uses the integer square root of population times the base
+/// plus occupant and anchor repair rates (0x004e9160).
 void EconomySystem::repair(World& world, Settlement& s) {
-  if (s.buildings.empty() || s.population <= 0) return;
-  const std::int32_t budget = s.population * rules_.population_repair_base;
+  if (s.buildings.empty() || (!legacy_repair_ && s.population <= 0)) return;
+  std::int64_t budget = static_cast<std::int64_t>(s.population) * rules_.population_repair_base;
+  if (legacy_repair_) {
+    if (const auto* anchor = world.find(s.anchor); anchor != nullptr) {
+      budget += class_int(world, *anchor, "repair_rate");
+    }
+    for (const ObjectId id : s.holder.units) {
+      if (const auto* unit = world.find(id); unit != nullptr) {
+        budget += class_int(world, *unit, "repair_rate");
+      }
+    }
+    budget = isqrt(std::max<std::int64_t>(0, budget));
+  }
   if (budget <= 0) return;
 
   const std::size_t count = s.buildings.size();
@@ -458,9 +476,26 @@ void EconomySystem::repair(World& world, Settlement& s) {
     const ObjectState* state = world.state(building.object);
     if (state == nullptr || building.max_health <= 0) continue;
     if (state->health >= building.max_health) continue;
-    world.set_health(building.object, std::min(state->health + budget, building.max_health));
+    // II's repair helper refuses tier-3 ruins whose class disables auto-repair.
+    if (legacy_repair_ && state->damage_state == 3) {
+      const auto* slot = world.find(building.object);
+      const auto* graph = world.class_graph();
+      if (slot == nullptr || graph == nullptr || slot->class_index == kNoClass ||
+          graph->property(slot->class_index, "auto_repair") != "yes") continue;
+    }
+    const auto restored = static_cast<std::int32_t>(
+        std::min<std::int64_t>(budget, building.max_health - state->health));
+    if (CombatSystem* combat = combat_system_of(world);
+        combat != nullptr && combat->find(building.object) != nullptr) {
+      (void)combat->heal(building.object, restored);
+      (void)world.set_health(building.object, combat->health(building.object));
+    } else {
+      (void)world.set_health(building.object, state->health + restored);
+    }
     s.first_to_repair = static_cast<std::int32_t>((at + 1) % count);
-    return;
+    if (!legacy_repair_) return;
+    budget -= restored;
+    if (budget == 0) return;
   }
   s.first_to_repair = static_cast<std::int32_t>((cursor + 1) % count);
 }
@@ -487,9 +522,11 @@ void EconomySystem::tick_loyalty_gain(World& world, Settlement& s) {
     const ClassIndex sentry = graph->lookup("Sentry");
     const ClassIndex ram = graph->lookup("RamUnit");
     const ClassIndex townhall = graph->lookup("BaseTownhall");
-    const std::int32_t radius = townhall != kNoClass && world.class_is_a(s.anchor, townhall)
-                                    ? rules_.loyalty_radius_townhall
-                                    : rules_.loyalty_radius;
+    // II 0x00506ba0 reads the anchor's sight and scales it by 160/100.
+    const bool is_town = townhall != kNoClass && world.class_is_a(s.anchor, townhall);
+    const std::int32_t radius = imperivm_ii_capture_rules_
+                                    ? hall->sight * 160 / 100
+                                    : (is_town ? rules_.loyalty_radius_townhall : rules_.loyalty_radius);
     std::vector<ObjectId> near;
     // Held objects stand in no cell and unspawned ones are filtered, as the
     // sweep's grid and its `[obj+0x2c] & 0x08200000` test leave them out.
@@ -779,6 +816,57 @@ bool EconomySystem::add_population(SettlementId id, std::int32_t delta) {
 // capture and loyalty
 // --------------------------------------------------------------------------
 
+void EconomySystem::claim_unoccupied_settlements(World& world) {
+  std::vector<ObjectId> nearby;
+  std::int32_t greatest_sight = 0;
+  for (const auto& unit : world.objects()) {
+    if (unit.state.flags.is_unit && !unit.state.is_held() && unit.state.health > 0 &&
+        unit.state.owner < kNeutralWildlife) greatest_sight = std::max(greatest_sight, unit.sight);
+  }
+  for (Settlement& settlement : store_.all()) {
+    if (!settlement.independent() || !settlement.can_be_captured ||
+        (!settlement.is_village() && !settlement.is_outpost() && !settlement.is_stronghold())) continue;
+    const auto* anchor = world.find(settlement.anchor);
+    if (anchor == nullptr || anchor->state.health <= 0 || anchor->state.flags.unspawned) continue;
+    if (std::any_of(settlement.holder.units.begin(), settlement.holder.units.end(), [&](ObjectId id) {
+          const auto* guard = world.find(id);
+          return guard != nullptr && guard->state.health > 0 && guard->state.owner == settlement.owner;
+        })) continue;
+
+    // A neutral village changes hands when spotted. The other settlements
+    // require approaching the central building.
+    constexpr std::int32_t kApproachMargin = 250;
+    const auto centre = anchor->state.position;
+    const auto radius = std::max(0, class_int(world, *anchor, "radius"));
+    const auto range = radius + (settlement.is_village() ? std::max(kApproachMargin, greatest_sight)
+                                                         : kApproachMargin);
+    nearby.clear();
+    (void)world.objects_in_radius(centre, range, ClassFilter{}, nearby);
+    PlayerId claimant = kNoPlayer;
+    std::int64_t best_distance = INT64_MAX;
+    ObjectId best_id = kNoObject;
+    for (const ObjectId id : nearby) {
+      const auto* unit = world.find(id);
+      if (unit == nullptr || !unit->state.flags.is_unit || unit->state.flags.unspawned ||
+          unit->state.flags.commands_disabled || unit->state.flags.hidden ||
+          unit->state.flags.noselect || unit->state.flags.in_air ||
+          unit->state.owner >= kNeutralWildlife || !is_selectable(world, id)) continue;
+      if (unit->object != nullptr && unit->object->is_a(NativeClass::ship)) continue;
+      const auto dx = std::int64_t{unit->state.position.x} - centre.x;
+      const auto dy = std::int64_t{unit->state.position.y} - centre.y;
+      const auto distance = dx * dx + dy * dy;
+      const auto reach = radius + (settlement.is_village() ? std::max(kApproachMargin, unit->sight)
+                                                           : kApproachMargin);
+      if (distance > static_cast<std::int64_t>(reach) * reach || distance > best_distance ||
+          (distance == best_distance && id >= best_id)) continue;
+      best_distance = distance;
+      best_id = id;
+      claimant = unit->state.owner;
+    }
+    if (claimant != kNoPlayer) give_settlement_to(*this, world, settlement, claimant);
+  }
+}
+
 bool EconomySystem::is_valid_capture_target(const World& world, SettlementId id) const {
   const Settlement* s = store_.find(id);
   if (s == nullptr || !s->can_be_captured) return false;
@@ -888,6 +976,17 @@ std::int32_t garrison_exit(World& world, ObjectId unit, Point toward, GameTime n
   Settlement* s = economy->settlements().for_object(slot->state.holder);
   if (s == nullptr || s->holder.object != slot->state.holder) return 0;
 
+  const auto* building = world.find(s->anchor);
+  const bool catapult = building != nullptr && building->object != nullptr &&
+                        building->object->is_a(NativeClass::catapult);
+  if (throttled && (catapult || s->kind == SettlementKind::teuton_tent) &&
+      s->last_unit_exit_time > 0) {
+    // Tent behaviour sends one defender per 200 ms. Apply the same spacing
+    // at the exit when several queued orders become runnable together.
+    constexpr GameTime kSingleFileExitInterval = 200;
+    const GameTime wait = s->last_unit_exit_time + kSingleFileExitInterval - now;
+    if (wait > 0) return static_cast<std::int32_t>(wait);
+  }
   if (throttled && s->last_unit_exit_time + s->exit_interval > now) {
     return static_cast<std::int32_t>(s->exit_interval - s->last_unit_exit_time + now);
   }
@@ -912,11 +1011,17 @@ std::int32_t garrison_exit(World& world, ObjectId unit, Point toward, GameTime n
     if (chosen != kNoClassPoint) at = chosen;
   }
   (void)world.remove_from_holder(unit, at);
+  const bool departed = economy->garrison_remove(s->id, unit);
+  s->last_unit_exit_time = now;
   if (CombatSystem* combat = combat_system_of(world); combat != nullptr) {
     combat->set_position(unit, at);
+    const WorldObject* anchor = world.find(s->anchor);
+    if (departed && s->holder.count() == 0 && anchor != nullptr && anchor->object != nullptr &&
+        anchor->state.flags.built && anchor->object->is_a(NativeClass::catapult)) {
+      // The crew is already outside, so the collapse cannot kill the last unit.
+      (void)combat->kill(world, anchor->id, now);
+    }
   }
-  (void)economy->garrison_remove(s->id, unit);
-  s->last_unit_exit_time = now;
   return 0;
 }
 
@@ -1354,7 +1459,7 @@ HostOutcome load_cargo(CallContext& ctx) {
 /// outpost, and both fail the town-hall test -- so the branch is reproduced
 /// rather than guarded.
 [[nodiscard]] const Settlement* supply_target(World& world, EconomySystem& economy,
-                                              const Settlement& self) {
+                                              const Settlement& self, bool living_only = false) {
   const GaikaTable& table = world.gaika();
   const GaikaNode* mine = table.find(table.for_settlement(self.object));
   // `edi == 0` at 0x0042c82e: no node, or an area of zero, answers nothing.
@@ -1366,6 +1471,10 @@ HostOutcome load_cargo(CallContext& ctx) {
   for (const Settlement& other : economy.settlements().all()) {
     if (other.owner != self.owner) continue;
     if (!other.is_stronghold()) continue;
+    if (living_only) {
+      const auto* anchor = world.state(other.anchor);
+      if (anchor == nullptr || anchor->health <= 0 || anchor->flags.unspawned) continue;
+    }
     const GaikaNode* theirs = table.find(table.for_settlement(other.object));
     if (theirs == nullptr || theirs->lsa != mine->lsa) continue;
     const Point at = world.resolve_position(other.anchor);
@@ -2128,6 +2237,122 @@ constexpr NamedConstant kEconomyConstants[] = {
 }
 
 }  // namespace
+
+void EconomySystem::route_ai_supplies(World& world, PlayerId player) {
+  const HeroSystem* heroes = hero_system_of(world);
+  const CommandSystem* commands = command_system(world);
+  std::vector<const Settlement*> frontier_forts;
+  for (const Settlement& set : store_.all()) {
+    if (set.owner != player || !set.is_outpost() || set.warehouse.max_food <= 0) continue;
+    const auto* anchor = world.state(set.anchor);
+    if (anchor == nullptr || anchor->health <= 0 || anchor->flags.unspawned) continue;
+    const bool occupied = std::ranges::any_of(set.holder.units, [&](ObjectId unit_id) {
+      const auto* unit = world.find(unit_id);
+      return unit != nullptr && unit->state.health > 0 && unit->state.owner == player &&
+             unit->state.flags.is_unit && (heroes == nullptr || heroes->is_hero(unit_id) ||
+                 std::ranges::any_of(set.holder.units, [&](ObjectId other_id) {
+                   const auto* other = world.find(other_id);
+                   return other != nullptr && other->state.health > 0 && other->state.owner == player &&
+                          heroes->hero_of(other_id) == unit_id;
+                 }));
+    });
+    if (occupied) frontier_forts.push_back(&set);
+  }
+
+  const auto incoming_food = [&](const Settlement& destination) {
+    std::int64_t amount = 0;
+    if (commands == nullptr) return amount;
+    for (const auto& object : world.objects()) {
+      if (object.state.owner != player || object.state.cargo <= 0 ||
+          object.state.cargo_resource != static_cast<std::int32_t>(Resource::food)) continue;
+      const auto* queue = commands->find(object.id);
+      if (queue == nullptr) continue;
+      const bool incoming = std::ranges::any_of(queue->entries, [&](const Command& order) {
+        if (order.verb != "unload") return false;
+        const Settlement* target = store_.for_object(order.object);
+        return target != nullptr && target->id == destination.id;
+      });
+      if (incoming) amount += object.state.cargo;
+    }
+    return amount;
+  };
+  const std::int32_t minimum = std::max(1, rules_.min_res_qty_to_transport);
+  const auto desired_food = [&](const Settlement& fort) {
+    const std::int32_t garrison = static_cast<std::int32_t>(std::ranges::count_if(
+        fort.holder.units, [&](ObjectId unit_id) {
+          const auto* unit = world.find(unit_id);
+          return unit != nullptr && unit->state.health > 0 && unit->state.owner == player;
+        }));
+    return std::min(fort.warehouse.max_food,
+                    std::max(minimum, std::max(100, garrison * 100)));
+  };
+  const auto needs_food = [&](const Settlement& fort) {
+    return static_cast<std::int64_t>(fort.food()) + incoming_food(fort) < desired_food(fort);
+  };
+  const GaikaTable& table = world.gaika();
+  std::vector<std::pair<SettlementId, ObjectId>> assigned_forts;
+  for (const Settlement& source : store_.all()) {
+    const Settlement* destination = store_.find(source.supplied);
+    const GaikaNode* source_node = table.find(table.for_settlement(source.object));
+    const GaikaNode* destination_node = destination == nullptr ? nullptr :
+        table.find(table.for_settlement(destination->object));
+    if (source.owner == player && source.food() > minimum &&
+        (source.is_village() || source.is_outpost()) &&
+        std::ranges::none_of(frontier_forts, [&](const Settlement* fort) { return fort->id == source.id; }) &&
+        destination != nullptr && destination->owner == player && destination->is_outpost() &&
+        std::ranges::find(frontier_forts, destination) != frontier_forts.end() &&
+        source_node != nullptr && destination_node != nullptr && source_node->lsa == destination_node->lsa &&
+        needs_food(*destination) &&
+        std::ranges::none_of(assigned_forts, [&](const auto& assignment) {
+          return assignment.first == destination->id;
+        })) {
+      assigned_forts.emplace_back(destination->id, source.object);
+    }
+  }
+
+  for (auto& source : store_.all()) {
+    if (source.owner != player || (!source.is_village() && !source.is_outpost())) continue;
+    const auto occupied_fort = std::ranges::find_if(frontier_forts, [&](const Settlement* fort) {
+      return fort->id == source.id;
+    });
+    if (occupied_fort != frontier_forts.end()) {
+      source.supplied = kNoSettlement;
+      continue;
+    }
+
+    const Settlement* destination = supply_target(world, *this, source, /*living_only=*/true);
+    if (source.food() > minimum) {
+      const GaikaNode* source_node = table.find(table.for_settlement(source.object));
+      const Point from = world.resolve_position(source.anchor);
+      const Settlement* nearest_fort = nullptr;
+      std::int64_t nearest_distance = std::numeric_limits<std::int64_t>::max();
+      for (const Settlement* fort : frontier_forts) {
+        const GaikaNode* fort_node = table.find(table.for_settlement(fort->object));
+        if (source_node == nullptr || fort_node == nullptr || source_node->lsa != fort_node->lsa) continue;
+        if (!needs_food(*fort)) continue;
+        const auto assigned = std::ranges::find_if(assigned_forts, [&](const auto& assignment) {
+          return assignment.first == fort->id;
+        });
+        if (assigned != assigned_forts.end() && assigned->second != source.object) continue;
+        const Point at = world.resolve_position(fort->anchor);
+        const std::int64_t dx = at.x - from.x;
+        const std::int64_t dy = at.y - from.y;
+        const std::int64_t distance = dx * dx + dy * dy;
+        if (distance >= nearest_distance) continue;
+        nearest_distance = distance;
+        nearest_fort = fort;
+      }
+      if (nearest_fort != nullptr) {
+        std::erase_if(assigned_forts, [&](const auto& assignment) {
+          return assignment.second == source.object;
+        });
+        assigned_forts.emplace_back(nearest_fort->id, source.object);
+        destination = nearest_fort;
+      }
+    }
+    source.supplied = destination == nullptr ? kNoSettlement : destination->id;
+  }
+}
 
 LsaId central_water_lsa(World& world, const Settlement& s) {
   if (s.anchor == kNoObject) return kNoLsa;
@@ -3510,7 +3735,7 @@ HostOutcome ts_get_all_barracks_impl(CallContext& ctx) {
   return type == kTypeQuery || type == kTypeNamedObj;
 }
 
-void give_settlement_to(CallContext& ctx, EconomySystem& economy, World& world, Settlement& s,
+void give_settlement_to(EconomySystem& economy, World& world, Settlement& s,
                         PlayerId owner) {
   // 0x005c4ec1: setting the owner a settlement already has does nothing at
   // all -- not even the wall's reset, which is the way to observe it.
@@ -3524,6 +3749,7 @@ void give_settlement_to(CallContext& ctx, EconomySystem& economy, World& world, 
   // from the old owner's *captured* count and 0x005c4f24 gives it to the new.
   if (MatchSystem* match = match_system_of(world); match != nullptr) {
     const std::int32_t gold = s.warehouse.amount(Resource::gold);
+    if (s.is_stronghold()) match->record_city_transfer(world, s.anchor, s.owner, owner);
     match->record_gold_captured(s.owner, -gold);
     match->record_gold_captured(owner, gold);
   }
@@ -3554,7 +3780,6 @@ void give_settlement_to(CallContext& ctx, EconomySystem& economy, World& world, 
     (void)world.set_owner(building.object, owner);
     if (commands != nullptr) (void)commands->clear_commands(world, building.object);
   }
-  (void)ctx;
 }
 
 /// One object changes hands: `CObject::SetPlayer` (0x005aa0a0), and the
@@ -3600,7 +3825,7 @@ void give_object_to(CallContext& ctx, EconomySystem* economy, World& world, Obje
     // engine -- `units_in_settlement` filters on it -- so without this test
     // `u.SetPlayer(1)` would hand over the town the unit is standing in.
     if (s != nullptr && slot->state.flags.is_building) {
-      give_settlement_to(ctx, *economy, world, *s, owner);
+      give_settlement_to(*economy, world, *s, owner);
       return;
     }
   }
@@ -3691,6 +3916,57 @@ void give_object_to(CallContext& ctx, EconomySystem* economy, World& world, Obje
   return gates;
 }
 
+HostOutcome create_ship_impl(CallContext& ctx) {
+  Settlement* s = receiver(ctx);
+  EconomySystem* economy = host_economy(ctx);
+  World* world = world_of(ctx);
+  if (s == nullptr || economy == nullptr || world == nullptr) return HostOutcome::ok_with(invalid_handle());
+  const auto class_name = ctx.count() == 1 ? std::string_view("ShipL")
+                                           : ctx.arg(1).as_string();
+  if (class_name.empty()) return HostOutcome::ok_with(invalid_handle());
+  const ClassGraph* graph = world->class_graph();
+  if (graph == nullptr) return HostOutcome::ok_with(invalid_handle());
+  const ClassIndex class_index = graph->lookup(class_name);
+  if (class_index == kNoClass) return HostOutcome::ok_with(invalid_handle());
+
+  const ObjectId ship = world->spawn_of_class(class_index);
+  if (ship == kNoObject) return HostOutcome::ok_with(invalid_handle());
+  // The AI manager is held at zero while the owner, the position and the
+  // holder are set (0x005ef240), so the move hooks those run register
+  // nothing: the ship is registered by `ShowBuildAnimation`.
+  HeroSystem::RegisterHold hold(hero_system_of(*world));
+  world->set_owner(ship, s->owner);
+
+  Point berth = s->anchor != kNoObject ? world->resolve_position(s->anchor)
+                                       : world->resolve_position(s->object);
+  if (s->anchor != kNoObject) {
+    MovementSystem* movement = movement_system(*world);
+    std::vector<Point> doors;
+    building_doors(*world, movement == nullptr ? nullptr : &movement->grid(), s->anchor,
+                   kEnterPointType, /*water=*/true, doors);
+    if (!doors.empty()) {
+      // Nearest to `(-1, -1)`: the picker's origin at 0x004db650.
+      Point best = doors.front();
+      std::int64_t best_d2 = -1;
+      for (const Point door : doors) {
+        const std::int64_t dx = static_cast<std::int64_t>(door.x) + 1;
+        const std::int64_t dy = static_cast<std::int64_t>(door.y) + 1;
+        const std::int64_t d2 = dx * dx + dy * dy;
+        if (best_d2 < 0 || d2 < best_d2) {
+          best = door;
+          best_d2 = d2;
+        }
+      }
+      berth = best;
+    }
+  }
+  world->set_position(ship, berth);
+  // 0x005d3e10 with 1, its `onenter` at its end, the manager still held.
+  if (garrison_enter(*world, s->id, ship, /*force=*/true)) enter_settlement(ctx, *s, ship);
+  hold.release();
+  return HostOutcome::ok_with(Value::object(kTypeObj, ship));
+}
+
 constexpr EconomyHostDef kEconomyHosts[] = {
     // `Building::settlement` (432 call sites) is **not** here: the object model
     // owns it, resolves it from `WorldObject::settlement` in constant time, and
@@ -3755,7 +4031,7 @@ constexpr EconomyHostDef kEconomyHosts[] = {
                              ? nullptr
                              : economy->settlements().for_object(receiver.as_object().id);
          if (s == nullptr) return HostOutcome::ok_void();
-         give_settlement_to(ctx, *economy, *world, *s, owner);
+         give_settlement_to(*economy, *world, *s, owner);
          return HostOutcome::ok_void();
        }
 
@@ -4020,15 +4296,10 @@ constexpr EconomyHostDef kEconomyHosts[] = {
     // `Siege`, and subtracts the *new* count from `ol.count`, which is zero
     // and dead code unless the first is frozen.
     //
-    // Two miss paths, and they differ. An invalid settlement prints
-    // "The function 'settlement::getunits' called for an uninitialized or
-    // invalid object." through the sink that is a bare `ret` in retail, then
-    // allocates a **fresh empty list** and hands it back (0x005c3c99-0x005c3cc7)
-    // -- so a miss is an empty roster, never a refusal. An invalid squad
-    // handle has no defined behaviour at all: 0x00443e30 bounds-checks neither
-    // the 12-bit index nor the result, and the caller copy-constructs from
-    // whatever pointer came back. Refused by name here, because a crash is not
-    // a behaviour worth reproducing and silence would be worse.
+    // Invalid settlements return a fresh empty list (0x005c3c99-0x005c3cc7).
+    // The original leaves stale squad access undefined. GS_Capture can resume
+    // after losing its squad, so return an empty snapshot like a disbanded
+    // roster instead of terminating the capture script.
     {CallKind::member, "Units", 0,  // 115 sites
      +[](CallContext& ctx) -> HostOutcome {
        World* world = world_of(ctx);
@@ -4039,7 +4310,10 @@ constexpr EconomyHostDef kEconomyHosts[] = {
          HeroSystem* heroes = hero_system_of(*world);
          const SquadKey key = unpack_squad(ctx.arg(0));
          const Squad* squad = heroes == nullptr ? nullptr : heroes->squads().find(key);
-         if (squad == nullptr) return HostOutcome::failed("Units: receiver names no squad");
+         if (heroes == nullptr) return HostOutcome::failed("Units: no hero system");
+         if (squad == nullptr) {
+           return HostOutcome::ok_with(make_objlist_value(pool.acquire_temporary(ctx.script)));
+         }
          const ObjListId id = pool.acquire_temporary(ctx.script);
          if (std::vector<ObjectId>* out = pool.mutable_items(id)) {
            *out = squad->members;
@@ -4674,6 +4948,16 @@ constexpr EconomyHostDef kEconomyHosts[] = {
        Settlement* s = receiver(ctx);
        if (s == nullptr) return boolean(true);
        if (!garrison_enter(*world, s->id, unit.as_object().id, /*force=*/false)) {
+         // UNIT_ATTACH ignores a full garrison's refusal. At the entrance
+         // GotoEnter succeeds immediately, so let time advance before the
+         // loop rechecks the hero, ownership and capacity. Other callers
+         // (including synchronous scripts) still get an immediate false.
+         if (s->holder.full() && ctx.scheduler != nullptr) {
+           const auto* task = ctx.scheduler->find(ctx.script);
+           if (task && ctx.scheduler->chunk(task->chunk_index).source_name == "data/subai/unit_attach.vs") {
+             return {script::HostStatus::suspend, Value::boolean(false), 100, nullptr};
+           }
+         }
          return boolean(false);
        }
        enter_settlement(ctx, *s, unit.as_object().id);
@@ -4734,55 +5018,8 @@ constexpr EconomyHostDef kEconomyHosts[] = {
     // which the original then dereferences -- a fault rather than a
     // behaviour, answered here with the invalid handle. A door list that
     // comes out empty puts the object at the central building.
-    {CallKind::member, "CreateShip", 1,  // 1 site
-     +[](CallContext& ctx) -> HostOutcome {
-       Settlement* s = receiver(ctx);
-       EconomySystem* economy = host_economy(ctx);
-       World* world = world_of(ctx);
-       if (s == nullptr || economy == nullptr || world == nullptr) return HostOutcome::ok_with(invalid_handle());
-       if (!ctx.arg(1).is_string()) return HostOutcome::ok_with(invalid_handle());
-       const ClassGraph* graph = world->class_graph();
-       if (graph == nullptr) return HostOutcome::ok_with(invalid_handle());
-       const ClassIndex class_index = graph->lookup(ctx.arg(1).as_string());
-       if (class_index == kNoClass) return HostOutcome::ok_with(invalid_handle());
-
-       const ObjectId ship = world->spawn_of_class(class_index);
-       if (ship == kNoObject) return HostOutcome::ok_with(invalid_handle());
-       // The AI manager is held at zero while the owner, the position and the
-       // holder are set (0x005ef240), so the move hooks those run register
-       // nothing: the ship is registered by `ShowBuildAnimation`.
-       HeroSystem::RegisterHold hold(hero_system_of(*world));
-       world->set_owner(ship, s->owner);
-
-       Point berth = s->anchor != kNoObject ? world->resolve_position(s->anchor)
-                                            : world->resolve_position(s->object);
-       if (s->anchor != kNoObject) {
-         MovementSystem* movement = movement_system(*world);
-         std::vector<Point> doors;
-         building_doors(*world, movement == nullptr ? nullptr : &movement->grid(), s->anchor,
-                        kEnterPointType, /*water=*/true, doors);
-         if (!doors.empty()) {
-           // Nearest to `(-1, -1)`: the picker's origin at 0x004db650.
-           Point best = doors.front();
-           std::int64_t best_d2 = -1;
-           for (const Point door : doors) {
-             const std::int64_t dx = static_cast<std::int64_t>(door.x) + 1;
-             const std::int64_t dy = static_cast<std::int64_t>(door.y) + 1;
-             const std::int64_t d2 = dx * dx + dy * dy;
-             if (best_d2 < 0 || d2 < best_d2) {
-               best = door;
-               best_d2 = d2;
-             }
-           }
-           berth = best;
-         }
-       }
-       world->set_position(ship, berth);
-       // 0x005d3e10 with 1, its `onenter` at its end, the manager still held.
-       if (garrison_enter(*world, s->id, ship, /*force=*/true)) enter_settlement(ctx, *s, ship);
-       hold.release();
-       return HostOutcome::ok_with(Value::object(kTypeObj, ship));
-     }},
+    {CallKind::member, "CreateShip", 1, &create_ship_impl},
+    {CallKind::member, "CreateShip", 0, &create_ship_impl},  // II 0x0051f170: ShipL
     // `IsTeutonTent` (0x00420650): the central building's class descriptor
     // (`[[settlement+0x8c]+0x3c]`), and two exact `std::string` comparisons
     // against `"TTent"` -- the class `id` at descriptor `+4`, then the `altid`
@@ -5074,7 +5311,10 @@ constexpr EconomyHostDef kEconomyHosts[] = {
      +[](CallContext& ctx) -> HostOutcome {
        Settlement* s = receiver(ctx);
        if (s == nullptr) return no_settlement(ctx);
-       if (s->is_outpost() && s->owner == kNeutralWildlife) return boolean(false);
+       const EconomySystem* economy = host_economy(ctx);
+       // II 0x006c2870 reads the capture flag directly for the AI.
+       if (!economy->imperivm_ii_capture_rules() && s->is_outpost() &&
+           s->owner == kNeutralWildlife) return boolean(false);
        return boolean(s->can_be_captured);
      }},
     // `AllowCapture(bool)` -- 7 sites, and **it writes the field `CanBeCaptured`
@@ -5422,6 +5662,12 @@ constexpr EconomyHostDef kEconomyHosts[] = {
          return HostOutcome::ok_with(invalid_handle());
        }
        const Settlement* s = economy->settlements().for_object(slot->state.holder);
+       // The holder record can outlive its building (e.g. dismantled siege
+       // engines). Wagon_follow.vs exits on an invalid holder settlement, but
+       // never yields if that settlement keeps returning a dead building.
+       if (s != nullptr && world->find(s->anchor) == nullptr) {
+         return HostOutcome::ok_with(invalid_handle());
+       }
        return HostOutcome::ok_with(s == nullptr ? invalid_handle() : settlement_handle(*s));
      }},
     // `GetConst`/1 is **not** here. It used to be, answering the economy's
@@ -5864,7 +6110,10 @@ ObjectId make_mule(World& world, SettlementId id, Resource kind, std::int32_t am
   if (economy == nullptr || graph == nullptr) return kNoObject;
   Settlement* s = economy->find(id);
   if (s == nullptr) return kNoObject;
-  const ClassIndex cls = graph->lookup(carrier_class(world, *s, boat));
+  ClassIndex cls = graph->lookup(carrier_class(world, *s, boat));
+  // Imperivm II uses Trader for every land caravan. The faction-specific
+  // classes only exist in III.
+  if (cls == kNoClass && !boat) cls = graph->lookup("Trader");
   if (cls == kNoClass) return kNoObject;
 
   // The class's `max_load` first, then whatever the warehouse holds;

@@ -70,6 +70,10 @@
 #include "imperivm/platform/sprite_renderer.hpp"
 #include "imperivm/platform/vfs.hpp"
 
+namespace imperivm::core::sim {
+struct Projectile;
+}
+
 namespace imperivm::platform {
 
 /// A point in the window, in pixels, origin top-left.
@@ -185,6 +189,10 @@ class WorldView {
   /// so a caller can see a load spike for what it is.
   std::size_t prepare(const core::sim::World& world, std::string* error = nullptr);
 
+  void prepare_placement(const core::Entity* entity, core::PlayerId owner);
+  void draw_placement(const core::Entity* entity, core::PlayerId owner,
+                      std::span<const core::sim::Point> positions, const Camera& camera);
+
   /// Places, sorts and queues every visible object. Returns the layers queued.
   ///
   /// Call between `SpriteRenderer::begin` and `SpriteRenderer::render`, after
@@ -218,6 +226,10 @@ class WorldView {
   /// original darkens each sprite by the fog at its own point, 0x00604a40,
   /// and the ground the same way pixel by pixel). Null darkens nothing.
   void set_shade(std::function<std::int32_t(core::sim::Point)> shade) { shade_ = std::move(shade); }
+  void set_object_shade(
+      std::function<std::int32_t(const core::sim::WorldObject&, core::sim::Point)> shade) {
+    object_shade_ = std::move(shade);
+  }
 
   /// Objects the fog hides are neither drawn nor picked: the predicate the
   /// application installs from its `FogView` (0x00605e10 asks the fog
@@ -260,6 +272,11 @@ class WorldView {
     /// Type 0 draws no bar.
     HealthBar bar;
   };
+
+  /// Selection brightness in eighths, shared by staging and drawing.
+  void set_gate_highlight(std::function<int(core::ObjectId)> highlight) {
+    gate_highlight_ = std::move(highlight);
+  }
 
   /// Asked once a frame for every object `draw` places. The ring goes down
   /// after the ground decals and the shadows and before the first sorted
@@ -396,10 +413,13 @@ class WorldView {
                                              std::int32_t image_idx);
   [[nodiscard]] const EntityArt* art_for(const core::Entity* entity);
   [[nodiscard]] PaletteRow palette_for(std::int32_t sheet, core::PlayerId owner,
-                                       bool create);
+                                       bool create, core::VeteranTint tint = core::VeteranTint::none,
+                                       int brightness = 0);
   /// The pose, row and column an object is holding at the drawn time.
   [[nodiscard]] Cursor cursor_for(const core::sim::WorldObject& object,
                                   const EntityArt& art) const;
+  [[nodiscard]] Cursor projectile_cursor(const core::sim::World& world,
+                                          const core::sim::Projectile& shot);
   /// Note the world and work out the game time it is drawn at. `prepare`,
   /// `build` and so `draw` and both picks start here, so all of them stage,
   /// place and test the same instant.
@@ -427,6 +447,8 @@ class WorldView {
 
   core::ZBins zbins_;
   std::vector<core::Rgb888> players_;
+  std::function<int(core::ObjectId)> gate_highlight_;
+  bool imperivm_ii_ = false;
 
   std::deque<Sheet> sheets_;  ///< stable addresses: art layers hold indices
   std::map<std::string, std::int32_t> sheet_by_path_;
@@ -442,6 +464,7 @@ class WorldView {
   /// loads them: nothing in it refers to a decor entity.
   core::EntityLibrary decor_entities_;
   std::function<std::int32_t(core::sim::Point)> shade_;
+  std::function<std::int32_t(const core::sim::WorldObject&, core::sim::Point)> object_shade_;
   /// By kind, 0..255: resolved once, null kept for a kind with no art.
   std::vector<const EntityArt*> decor_art_;
   std::vector<bool> decor_resolved_;

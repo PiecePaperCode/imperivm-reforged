@@ -8,6 +8,7 @@
 #include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/player_host.hpp"
+#include "imperivm/core/sim/reforged_ai.hpp"
 #include "imperivm/core/sim/world.hpp"
 #include "imperivm/core/sim/world_host.hpp"
 
@@ -428,22 +429,22 @@ const UnitRow* UnitCatalog::row(std::int32_t race_index, std::int32_t type) cons
 }
 
 std::string_view UnitCatalog::block(std::int64_t index) const noexcept {
-  constexpr std::int64_t kRaceCount = 8;
+  const auto race_count = static_cast<std::int64_t>(races_.size());
   constexpr std::int64_t kTypes = 6;
-  if (index < 0 || races_.size() != static_cast<std::size_t>(kRaceCount)) return {};
+  if (index < 0 || race_count == 0) return {};
   // Three six-wide tables, then five one-per-race tables.
   for (int column = 0; column < 3; ++column) {
-    if (index < kRaceCount * kTypes) {
+    if (index < race_count * kTypes) {
       const std::vector<UnitRow>& rows = races_[static_cast<std::size_t>(index / kTypes)].rows;
       if (rows.size() != static_cast<std::size_t>(kTypes)) return {};
       const UnitRow& row = rows[static_cast<std::size_t>(index % kTypes)];
       return column == 0 ? std::string_view{row.type}
                          : column == 1 ? std::string_view{row.tech} : std::string_view{row.train_cmd};
     }
-    index -= kRaceCount * kTypes;
+    index -= race_count * kTypes;
   }
   for (int column = 0; column < 5; ++column) {
-    if (index < kRaceCount) {
+    if (index < race_count) {
       const RaceUnits& units = races_[static_cast<std::size_t>(index)];
       switch (column) {
         case 0: return units.arena.type;
@@ -453,7 +454,7 @@ std::string_view UnitCatalog::block(std::int64_t index) const noexcept {
         default: return units.temple.train_cmd;
       }
     }
-    index -= kRaceCount;
+    index -= race_count;
   }
   return {};
 }
@@ -588,7 +589,7 @@ constexpr RawRace kRaces[] = {
 
 }  // namespace
 
-UnitCatalog shipped_unit_catalog() {
+UnitCatalog shipped_unit_catalog(bool imperivm_ii) {
   std::vector<RaceUnits> races;
   races.reserve(sizeof(kRaces) / sizeof(kRaces[0]));
   for (const RawRace& raw : kRaces) {
@@ -599,6 +600,23 @@ UnitCatalog shipped_unit_catalog() {
     units.arena = to_row(raw.arena);
     units.temple = to_row(raw.temple);
     races.push_back(std::move(units));
+  }
+  if (imperivm_ii) {
+    // II's columns start at 0x0077c100, 0x0077c160 and 0x0077c1c0.
+    races.resize(4);
+    RaceUnits& gaul = races[0];
+    gaul.rows[2].tech = "Gaul Axeman";
+    gaul.rows[3].tech = "Gaul Spearman";
+    gaul.rows[5] = to_row({"GWFighter", "Gaul Woman Warrior", "trainGWFighter"});
+    gaul.arena = to_row({"GVikingLord", "Fights", "Hire Viking Lord"});
+    RaceUnits& rome = races[1];
+    rome.name = "Rome";
+    rome.rows[0].train_cmd = "trainRSwordsman";
+    rome.rows[2].tech = "Roman Gladiator";
+    rome.rows[3].train_cmd = "trainRSpearman";
+    rome.rows[4] = to_row({"RScout", "Roman Horseman", "trainRHorseman"});
+    rome.rows[5] = to_row({"RPraetorian", "Roman Pretorian", "trainRPretorian"});
+    rome.arena = to_row({"RLiberatus", "Gladiator Shows", "Hire Liberati"});
   }
   UnitCatalog catalog;
   catalog.set_races(std::move(races));
@@ -749,8 +767,13 @@ void EnvSystem::seed_ai_vars(std::int32_t player, const AiProfile& profile,
     ai_var_names_.reserve(variables.size());
     for (const AiVariable& variable : variables) ai_var_names_.push_back(variable.name);
   }
-  for (std::size_t i = 0; i < variables.size(); ++i) {
-    ai_vars_.set(player, static_cast<std::int32_t>(i), variables[i].value);
+  for (const auto& variable : variables) {
+    auto id = ai_var_id(variable.name);
+    if (id < 0) {
+      id = static_cast<std::int32_t>(ai_var_names_.size());
+      ai_var_names_.push_back(variable.name);
+    }
+    ai_vars_.set(player, id, variable.value);
   }
 }
 
@@ -1168,7 +1191,19 @@ HostOutcome env_read_int(CallContext& ctx, bool root) {
   const EnvTarget target = env_target(ctx, root);
   if (!target.ok) return target.failure;
   if (target.invalid_scope) return integer(0);
-  return integer(env->env().read_int(target.scope, target.key));
+  const auto value = env->env().read_int(target.scope, target.key);
+  if (target.scope.kind == EnvScopeKind::player && target.key == "maxtrainlevel" &&
+      ctx.scheduler != nullptr) {
+    const auto* script = ctx.scheduler->find(ctx.script);
+    auto* world = world_of(ctx);
+    if (script != nullptr && world != nullptr) {
+      const auto* owner = world->state(script->owner.id);
+      if (owner != nullptr && target.scope.id == player_to_script(owner->owner)) {
+        return integer(reforged_sparring_limit(*world, script->owner.id, value));
+      }
+    }
+  }
+  return integer(value);
 }
 
 HostOutcome env_write_int(CallContext& ctx, bool root) {
@@ -1541,7 +1576,8 @@ HostOutcome u_enabled(CallContext& ctx) {
   const std::int64_t type = int_arg(ctx, 0);
   const std::int64_t race = int_arg(ctx, 1);
   if (type < 0 || type > 5) return {};
-  return env.units().block(table + race * 6 + type);
+  const auto width = static_cast<std::int64_t>(env.units().races().size()) * 6;
+  return env.units().block(table * width + race * 6 + type);
 }
 
 HostOutcome u_type(CallContext& ctx) {
@@ -1553,13 +1589,13 @@ HostOutcome u_type(CallContext& ctx) {
 HostOutcome u_tech(CallContext& ctx) {
   EnvSystem* env = host_env(ctx);
   if (env == nullptr) return no_env();
-  return text(unit_column(ctx, *env, 48));
+  return text(unit_column(ctx, *env, 1));
 }
 
 HostOutcome u_train_cmd(CallContext& ctx) {
   EnvSystem* env = host_env(ctx);
   if (env == nullptr) return no_env();
-  return text(unit_column(ctx, *env, 96));
+  return text(unit_column(ctx, *env, 2));
 }
 
 /// `CheckUEnabled(OUT int mask, int idPlayer, int max, int nType, int nRace)`

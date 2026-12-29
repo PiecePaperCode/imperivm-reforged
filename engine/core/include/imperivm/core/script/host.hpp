@@ -159,9 +159,9 @@ class Host {
   /// `point` and `rect` are value types in VS -- `pt.SetLen(15)` mutates `pt`
   /// alone -- but they are opaque handles here, so a host that represents them
   /// by handle must clone on assignment or aliasing will leak between locals.
-  /// Handle types (`Unit`, `ObjList`, `Query`) are references and must not be
-  /// cloned. The base implementation copies the value as-is.
-  virtual Value clone_for_assign(const Value& value);
+  /// Hosts may also copy an assigned collection into the running script's
+  /// pool. Argument binding and host call writebacks still pass handles.
+  virtual Value clone_for_assign(const Value& value, ScriptId script);
 
   /// Truthiness of an object value, for `if (setGIn.IsValid)`-shaped tests.
   virtual Result<bool> truthy(const Value& value);

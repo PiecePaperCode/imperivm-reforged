@@ -415,6 +415,39 @@ constexpr std::string_view kWalkerEntity = R"(<?xml version="1.0"?>
 /// null, and the march returned on its first check -- a hero's warriors have
 /// never formed up. It is the same shape of gap as the four `session.cpp`
 /// already names beside `set_scheduler`.
+TEST(adventure_units_and_spawned_templates_keep_the_authored_facing) {
+  const auto bytes = [](std::string_view text) {
+    return std::span<const std::byte>{reinterpret_cast<const std::byte*>(text.data()),
+                                      text.size()};
+  };
+  ClassGraph graph;
+  graph.add(bytes("<class id=\"Unit\" cpp_class=\"CVXUnit\" parent=\"\"/>"), "unit.sc.xml");
+  graph.link();
+  script::HostRegistry registry;
+  SessionInputs inputs;
+  inputs.classes = &graph;
+  inputs.map_objects = bytes(R"(<mapobject>
+    <scriptobj class="Unit" num="0" x="120" y="120" dir.x="-30" dir.y="0"/>
+    <scriptobj class="Unit" num="1" x="140" y="120" flags="0x08000000" dir.x="0" dir.y="-60"/>
+    <group name="placed" type="0"><obj num="0"/></group>
+    <group name="source" type="0"><obj num="1"/></group>
+  </mapobject>)");
+  auto session = GameSession::create(registry, inputs, 1);
+  REQUIRE(session.ok());
+  auto& world = session.value()->world();
+  auto* movement = movement_system(world);
+  REQUIRE(movement != nullptr);
+  const auto& names = world.named_objects();
+  const ObjectId placed = names.object(names.find("placed"));
+  const ObjectId source = names.object(names.find("source"));
+  REQUIRE(movement->find(placed) != nullptr);
+  CHECK(movement->find(placed)->facing == (Point{-30, 0}));
+  const ObjectId spawned = world.spawn_from_template(source);
+  REQUIRE(spawned != kNoObject);
+  REQUIRE(movement->find(spawned) != nullptr);
+  CHECK(movement->find(spawned)->facing == (Point{0, -60}));
+}
+
 TEST(a_session_loads_the_formation_table_from_its_inputs) {
   const auto bytes = [](std::string_view text) {
     return std::span<const std::byte>{reinterpret_cast<const std::byte*>(text.data()),
@@ -1334,6 +1367,47 @@ TEST(a_sample_turns_the_offsets_into_the_formations_direction) {
   CHECK(formation_turn(centre, Point{-1, -1}, Point{0, -10}) == (Point{993, 993}));
 }
 
+TEST(a_marching_formation_waits_for_a_delayed_hero) {
+  ClassGraph graph = layout_graph();
+  World world;
+  world.set_class_graph(&graph);
+  MovementSystem movement;
+  movement.set_class_graph(&graph);
+  movement.set_grid(open_field(256));
+  auto table = FormationTable::parse(as_bytes(kBlockXml));
+  REQUIRE(table.ok());
+  movement.set_formations(std::move(*table));
+  attach(world, movement);
+
+  const ObjectId hero = world.spawn(NativeClass::hero, nullptr, graph.find("Leader"));
+  const ObjectId soldier = world.spawn(NativeClass::unit, nullptr, graph.find("Unit"));
+  const Point start{600, 600};
+  const Point goal{3200, 600};
+  REQUIRE(world.set_position(hero, start));
+  REQUIRE(world.set_position(soldier, Point{680, 600}));
+  movement.state(hero).speed = 100;
+  movement.state(soldier).speed = 140;
+  formation_add(movement.formation_of(hero), soldier);
+  REQUIRE(movement.formation_set_dest(world, hero, goal, 0, 0, false));
+  REQUIRE(movement.formation_next_sample(world, hero));
+  REQUIRE(movement.formation_next_sample(world, hero));
+  const Formation* formation = movement.formation(hero);
+  REQUIRE(formation != nullptr);
+  const FormationSlot* station = formation->slot_of(soldier);
+  REQUIRE(station != nullptr);
+  REQUIRE(world.set_position(soldier, station->sample));
+  movement.aim_at_formation(world, soldier, hero, false);
+
+  const auto samples = formation->samples;
+  (void)movement.peek_step(world, soldier, world.time());
+  CHECK(formation->samples == samples);
+  CHECK(formation->going_on);
+
+  REQUIRE(world.set_position(hero, formation->centre));
+  (void)movement.peek_step(world, soldier, world.time());
+  CHECK(formation->samples > samples);
+}
+
 /// The claim on the stations (0x005f3fe0; docs/formats/formation.md, "The
 /// claim on the stations"). A 64-cell square of open ground, the centre at
 /// (520, 520) -- cell (32, 32) -- and the 1,024 floor: 64 cells either side.
@@ -2207,6 +2281,37 @@ TEST(a_goto_walks_in_mode_three_and_an_arrival_waits_out_the_animation) {
   const HostOutcome at_once = invoke(registry, CallKind::member, "Goto", 5, still);
   CHECK(at_once.status == HostStatus::ok);
   CHECK(at_once.value.as_integer() == 1);
+}
+
+TEST(a_goto_enter_keeps_the_animation_end_due_when_the_script_retries) {
+  const auto entity = imperivm::core::Entity::parse(looker_bytes());
+  REQUIRE(entity.ok());
+  HostRegistry registry;
+  register_movement_host(registry);
+  (void)register_command_host(registry);
+  World world;
+  MovementSystem movement;
+  movement.set_grid(open_field(64));
+  attach(world, movement);
+  const Point start{100, 100};
+  const Point entrance{500, 100};
+  const ObjectId unit = world.spawn(NativeClass::unit, &entity.value());
+  (void)world.set_health(unit, 100);
+  REQUIRE(world.set_position(unit, start));
+  movement.state(unit).speed = 100;
+
+  REQUIRE(world.start_animation(unit, 19, world.time()) == 300);
+  world.set_timers_swept(true);
+  world.fire_anim_timers(299);
+  world.advance(300);
+  REQUIRE(world.find(unit)->clock.timer_at == world.time());
+
+  HostCall enter(world, {Value::object(kTypeObj, unit), pack_point(entrance), Value::integer(0),
+                         Value::integer(1000), Value::boolean(true), Value::integer(5000)});
+  CHECK(invoke(registry, CallKind::member, "GotoEnter", 5, enter).status == HostStatus::retry);
+  CHECK(world.find(unit)->clock.timer_at == world.time());
+  world.fire_anim_timers(world.time());
+  CHECK(world.resolve_position(unit) != start);
 }
 
 /// **A `Goto` is woken at the step that arrives** (bit 0x10000 of

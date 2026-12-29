@@ -86,6 +86,48 @@ def field(output: str, key: str) -> str:
     return match.group(1).strip()
 
 
+@pytest.mark.parametrize(("destination", "placed", "clicked", "settlement", "kind", "old_owner"), [
+    ("11930,3602", "12600,3602", None, 13, 3, 15),  # Move past the neutral outpost.
+    ("13719,4510", "13999,4510", "492", 0, 2, 0),  # Capture an enemy village.
+    ("13572,4033", "13572,3820", "488", 0, 2, 0),  # Order capture via a house in that village.
+])
+def test_imperivm_ii_neutral_arrival_and_enemy_capture(
+        imrun, game_dir, destination, placed, clicked, settlement, kind, old_owner):
+    scenario = game_dir / "Scenarios" / "Trial of heroes.BFHP"
+    if not scenario.is_file():
+        pytest.skip(f"{scenario.name} is not in this installation")
+    env = {**os.environ, "IMRUN_CAPTURES": "1", "IMRUN_GOTO": f"10:173:{destination}",
+           "IMRUN_PLACE": placed}
+    if clicked is not None:
+        env["IMRUN_CLICK"] = clicked
+    else:
+        env.pop("IMRUN_CLICK", None)
+    result = subprocess.run(
+        [str(imrun), str(game_dir), str(scenario), "350", "100", "--human", "7"],
+        capture_output=True, text=True, timeout=60, env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert re.search(
+        rf"^\s+capture turn \d+: #{settlement} kind {kind} p{old_owner} -> p7$",
+        result.stdout, re.M,
+    ), result.stdout
+
+
+@pytest.mark.parametrize("scenario", ["Arena of Sorrow", "Golden land"])
+def test_imperivm_ii_ai_recruits_and_routes_villages(imrun, game_dir, scenario):
+    path = game_dir / "Scenarios" / f"{scenario}.BFHP"
+    if not path.is_file():
+        pytest.skip(f"{path.name} is not in this installation")
+    result = subprocess.run(
+        [str(imrun), str(game_dir), str(path), "1250", "100", "--human", "0"],
+        capture_output=True, text=True, timeout=90,
+        env={**os.environ, "IMRUN_TRACE": "ES_Village", "IMRUN_TRACE_LIMIT": "250"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert re.search(r"report p[1-3]: units [1-9]\d* produced", result.stdout), result.stdout
+    assert re.search(r"ES_Village.vs:\d+ StartSupplyFood\(\d+, \d+\) -> void", result.stdout), result.stdout
+
+
 def conquest_path(game_dir: Path) -> Path:
     path = game_dir / "Conquests" / "mediterranean.BFHP"
     if not path.is_file():

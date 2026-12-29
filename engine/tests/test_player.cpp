@@ -18,6 +18,7 @@
 
 #include "imperivm/core/script/host.hpp"
 #include "imperivm/core/sim/combat.hpp"
+#include "imperivm/core/sim/env.hpp"
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/host_context.hpp"
 #include "imperivm/core/sim/player.hpp"
@@ -634,6 +635,19 @@ struct RaceBench {
     return script::Value::object(script::ObjectRef{kTypeObj, id});
   }
 };
+
+TEST(imperivm_ii_scripts_use_rome_for_the_recruitment_key) {
+  RaceBench bench;
+  EnvSystem env;
+  const auto constants = imperivm::core::IniDocument::parse(
+      bytes_of("[GamePlay]\nIndependentVillagePop=40\n"));
+  REQUIRE(constants.ok());
+  CHECK(env.load_constants(constants.value()) == 1);
+  REQUIRE(bench.world.add_system(&env));
+  CHECK(bench.text(kFree, "GetRaceStr", {script::Value::integer(1)}) == "Rome");
+  CHECK(bench.text(kFree, "GetRaceStr", {script::Value::integer(2)}) == "Carthage");
+  CHECK(bench.text(kFree, "GetRaceStrPref", {script::Value::integer(1)}) == "R");
+}
 
 TEST(the_race_strings_are_one_table_read_three_ways) {
   RaceBench b;

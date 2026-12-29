@@ -195,8 +195,7 @@ void GridSearch::reset(std::int32_t width, std::int32_t height) {
     width_ = width;
     height_ = height;
     const std::size_t cells = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    g_.assign(cells, kUnreached);
-    h_.assign(cells, 0);
+    costs_.assign(cells, Cost{kUnreached, 0});
     parent_.assign(cells, kNoNode);
     gen_.assign(cells, 0);
     generation_ = 0;
@@ -212,8 +211,8 @@ void GridSearch::reset(std::int32_t width, std::int32_t height) {
 void GridSearch::touch(std::uint32_t n) noexcept {
   if (gen_[n] == generation_) return;
   gen_[n] = generation_;
-  g_[n] = kUnreached;
-  h_[n] = 0;
+  costs_[n].g = kUnreached;
+  costs_[n].h = 0;
   parent_[n] = kNoNode;
 }
 
@@ -275,7 +274,7 @@ bool GridSearch::straight_line(const CellView& view, const PathRequest& request,
 
 std::uint32_t GridSearch::astar(const CellView& view, Cell start, Point heading,
                                 const GoalCells& goals, bool& found, Point& goal_point,
-                                std::uint32_t& popped) {
+                                std::uint32_t& popped, std::uint32_t budget) {
   const std::int32_t gx = cell_of(heading.x);
   const std::int32_t gy = cell_of(heading.y);
   const auto index_of = [this](std::int32_t x, std::int32_t y) {
@@ -284,13 +283,13 @@ std::uint32_t GridSearch::astar(const CellView& view, Cell start, Point heading,
   };
   const std::uint32_t first = index_of(start.x, start.y);
   touch(first);
-  g_[first] = 0;
-  h_[first] = estimate(start.x - gx, start.y - gy);
+  costs_[first].g = 0;
+  costs_[first].h = estimate(start.x - gx, start.y - gy);
   parent_[first] = kNoNode;
   push(first);
   std::uint32_t best = first;
-  std::uint32_t best_h = h_[first];
-  std::uint32_t budget = kBudget;
+  std::uint32_t best_h = costs_[first].h;
+
   found = false;
   popped = 0;
   // The four neighbours in the order the original tries them: below, left,
@@ -313,7 +312,7 @@ std::uint32_t GridSearch::astar(const CellView& view, Cell start, Point heading,
     // (0x0041b140 would stop here when no goal point was ever registered;
     // the goal points' strike-off, 0x0040a310, sets that count to one before
     // any search, so it never does.)
-    const std::uint32_t step = g_[current] + kStepCost;
+    const std::uint32_t step = costs_[current].g + kStepCost;
     for (int i = 0; i < 4; ++i) {
       const std::int32_t nx = cx + kDx[i];
       const std::int32_t ny = cy + kDy[i];
@@ -322,29 +321,29 @@ std::uint32_t GridSearch::astar(const CellView& view, Cell start, Point heading,
       touch(n);
       // A cheaper parent wins; of two equal ones, the later wins on a cell
       // whose coordinates sum to an odd number and the earlier on an even one.
-      if (step > g_[n]) continue;
-      if (step == g_[n] && ((nx ^ ny) & 1) == 0) continue;
+      if (step > costs_[n].g) continue;
+      if (step == costs_[n].g && ((nx ^ ny) & 1) == 0) continue;
       // Waiting in the heap is an estimate neither 0 nor the closed mark: a
       // node at the heading's own cell (estimate 0) or an expanded one is put
       // in again.
-      const bool waiting = h_[n] != 0 && h_[n] != kClosed;
-      g_[n] = step;
+      const bool waiting = costs_[n].h != 0 && costs_[n].h != kClosed;
+      costs_[n].g = step;
       parent_[n] = current;
       if (!waiting) {
-        h_[n] = estimate(nx - gx, ny - gy);
+        costs_[n].h = estimate(nx - gx, ny - gy);
         push(n);
       }
     }
-    if (h_[current] < best_h) {
+    if (costs_[current].h < best_h) {
       best = current;
-      best_h = h_[current];
+      best_h = costs_[current].h;
     }
-    h_[current] = kClosed;
+    costs_[current].h = kClosed;
   }
 }
 
 Path GridSearch::run(CellView view, const PathRequest& request, const GoalCells& goals,
-                     bool both_ways) {
+                     bool both_ways, std::uint32_t budget) {
   Path out;
   const ObstructionGrid& grid = *view.grid;
   if (grid.empty()) return out;
@@ -363,7 +362,7 @@ Path GridSearch::run(CellView view, const PathRequest& request, const GoalCells&
   bool found = false;
   Point goal_point{};
   std::uint32_t popped = 0;
-  std::uint32_t node = astar(view, start, request.goal, goals, found, goal_point, popped);
+  std::uint32_t node = astar(view, start, request.goal, goals, found, goal_point, popped, budget);
   out.expanded = popped;
   total_expanded_ += popped;
 

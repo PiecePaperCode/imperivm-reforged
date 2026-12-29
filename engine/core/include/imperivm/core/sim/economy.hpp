@@ -256,6 +256,9 @@ class EconomySystem final : public System {
 
   [[nodiscard]] const EconomyRules& rules() const noexcept { return rules_; }
   void set_rules(const EconomyRules& rules) noexcept { rules_ = rules; }
+  void enable_imperivm_ii_capture_rules() noexcept { imperivm_ii_capture_rules_ = true; }
+  [[nodiscard]] bool imperivm_ii_capture_rules() const noexcept { return imperivm_ii_capture_rules_; }
+  void enable_legacy_repair() noexcept { legacy_repair_ = true; }
   // -- settlements -------------------------------------------------------
 
   [[nodiscard]] SettlementStore& settlements() noexcept { return store_; }
@@ -353,6 +356,9 @@ class EconomySystem final : public System {
   /// `StopSupply` with `kNoSettlement`. Any id is stored as given, the
   /// settlement's own included (0x005ef380 tests nothing).
   bool set_supplied(SettlementId id, SettlementId target);
+
+  /// Route village and outpost surpluses to friendly strongholds on the same landmass.
+  void route_ai_supplies(World& world, PlayerId player);
 
   // -- capture and loyalty ----------------------------------------------
 
@@ -563,6 +569,7 @@ class EconomySystem final : public System {
   /// The row for `wagon`, made in its constructed state if there is none.
   WagonLoyalty& wagon_loyalty_row(ObjectId wagon);
   void tick_outpost_trade(World& world, Settlement& s);
+  void claim_unoccupied_settlements(World& world);
 
   EconomyRules rules_{};
   SettlementStore store_;
@@ -570,6 +577,8 @@ class EconomySystem final : public System {
   std::vector<WagonLoyalty> wagon_loyalty_;
   std::vector<Statistics> stats_;
   bool started_ = false;
+  bool imperivm_ii_capture_rules_ = false;
+  bool legacy_repair_ = false;
 };
 
 /// Derive the `capture/attack/gold/food` quad's last two fields from the

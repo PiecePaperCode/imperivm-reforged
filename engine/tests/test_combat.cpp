@@ -84,6 +84,26 @@ CombatSystem make_system() {
   return combat;
 }
 
+TEST(combat_lookup_survives_insert_replace_erase_and_sparse_ids) {
+  CombatSystem combat = make_system();
+  combat.add(unit(65536, kHastatus, 0, 200));
+  combat.add(unit(65535, kHastatus, 0, 120));
+  combat.add(unit(2, kHastatus, 1, 90));
+  combat.add(unit(1, kSwordsman, 0, 85));
+  combat.add(unit(2, kHastatus, 1, 80));
+  REQUIRE(combat.find(2) != nullptr);
+  CHECK(combat.find(2)->health == 80);
+  CHECK(combat.remove(2));
+  CHECK(combat.find(2) == nullptr);
+  CHECK(combat.find(3) == nullptr);
+  REQUIRE(combat.find(65535) != nullptr);
+  CHECK(combat.find(65535)->health == 120);
+  REQUIRE(combat.find(65536) != nullptr);
+  CHECK(combat.find(65536)->health == 200);
+  CHECK(combat.remove(65536));
+  CHECK(combat.find(65536) == nullptr);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -134,6 +154,154 @@ TEST(damage_subtracts_armour) {
   CHECK(out.defender_health == -10);
   CHECK(out.attacker_health == 0);
   CHECK(out.on_defender.count == 0);
+}
+
+TEST(imperivm_ii_attack_range_uses_the_matching_defense_and_level) {
+  BlowSide swordsman = side(11, 2, 250);
+  swordsman.attack_range = {6, 16};
+  swordsman.pierce_armour = 12;
+  BlowSide archer = side(10, 2);
+  archer.attack_range = {4, 16};
+  archer.damage_type = DamageType::pierce;
+  archer.shoots = true;
+
+  CHECK(calc(swordsman, archer).damage() == 15);
+  CHECK(calc(archer, swordsman).damage() == 8);
+  archer.legacy_skill_bonus = 5;
+  CHECK(calc(archer, swordsman).damage() == 11);
+  archer.legacy_skill_bonus = 0;
+  archer.level = 13;
+  CHECK(calc(archer, swordsman).damage() == 16);
+  CHECK(calc(swordsman, archer).damage() == 9);
+  archer.level = 50;
+  CHECK(calc(swordsman, archer).damage() == 6);
+}
+
+TEST(imperivm_ii_tower_arrows_use_attack_range_damage) {
+  BlowSide tower = side(40, 0);
+  tower.unit = false;
+  tower.attack_range = {12, 40};
+  tower.damage_type = DamageType::pierce;
+  BlowSide defender = side(0, 0);
+  defender.pierce_armour = 0;
+  Rng rng(1);
+  const Rng before = rng;
+
+  CHECK(calc(tower, defender, rng).damage() == 40);
+  CHECK(draws_taken(before, rng) == 0);
+}
+
+TEST(imperivm_ii_tower_arrows_use_pierce_armour_and_defender_level) {
+  BlowSide tower = side(40, 0);
+  tower.unit = false;
+  tower.attack_range = {12, 40};
+  tower.damage_type = DamageType::pierce;
+  BlowSide defender = side(0, 99);
+  defender.level = 5;
+  defender.pierce_armour = 2;
+
+  CHECK(calc(tower, defender).damage() == 31);
+}
+
+TEST(imperivm_ii_tower_arrows_clamp_damage_to_the_class_minimum) {
+  BlowSide tower = side(40, 0);
+  tower.unit = false;
+  tower.attack_range = {12, 40};
+  tower.damage_type = DamageType::pierce;
+  BlowSide defender = side(0, 0);
+  defender.level = 25;
+  defender.pierce_armour = 5;
+
+  CHECK(calc(tower, defender).damage() == 12);
+}
+
+TEST(imperivm_ii_tower_arrows_apply_the_counter_percentage) {
+  BlowSide tower = side(40, 0);
+  tower.unit = false;
+  tower.attack_range = {12, 40};
+  tower.damage_type = DamageType::pierce;
+  BlowSide defender = side(0, 0);
+
+  CHECK(calc(tower, defender, BlowRules{0, false, 0, 150}).damage() == 60);
+}
+
+/// The Roman tower's fire arrow at a gate: neither side is a unit, so the
+/// level step is full and the blow is `maxattack` times the counter percent
+/// (0x004ff8f0) -- not the class's `damage`, the 12-40 midpoint of 26.
+TEST(imperivm_ii_tower_arrows_at_a_building_deal_the_maximum) {
+  BlowSide tower = side(26, 0);
+  tower.unit = false;
+  tower.attack_range = {12, 40};
+  tower.damage_type = DamageType::pierce;
+  BlowSide gate = side(0, 0, 5000);
+  gate.unit = false;
+  gate.level = 25;  // read for a unit only
+  gate.pierce_armour = 5;
+  Rng rng(1);
+  const Rng before = rng;
+  BlowOutcome out = calc(tower, gate, rng);
+  CHECK(out.path == BlowPath::not_a_unit);
+  CHECK(out.damage() == 40);
+  CHECK(draws_taken(before, rng) == 0);
+  CHECK(calc(tower, gate, BlowRules{0, false, 0, 150}).damage() == 60);
+  // Lowered to what the building has left.
+  gate.health = 7;
+  CHECK(calc(tower, gate).damage() == 7);
+}
+
+TEST(imperivm_iii_towers_without_attack_range_keep_the_existing_blow_path) {
+  BlowSide tower = side(40, 0);
+  tower.unit = false;
+  tower.attack_range.reset();
+  BlowSide defender = side(0, 0);
+  Rng rng(1);
+  const Rng before = rng;
+
+  CHECK(calc(tower, defender, rng).path == BlowPath::struck);
+  CHECK(draws_taken(before, rng) == 1);
+}
+
+TEST(imperivm_ii_cavalry_charges_without_stamina_and_full_armor_applies_afterward) {
+  BlowSide horseman = side(15, 12);
+  horseman.attack_range = {8, 22};
+  horseman.legacy_charge = true;
+  BlowSide defender = side(0, 10, 380);
+  defender.legacy_full_armor = true;
+  CHECK(calc(horseman, defender).damage() == 112);
+  horseman.last_attack_time = 100;
+  CHECK(calc(horseman, defender, BlowRules{0, false, 8100}).damage() == 7);
+  CHECK(calc(horseman, defender, BlowRules{0, false, 8101}).damage() == 112);
+}
+
+TEST(imperivm_ii_numidian_and_iberian_cavalry_opening_hits_match_the_retail_stats) {
+  BlowSide numidian = side(25, 8, 420);
+  numidian.attack_range = {10, 40};
+  numidian.damage_type = DamageType::pierce;
+  numidian.pierce_armour = 2;
+  BlowSide iberian = side(20, 2, 200);
+  iberian.attack_range = {10, 30};
+  iberian.pierce_armour = 2;
+  iberian.legacy_charge = true;
+  CHECK(calc(numidian, iberian).damage() == 37);
+  CHECK(calc(iberian, numidian).damage() == 176);
+  iberian.last_attack_time = 100;
+  CHECK(calc(iberian, numidian, BlowRules{0, false, 1000}).damage() == 22);
+}
+
+TEST(imperivm_ii_penetrating_and_spread_damage_modify_the_base_hit) {
+  BlowSide attacker = side(20, 0);
+  attacker.attack_range = {10, 30};
+  attacker.damage_type = DamageType::pierce;
+  BlowSide defender = side(0, 0);
+  defender.pierce_armour = 12;
+  CHECK(calc(attacker, defender).damage() == 18);
+  attacker.legacy_spread_damage = true;
+  CHECK(calc(attacker, defender).damage() == 18);
+  defender.health = 100;
+  CHECK(calc(attacker, defender).damage() == 11);
+  attacker.legacy_spread_damage = false;
+  attacker.legacy_penetrating = true;
+  CHECK(calc(attacker, defender).damage() == 30);
 }
 
 /// **A sheltered victim takes half, after the floor.** C34 halves after
@@ -1490,6 +1658,8 @@ TEST(a_fight_runs_to_a_death_and_the_body_is_removed) {
   const Combatant* winner = combat.find(1);
   CHECK(winner != nullptr);
   if (winner != nullptr) {
+    CHECK(winner->last_strike_time > 0);
+    CHECK(winner->last_strike_time == winner->last_attack_time);
     CHECK(winner->health == 200 - 19 * 3);    // it took 19 hits back
     CHECK(winner->target == sim::kNoObject);  // the target handle is dropped
     CHECK(winner->attacks == 0);              // and the counter with it
@@ -1752,6 +1922,32 @@ TEST(a_training_blow_scales_by_the_stored_levels_alone) {
   // The bloodlust, which lifts armour off a blow, is not read either.
   combat.set_bloodlust(true);
   CHECK(next_blow(world, combat, p.a, p.b) == 11);
+}
+
+TEST(imperivm_ii_sparring_awards_experience_when_hits_cross_health_thresholds) {
+  World world;
+  HeroSystem heroes;
+  CombatSystem combat = branch_system();
+  CombatProfile attacker = melee(11, 12, 200);
+  attacker.attack_range = {6, 16};
+  combat.set_profile(kHastatus, attacker);
+  REQUIRE(world.add_system(&combat));
+  REQUIRE(world.add_system(&heroes));
+  const Pair p = place_pair(world, combat, kHastatus, NativeClass::unit, kSwordsman, 0, 200);
+  REQUIRE(heroes.unit(p.a) != nullptr);
+  world.mutable_state(p.a)->flags.training = true;
+  world.mutable_state(p.b)->flags.training = true;
+
+  CHECK(next_blow(world, combat, p.a, p.b) == 13);
+  CHECK(heroes.experience(p.a) == 1);  // 5 * 200/200 - 5 * 187/200
+  CHECK(next_blow(world, combat, p.a, p.b) > 0);
+  CHECK(heroes.experience(p.a) == 1);  // both totals round down to 4
+
+  const auto excess = combat.health(p.b) - 23;
+  CHECK(combat.apply_damage(world, p.b, excess, kNoObject) == excess);
+  CHECK(next_blow(world, combat, p.a, p.b) == 3);
+  CHECK(combat.health(p.b) == 20);
+  CHECK(heroes.experience(p.a) == 1);
 }
 
 /// **The striker's `L` and the defender's hero bit come off the world**: an

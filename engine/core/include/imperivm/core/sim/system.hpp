@@ -461,6 +461,7 @@ struct ObjectFlags {
   /// be a training blow between non-enemies (0x0051163f). No setter is
   /// registered and no other store of the bit exists. **Hashed and saved.**
   bool strikes_anyone = false;
+  bool blind = false;
 };
 
 /// The common header every simulated object carries.

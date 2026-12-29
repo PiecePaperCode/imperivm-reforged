@@ -100,6 +100,12 @@ class TranslationTable {
   [[nodiscard]] std::string_view translate_in_context(std::string_view text,
                                                       std::string_view context) const;
 
+  /// Try a second, legacy context after the modern interface context and before
+  /// falling back to the plain-text key.
+  [[nodiscard]] std::string_view translate_in_context(std::string_view text,
+                                                      std::string_view context,
+                                                      std::string_view fallback_context) const;
+
   /// Add `other`'s entries whose keys this table does not have. A container
   /// ships its own tables under `Local/<language>/` -- `adventure.loc.xml`
   /// with its name, its description and its territories', `Maps/<n>/notes.xml`

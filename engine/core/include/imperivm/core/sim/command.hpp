@@ -185,6 +185,13 @@ enum class CommandSourceKind : std::uint8_t {
   excluded = 2,
 };
 
+/// How a command row's `mod=` attribute is exposed to the player's controls.
+enum class CommandModifierMode : std::uint8_t {
+  without = 0,
+  with = 1,
+  either = 2,
+};
+
 /// One `<src obj>` or `<nsrc obj>` of a row, as the loader keeps it.
 struct CommandSource {
   std::string obj;
@@ -239,6 +246,8 @@ struct CommandDef {
   /// `execdelay=`, in game-time milliseconds. What `.cmddelay` reports.
   std::int32_t exec_delay = 0;
   std::int32_t priority = 0;
+  /// `mod=`: `no` and `yes` select modifier modes; any other value is always.
+  CommandModifierMode modifier_mode = CommandModifierMode::either;
   /// The loader's three other yes/no flags, each read as **anything but `no`**
   /// (0x004f3f80..0x004f405a compare the attribute with `"no"` through
   /// 0x00649c60, and an absent attribute is `"no"`), which is why `immediate`
@@ -335,6 +344,11 @@ struct CommandDef {
 
   [[nodiscard]] bool needs_target() const noexcept { return !targets.empty(); }
 };
+
+/// Whether a command may be exposed or issued as a direct player action.
+/// Imperivm II hides its modifier-only small resource-transfer choices while
+/// retaining the rows for script-driven commands.
+[[nodiscard]] bool command_available_to_user(World& world, const CommandDef& def) noexcept;
 
 /// `DATA\COMMANDS\*.XML`, merged: every row, in load order.
 ///
@@ -528,6 +542,10 @@ struct CommandQueue {
   /// on it without disagreeing about the game.
   GameTime progress_start = 0;
   GameTime progress_end = 0;
+
+  // Transient within a command pass. Never persisted across turns.
+  std::int64_t completion_time = 0;
+  unsigned instant_completions = 0;
 
   [[nodiscard]] bool empty() const noexcept { return entries.empty(); }
   [[nodiscard]] std::size_t size() const noexcept { return entries.size(); }

@@ -235,7 +235,7 @@ TEST(feedback_takes_no_entry_point_from_another_domain) {
 
   script::HostRegistry mine;
   CHECK(register_feedback_host(mine) == feedback_host_entry_count());
-  CHECK(feedback_host_entry_count() == 28);
+  CHECK(feedback_host_entry_count() == 33);
 }
 
 /// The three presentation entry points that are correct as no-ops.
@@ -272,6 +272,15 @@ TEST(feedback_the_presentation_no_ops_run_and_move_no_state) {
     for (i = 0; i < 17; i += 1)
       UserNotification("unit attacked", "", GetNamedObj("NO_Subject").pos, i);
   )", "notify_all.vs"));
+  CHECK(stage.view.notifications.empty());
+  stage.context.local_player = 0;
+  CHECK(stage.run(R"(
+    UserNotification("building attacked", "", Point(640, 480), 2);
+    UserNotification("location message", "", Point(320, 240), 1);
+  )", "notify_local.vs"));
+  REQUIRE(stage.view.notifications.size() == 1);
+  CHECK(stage.view.notifications.front().key == "location message");
+  CHECK(stage.view.notifications.front().position.x == 320);
   CHECK(stage.world.state_hash() == before);
 }
 
@@ -756,6 +765,27 @@ TEST(feedback_set_fog_is_a_switch_of_its_own) {
       "SetFog(true);\n",
       "restore.vs"));
   CHECK(stage.view.fog);
+  CHECK(stage.run("//void\nToggleFog();\n", "toggle.vs"));
+  CHECK(!stage.view.fog);
+  CHECK(stage.run("//void\nToggleFog();\n", "toggle_back.vs"));
+  CHECK(stage.view.fog);
+}
+
+TEST(feedback_an_adventure_wait_resumes_only_after_reactivation) {
+  Stage stage;
+  const auto entry = stage.registry.find(script::CallKind::free_function, "WaitForMapChange", 0);
+  REQUIRE(entry != script::kUnresolvedHost);
+  const auto call = stage.registry.entry(entry).fn;
+  REQUIRE(call != nullptr);
+  std::int32_t generation = -1;
+  script::CallContext ctx;
+  ctx.user = &stage.context;
+  ctx.scratch = &generation;
+  CHECK(call(ctx).status == script::HostStatus::retry);
+  ctx.first_call = false;
+  CHECK(call(ctx).status == script::HostStatus::retry);
+  ++stage.view.map_activation;
+  CHECK(call(ctx).status == script::HostStatus::ok);
 }
 
 /// The zoom map: `HideZoomMap` closes it, `ShowZoomMap` opens it **and stamps

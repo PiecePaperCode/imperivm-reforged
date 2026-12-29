@@ -2481,6 +2481,45 @@ TEST(get_strat_masks_to_sixteen_bits_and_runs_for_any_seat) {
             .value.as_integer() == 30);
 }
 
+TEST(settlement_ai_flags_change_only_the_named_node_for_the_requested_player) {
+  Fixture f;
+  const SettlementId syracuse_id = f.make_settlement(3);
+  const SettlementId messina_id = f.make_settlement(1);
+  auto* syracuse = f.economy.settlements().find(syracuse_id);
+  auto* messina = f.economy.settlements().find(messina_id);
+  REQUIRE(syracuse != nullptr);
+  REQUIRE(messina != nullptr);
+  syracuse->name = "Siracusa";
+  messina->name = "Messina";
+  imperivm::test::stand_in_nodes(f.world, f.economy.settlements());
+  const auto syracuse_node = f.world.gaika().for_settlement(syracuse->object);
+  const auto messina_node = f.world.gaika().for_settlement(messina->object);
+  REQUIRE(syracuse_node != kNoGaika);
+  REQUIRE(messina_node != kNoGaika);
+  f.ai.seed_gaika_view(2, f.world.gaika().count());
+  f.ai.seed_gaika_view(3, f.world.gaika().count());
+  const auto* player_three = f.ai.gaika_view(2);
+  const auto* player_four = f.ai.gaika_view(3);
+  REQUIRE(player_three != nullptr);
+  REQUIRE(player_four != nullptr);
+
+  const auto call = [&](const char* method, const char* name, int value) {
+    return f.call(script::CallKind::free_function, method,
+                  {script::Value::string(name), script::Value::integer(4),
+                   script::Value::integer(value)}, script::kNoScript);
+  };
+  CHECK(call("SetNoAttack", "siracusa", 1).status == script::HostStatus::ok);
+  CHECK((player_four->find(syracuse_node)->flags & kLaikaNoAttack) == 0);
+  CHECK(call("SetNoAttack", "Siracusa", 1).status == script::HostStatus::ok);
+  CHECK(call("SetNoRecruit", "Siracusa", 1).status == script::HostStatus::ok);
+  constexpr auto both = kLaikaNoAttack | kLaikaNoRecruit;
+  CHECK((player_four->find(syracuse_node)->flags & both) == both);
+  CHECK((player_four->find(messina_node)->flags & both) == 0);
+  CHECK((player_three->find(syracuse_node)->flags & both) == 0);
+  CHECK(call("SetNoRecruit", "Siracusa", 0).status == script::HostStatus::ok);
+  CHECK((player_four->find(syracuse_node)->flags & both) == kLaikaNoAttack);
+}
+
 /// The `AreaAI*` writers: **a named map area, and one write per node whose
 /// centre falls inside it.**
 TEST(area_ai_writes_reach_the_nodes_inside_the_named_shape_and_no_others) {
@@ -2610,6 +2649,12 @@ TEST(find_script_prefers_the_players_own_profile_directory) {
       build(f.scheduler, f.registry, "// void\nSleep(100000);\n", "DATA/AI/MAIN.VS");
   const std::uint32_t overlay_main =
       build(f.scheduler, f.registry, "// void\nSleep(100000);\n", "DATA/AI/DEFENSIVE/MAIN.VS");
+  const auto other_recruiter =
+      build(f.scheduler, f.registry, "// void\nSleep(100000);\n", "DATA/AI/_TEUTON/Recruiter.vs");
+  const auto shared_recruiter =
+      build(f.scheduler, f.registry, "// void\nSleep(100000);\n", "DATA/AI/Recruiter.vs");
+  REQUIRE(other_recruiter != script::kNoChunk);
+  REQUIRE(shared_recruiter != script::kNoChunk);
   REQUIRE(root_main != script::kNoChunk);
   REQUIRE(overlay_main != script::kNoChunk);
 
@@ -2618,6 +2663,7 @@ TEST(find_script_prefers_the_players_own_profile_directory) {
 
   CHECK(f.ai.start(1, "DEFENSIVE", AiDifficulty::normal, f.scheduler) == AiStartStatus::ok);
   CHECK(f.ai.find_script(f.scheduler, 1, "Main.vs") == overlay_main);
+  CHECK(f.ai.find_script(f.scheduler, 1, "Recruiter.vs") == shared_recruiter);
   // ...and a file the overlay does not carry still resolves, to the root copy.
   CHECK(f.ai.find_script(f.scheduler, 1, "MissingFromOverlay.vs") == script::kNoChunk);
 }
@@ -3100,7 +3146,8 @@ TEST(ai_registration_overwrites_nothing) {
   // `AIStart/2` and `AIBreakScript/2`, which no shipped script calls and the
   // fifteenth round binds as the original registers them, + `AllyShips/2`
   // and `EnemyShips/2`, the kept count's two other readers (round 18).
-  CHECK(solo == 98);
+  // Imperivm II adds the two named-settlement writers.
+  CHECK(solo == 101);
   CHECK(with_ai == solo);
   CHECK(everyone > 0);
 

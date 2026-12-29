@@ -201,18 +201,20 @@ The reader above is the whole of the format. Two of the decisions the *runtime*
 has to make are not in the file at all, and both are recorded here because they
 are departures rather than readings.
 
-**A conversation finishes inside the call.** `Conversation::Run` and `RunConv`
-are registered through `gbr.exe`'s suspending registrar and in the original they
-suspend for as long as the conversation is on screen -- the length of a voice
-clip, or until the player clicks. The flag `Run` polls (`[conv+0x198]`) is set
-by the dialog window closing, not by the simulation. Neither a clip length nor a
-click is available to a headless deterministic simulation, and inventing a
-duration would be inventing a number that decides when every other script
-resumes. So the state machine runs to completion in one slice. The cost is a
-turn of ordering -- `C_Conv.Run(); GiveNote("Kill Syphax");` gives the note in
-the same slice rather than after the talking -- and the benefit is that a
-conversation cannot stall a mission, which matters because 74 `RunConv` sites
-are on the critical path of a campaign.
+**A presented conversation suspends the caller.** The original dialogue
+closing sets the flag that `Conversation::Run` polls (`[conv+0x198]`). The
+native app queues the phrases and the caller retries until the last phrase
+has finished playing or has been dismissed. A click inside the panel stops
+the current speech and advances one phrase. The phrase graph and its actions
+are still evaluated before playback. Sessions without a presenter run the
+graph in one slice.
+
+In Imperivm II, REA resolved the dialogue constructor at `0x56e420`. It
+loads the small and large dialogue bitmap assets and reads the layout from
+`CONV.INI`. The installed pack supplies both bitmaps and the Tahoma caption
+and body font. The measured portrait and text wells in the large bitmap
+are 12 pixels farther right than in the small bitmap. The panel is cleared
+when leaving a match or loading another session.
 
 **`choice` takes the first eligible option.** The original asks the player;
 there is nobody to ask. Drawing one would spend the world's generator on a

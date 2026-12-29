@@ -165,9 +165,19 @@ class SmartPathfinder {
     std::uint32_t g = 0xFFFFFFFFu;
     std::uint32_t h = 0;
     std::uint32_t parent = 0xFFFFFFFFu;
+    std::uint32_t generation = 0;
     bool goal = false;
     bool joined = false;
   };
+
+  [[nodiscard]] Node& touch(std::uint32_t area) noexcept {
+    Node& node = nodes_[area];
+    if (node.generation != generation_) {
+      node = Node{};
+      node.generation = generation_;
+    }
+    return node;
+  }
 
   /// 0x00413690. Answers the end area; `arrived` whether it is a goal.
   std::uint32_t area_search(std::uint32_t start, Point heading, bool& arrived);
@@ -192,6 +202,7 @@ class SmartPathfinder {
   std::vector<std::array<std::uint16_t, 16>> overflow_;
 
   std::vector<Node> nodes_;
+  std::uint32_t generation_ = 0;
   std::vector<std::uint32_t> heap_;
 };
 

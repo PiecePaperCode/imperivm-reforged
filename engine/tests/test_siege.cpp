@@ -16,6 +16,7 @@
 #include "imperivm/core/game/class_graph.hpp"
 #include "imperivm/core/game/entity.hpp"
 #include "imperivm/core/script/host.hpp"
+#include "imperivm/core/script/scheduler.hpp"
 #include "imperivm/core/sim/combat.hpp"
 #include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/economy.hpp"
@@ -863,14 +864,26 @@ TEST(an_engine_that_decays_to_nothing_dies_and_leaves_the_world) {
 /// holder on the spot (0x005db270). Nobody is ejected and nobody is released
 /// to idle; a unit outside the engine is untouched.
 TEST(a_crewed_engine_that_is_destroyed_takes_its_crew_with_it) {
+  script::Scheduler scheduler;
   SiegeBench b;
+  b.commands.set_scheduler(&scheduler);
   const ObjectId engine = place_catapult(b.world, b.graph.find("GCatapult"), Point{5000, 5000}, 2);
   REQUIRE(engine != kNoObject);
   const Settlement* own = b.economy.settlements().for_object(engine);
   REQUIRE(own != nullptr);
   const SettlementId settlement = own->id;
   const std::vector<ObjectId> crew = b.army("GSwordsman", 3, Point{5100, 5000});
-  for (const ObjectId id : crew) REQUIRE(garrison_enter(b.world, settlement, id, false));
+  script::Chunk idle;
+  idle.source_name = "test_held_crew_idle.vs";
+  idle.code.push_back({script::Op::return_void});
+  const auto idle_chunk = scheduler.add_chunk(std::move(idle));
+  std::vector<script::ScriptId> idle_scripts;
+  for (const ObjectId id : crew) {
+    REQUIRE(garrison_enter(b.world, settlement, id, false));
+    const auto script = scheduler.spawn(idle_chunk, {}, {kTypeObj, id});
+    REQUIRE(scheduler.alive(script));
+    idle_scripts.push_back(script);
+  }
   const ObjectId outsider = b.unit("GSwordsman", Point{5200, 5200});
   b.combat.start(b.world);
   for (const ObjectId id : crew) {
@@ -881,6 +894,7 @@ TEST(a_crewed_engine_that_is_destroyed_takes_its_crew_with_it) {
   (void)b.combat.apply_damage(b.world, engine, 1000);
   CHECK(b.combat.is_dying(engine));
   for (const ObjectId id : crew) CHECK(b.world.find(id) == nullptr);
+  for (const auto script : idle_scripts) CHECK(!scheduler.alive(script));
   CHECK(!b.combat.is_dying(outsider));
   CHECK(b.world.find(outsider)->state.health == 100);
 

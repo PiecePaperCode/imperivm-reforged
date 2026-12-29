@@ -252,7 +252,11 @@ std::int32_t settlement_fire_rate(const World& world, const Settlement& settleme
     }
   }
   if (others > 10) others = 10;
-  return static_cast<std::int32_t>(isqrt(military + others) * base_rate / 100);
+  // A city keeps a baseline defense even when its holder is empty.
+  const std::int64_t defenders = settlement.kind == SettlementKind::stronghold
+                                     ? std::max<std::int64_t>(1, military + others)
+                                     : military + others;
+  return static_cast<std::int32_t>(isqrt(defenders) * base_rate / 100);
 }
 
 std::size_t place_fake_towers(World& world, ObjectId object) {

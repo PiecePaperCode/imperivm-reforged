@@ -365,6 +365,8 @@ struct PathRequest {
   /// unfinished route is cut back to a free spot, and with no goal point
   /// left its straight line walks to one (0x0041ba00, 0x0040b580).
   const SpotTest* owner = nullptr;
+  /// Try a wider live-grid search when a land wagon gets only a partial route.
+  bool wagon_detour = false;
 };
 
 /// A route: a polyline in world units, `waypoints[0]` being `start`.

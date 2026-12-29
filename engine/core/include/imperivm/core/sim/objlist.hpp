@@ -9,13 +9,13 @@
 /// `Outposts`, `ObjsInCircle`, `ObjsInRange`, `ObjsInSight` and `GetObjList`
 /// all return one.
 ///
-/// ## It is a reference, not a value
+/// ## Assignment and arguments
 ///
 /// `TSH_RECRUITARMY.VS` declares itself `void, Settlement set, str class, int
-/// num, ObjList ol` and fills `ol` for its caller. A cloned-on-assign `ObjList`
-/// would make that script a no-op. So `Host::clone_for_assign` must leave an
-/// `ObjList` alone, exactly as `script/host.hpp` already says handle types
-/// require.
+/// num, ObjList ol` and fills `ol` for its caller. Argument binding shares the
+/// handle so calls to `Add` or `Remove` take effect in the caller. Assignment
+/// creates a working copy, as needed by `TOWNHALL_AUTOTRAIN.VS` when it subtracts
+/// from a temporary roster and then uses the original roster to order troops.
 ///
 /// ## Lifetime is the hard part, and the corpus decides it
 ///
@@ -40,26 +40,6 @@
 /// only to the extent the original hashes it, which for script state is not at
 /// all: `scriptstate` is zero in all nine desync dumps. Keep it out of the
 /// hash and out of anything that feeds the hash.
-///
-/// ## The corpus corroborates the reference reading, and says what assignment does
-///
-/// `DATA\AI\TSH_RECRUITARMY.VS` opens with a comment from whoever hit this in
-/// 2003, and it is the strongest single piece of evidence about the type:
-///
-///     //BUG!!!! HACK!!!!
-///     //BE CAREFUL NOT TO DIRECTLY ASSIGN TO ol!!!!!!!
-///     //ol IS USED TO RETURN THE OBJECTS AND ASSIGNING TO IT WILL NOT CHANGE
-///     //THE ORIGINAL LIST!!!!!!!!!
-///     //ol MUST BE CHANGED USEING ONLY THE Add/Remove METHODS!!!!!!!!!
-///
-/// Both halves matter. Mutation through `Add`/`Remove` reaches the caller, so
-/// the parameter is a *reference to a shared list* -- which is why
-/// `Host::clone_for_assign` must leave an `ObjList` alone. And assignment does
-/// *not* reach the caller, so `ol = x` **rebinds the local handle** rather than
-/// copying `x`'s contents into the list `ol` used to name. A C++ reference
-/// (`ObjList&`) would behave the opposite way on the second point, so the
-/// original's `ObjList` is a counted handle -- a smart pointer -- and the local
-/// holds the pointer, not the object. That is exactly the representation here.
 ///
 /// ## How a declaration reaches its entry
 ///
@@ -91,8 +71,8 @@
 /// in `DATA\AI HELPERS\GUARD.VS` and nine other files, and nothing else would
 /// ever drop the one it replaced -- the language has no destructor and
 /// `Op::store_local` does not tell the host which handle an assignment
-/// displaced. Since the original's `ObjList` is a counted handle (above), a
-/// sweep is that refcount arrived at from the other side. `install_objlist_
+/// displaced. The same sweep reclaims working copies made by assignment.
+/// `install_objlist_
 /// lifetime` wires both it and `release_script`; see those declarations.
 ///
 /// ## What is still unknown

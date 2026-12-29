@@ -554,10 +554,10 @@ namespace {
 
 /// The objects the original's move and owner stamps can reach: not internal
 /// and not a spawn template (`[obj+0x2c] & 0x08000000`, tested by both
-/// 0x005a8660 and 0x005aa0a0). 0x005a8660 tests 0x40000000 as well, a bit
-/// whose meaning was not identified; nothing here carries it.
+/// 0x005a8660 and 0x005aa0a0). The move stamp also skips blind objects.
 [[nodiscard]] bool stampable(const WorldObject& object) noexcept {
-  return object.internal == InternalKind::none && !object.state.flags.unspawned;
+  return object.internal == InternalKind::none && !object.state.flags.unspawned &&
+         !object.state.flags.blind;
 }
 
 }  // namespace
@@ -907,8 +907,8 @@ std::size_t register_fog_host(script::HostRegistry& registry) {
   registry.define(kFree, "ExploreAll", 0, &fn_explore_all);        //  9
   registry.define(script::CallKind::member, "GetUnexploredPoint", 1,
                   &fn_get_unexplored_point);  //  1
-  // `RecreateExploration/0` and `ToggleFog/0` are registered in `gbr.exe` and
-  // are not bound here; the header says why for each.
+  // `RecreateExploration/0` is registered in `gbr.exe` and
+  // is handled by the match setup path.
   // `RevealHiddenEnemyUnits/3` is bound, in `sim/player_host.cpp`: it is a
   // diplomacy test and a hidden bit, and never looks at this grid.
   return registry.implemented() - before;

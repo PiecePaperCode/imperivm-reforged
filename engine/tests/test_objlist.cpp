@@ -14,6 +14,7 @@
 //
 // Synthetic throughout: nothing here needs a byte of game data.
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -847,18 +848,33 @@ TEST(objlist_maxsetidx_and_idxtoset_walk_the_settlements) {
 // the Host hooks
 // --------------------------------------------------------------------------
 
-TEST(objlist_is_a_reference_and_assignment_does_not_clone_it) {
-  World world;
-  WorldHost host(world);
-  const script::Value list = fresh_list(world);
-  // `TSH_RECRUITARMY.VS`: "ol IS USED TO RETURN THE OBJECTS ... ol MUST BE
-  // CHANGED USEING ONLY THE Add/Remove METHODS". Mutation is shared, so a clone
-  // on assignment would make that script a no-op for its caller.
-  CHECK(host.clone_for_assign(list) == list);
-  // A point, by contrast, is packed into the value itself, so assignment
-  // already copies it -- there is nothing to clone either way.
-  const script::Value point = pack_point(pt(3, 4));
-  CHECK(host.clone_for_assign(point) == point);
+TEST(objlist_assignment_copies_the_roster_but_arguments_share_mutations) {
+  Fixture f;
+  WorldHost host(f.world);
+  script::Scheduler scheduler;
+  scheduler.set_registry(&f.registry);
+  scheduler.set_host(&host);
+  scheduler.set_user(&f.context);
+  install_objlist_lifetime(scheduler);
+  const auto list = fresh_list(f.world);
+  auto& pool = objlist_pool_of(f.world);
+  *pool.mutable_items(objlist_of(list)) = {11, 22, 33};
+
+  const auto chunk = build(scheduler, f.registry, R"(// void, ObjList roster
+ObjList work;
+work = roster;
+work.Remove(work[0]);
+roster.RemoveList(work);
+)", "training_roster.vs");
+  REQUIRE(chunk != script::kNoChunk);
+  REQUIRE(scheduler.spawn(chunk, std::span(&list, 1)) != script::kNoScript);
+  const auto report = scheduler.run_ready();
+  CHECK(report.traps.empty());
+  CHECK(report.completed == 1);
+  const auto remaining = pool.items(objlist_of(list));
+  REQUIRE(remaining.size() == 1);
+  CHECK(remaining[0] == 11);
+  CHECK(pool.size() == 1);
 }
 
 TEST(objlist_index_get_yields_an_object_and_refuses_nothing_else) {

@@ -525,3 +525,13 @@ left bare. Each gate's connections are found once and kept by its id.
   This engine stops the scan at the chain's end and gives the loop a pass budget (64 per
   chain cell plus 1,024), after which it lays the anchor and returns, where the original
   would hang.
+
+## Reforged land wagon detours
+
+A deliberate change from the original lets land wagons try a longer detour
+when a smart search returns a partial path or the normal grid budget runs
+out with a partial path. A second search on the live grid can visit up to
+32,000 cells. Only a complete path replaces the first one. The search keeps
+the destination locks and grid barriers, skips retries with closed smart
+connections and still passes through the normal gate checks. Other units
+keep the original search budget.

@@ -119,13 +119,18 @@ class Dialog {
   [[nodiscard]] DialogContent& content() noexcept { return content_; }
   [[nodiscard]] const DialogContent& content() const noexcept { return content_; }
   [[nodiscard]] bool modal() const noexcept { return has(screen_.style, Style::kModal); }
+  void show(bool visible) noexcept { visible_ = visible; }
+  [[nodiscard]] bool visible() const noexcept { return visible_; }
 
   // -- state, by widget name -------------------------------------------------
 
   void set_text(std::string_view widget, std::string_view text);
+  void set_bitmap(std::string_view widget, const Image* bitmap);
   [[nodiscard]] std::string text(std::string_view widget) const;
   void set_enabled(std::string_view widget, bool enabled);
   void set_hidden(std::string_view widget, bool hidden);
+  /// Move a widget above its siblings for both drawing and hit testing.
+  void raise_widget(std::string_view widget);
   void set_row(std::string_view widget, std::int32_t row);
   /// The current tab (see the class comment): the widgets on another tab
   /// are hidden, the tab buttons show which is current.
@@ -137,6 +142,7 @@ class Dialog {
   void set_value(std::string_view widget, std::int32_t value);
   [[nodiscard]] std::int32_t value(std::string_view widget) const;
   [[nodiscard]] std::int32_t selected(std::string_view widget) const;
+  void set_widget_rect(std::string_view widget, Rect rect);
   void focus(std::string_view widget);
   [[nodiscard]] const std::string& focused() const noexcept { return content_.focused; }
   /// The widget by `Id`, or null.
@@ -147,6 +153,7 @@ class Dialog {
   DialogEvent mouse_move(std::int32_t x, std::int32_t y);
   DialogEvent mouse_down(std::int32_t x, std::int32_t y);
   DialogEvent mouse_up(std::int32_t x, std::int32_t y);
+  void mouse_wheel(std::int32_t x, std::int32_t y, std::int32_t steps);
   DialogEvent key(DialogKey key);
   DialogEvent text_input(std::string_view text);
 
@@ -179,7 +186,8 @@ class Dialog {
   [[nodiscard]] DialogEvent press(const Widget& widget);
   [[nodiscard]] DialogEvent press_named(std::string_view name);
   [[nodiscard]] bool takes_input(const Widget& widget) const noexcept;
-  void scroll_list(std::string_view list, std::int32_t by);
+  void scroll_list(std::string_view list, std::int32_t by, bool percentage = false);
+  void drag_scroll(const Widget& widget, std::int32_t x, std::int32_t y);
   /// Set a slider from a canvas-local x; true when the value changed.
   bool slide(const Widget& widget, std::int32_t local_x, std::int32_t local_y);
   void fit_to_images();
@@ -190,6 +198,7 @@ class Dialog {
   Rect rect_;
   DialogContent content_;
   std::int32_t tab_ = 1;
+  bool visible_ = true;
   bool dirty_ = true;
 };
 

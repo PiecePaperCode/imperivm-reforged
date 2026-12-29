@@ -11,6 +11,7 @@
 #include "imperivm/core/sim/ai.hpp"
 #include "imperivm/core/sim/combat.hpp"
 #include "imperivm/core/sim/economy.hpp"
+#include "imperivm/core/sim/env.hpp"
 #include "imperivm/core/sim/fog.hpp"
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/match.hpp"
@@ -233,13 +234,17 @@ HostOutcome fn_dipl_set(CallContext& ctx) {
 HostOutcome fn_clear_diplomacy(CallContext& ctx) {
   World* world = world_of(ctx);
   if (world == nullptr) return HostOutcome::failed("ClearDiplomacy: no world");
+  // The Punic Wars Senate is a dialogue scene with differently coloured actors.
+  const MatchSystem* match = match_system_of(*world);
+  const std::uint32_t relation = match != nullptr && match->rules().map_name == "Senate"
+      ? 1u << kRelationBits[static_cast<std::size_t>(Relation::ceasefire)] : 0u;
   PlayerTable& players = world->players();
   // Index order, because this is hashed state and iteration order is part of
   // the simulation's definition.
   for (std::size_t from = 0; from < kPlayerCount; ++from) {
     for (std::size_t to = 0; to < kPlayerCount; ++to) {
       if (from == to) continue;
-      players.set_relation_word(static_cast<PlayerId>(from), static_cast<PlayerId>(to), 0);
+      players.set_relation_word(static_cast<PlayerId>(from), static_cast<PlayerId>(to), relation);
     }
   }
   return HostOutcome::ok_void();
@@ -875,8 +880,23 @@ namespace {
   return ctx.arg(0).is_integer() ? static_cast<std::int32_t>(ctx.arg(0).as_integer()) : kNoRace;
 }
 
+// Imperivm II's ESH_EnabledUnits writes RomeUnitsEnabled, which its
+// recruitment and research scripts read using the script-facing race name.
+std::string_view script_race_name(World* world, std::int32_t race) {
+  if (race == 1 && world != nullptr) {
+    const EnvSystem* env = env_of(*world);
+    std::int32_t value = 0;
+    if (env != nullptr && env->constant("IndependentVillagePop", value) &&
+        !env->constant("LoyaltySettlementsInitial", value)) {
+      return "Rome";
+    }
+  }
+  return race_to_name(race);
+}
+
 HostOutcome fn_race_str(CallContext& ctx) {
-  return HostOutcome::ok_with(Value::string(std::string(race_to_name(race_arg(ctx)))));
+  const auto name = script_race_name(world_of(ctx), race_arg(ctx));
+  return HostOutcome::ok_with(Value::string(std::string(name)));
 }
 
 template <bool kLower>
@@ -887,7 +907,7 @@ HostOutcome fn_race_str_pref(CallContext& ctx) {
 HostOutcome m_race_str(CallContext& ctx) {
   World* world = world_of(ctx);
   if (world == nullptr) return HostOutcome::failed("raceStr: no world");
-  return HostOutcome::ok_with(Value::string(std::string(race_to_name(class_race(*world, ctx)))));
+  return HostOutcome::ok_with(Value::string(std::string(script_race_name(world, class_race(*world, ctx)))));
 }
 
 template <bool kLower>
@@ -1194,7 +1214,7 @@ std::int32_t player_race_code(std::string_view name) noexcept {
   constexpr RaceName kCodes[] = {
       {"Gaul", 0},         {"RepublicanRome", 1}, {"Random", kPlayerRaceRandom},
       {"Mutable", kPlayerRaceMutable},            {"Carthage", 2},
-      {"Iberia", 3},       {"ImperialRome", 4},   {"Britain", 5},
+      {"Iberia", 3},       {"Iberian", 3},        {"ImperialRome", 4},   {"Britain", 5},
       {"Egypt", 6},        {"Germany", 7},        {"Roman", 1},
       {"Select", kPlayerRaceRandom},
   };

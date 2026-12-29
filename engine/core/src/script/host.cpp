@@ -28,7 +28,7 @@ Value Host::default_value(std::string_view type_name, DeclarationSite site) {
   return default_value(type_name);
 }
 
-Value Host::clone_for_assign(const Value& value) { return value; }
+Value Host::clone_for_assign(const Value& value, ScriptId) { return value; }
 
 Result<bool> Host::truthy(const Value& value) { return value.as_object().valid(); }
 

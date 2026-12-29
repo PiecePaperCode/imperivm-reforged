@@ -140,12 +140,27 @@ class UiRenderer {
   /// -left corner sits at `(x, y)` in display space, clamped to the display.
   /// Empty lines clear it. Recomposited only when the text changes.
   void set_tooltip(std::vector<std::string> lines, std::int32_t x, std::int32_t y);
+  void set_match_status(std::string text);
 
   /// Messages -- a networked match's chat -- in the tooltip's box, in the
   /// display's top-left corner below the upper bar, oldest first. Empty
   /// lines clear them. **The place is this engine's**: the original's
   /// message area is not modelled yet.
-  void set_messages(std::vector<std::string> lines);
+  [[nodiscard]] core::ui::Rect conversation_rect() const noexcept {
+    return conversation_visible_ ? messages_.rect : core::ui::Rect{};
+  }
+  struct GroupIcon {
+    int slot;
+    std::string path;
+    bool assign = false;
+    std::size_t soldiers = 0;
+    bool operator==(const GroupIcon&) const = default;
+  };
+  void set_groups(std::vector<GroupIcon> icons);
+  const GroupIcon* group_at(int x, int y) const;
+  void set_messages(std::vector<std::string> lines, bool dialogue = false,
+                    std::string_view portrait = {}, std::span<const std::string> choices = {});
+  [[nodiscard]] std::optional<std::size_t> conversation_choice_at(float x, float y) const;
 
   // -- dialogs ------------------------------------------------------------------
 
@@ -244,7 +259,15 @@ class UiRenderer {
   core::ui::ImageRef button_frame_;
   /// The tooltip, as a third bar-shaped thing: its own canvas and texture.
   BarState tooltip_;
+  BarState match_status_;
+  std::string match_status_text_;
   BarState messages_;
+  BarState groups_;
+  std::string group_frame_;
+  std::vector<GroupIcon> group_icons_;
+  int group_step_ = 0;
+  bool conversation_visible_ = false;
+  std::vector<core::ui::Rect> conversation_choices_;
   BarState overlay_;
   std::vector<std::string> tooltip_lines_;
   std::vector<std::string> message_lines_;

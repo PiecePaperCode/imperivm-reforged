@@ -178,7 +178,7 @@ void FogLight::light_objects(const World& world, PlayerId local, Cells cells) {
         !world.players().has(local, object.state.owner, Relation::share_view)) {
       continue;
     }
-    if (object.state.flags.unspawned || object.state.is_held()) continue;
+    if (object.state.flags.unspawned || object.state.flags.blind || object.state.is_held()) continue;
     if (!alive(object)) continue;
     if (object.sight == 0) continue;
     const Point at = object.state.position;

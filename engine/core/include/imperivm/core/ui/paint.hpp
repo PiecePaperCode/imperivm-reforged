@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -66,6 +67,9 @@ class Canvas {
   /// The same, tiled horizontally to fill `clip` — which is what a 2048-wide
   /// background does not need but a mod at 2560 would.
   void fill_rect(const Rect& rect, Color color);
+  /// Draw a filled, antialiased circle centred on the pixel (x, y).
+  void fill_circle(std::int32_t x, std::int32_t y, std::int32_t radius,
+                   Color color, const Rect& clip);
 
   /// Draw `text` (cp1252) with its line box's top-left at `(x, y)`, in `ink`.
   /// Returns the pen advance.
@@ -81,6 +85,8 @@ class Canvas {
   /// Source-over blit of the whole of `image` resampled (nearest) to fill
   /// `target`, clipped to `clip`.
   void blit_scaled(const Image& image, const Rect& target, const Rect& clip);
+  /// Draw an opaque image with bilinear filtering, clipped to `clip`.
+  void blit_scaled_opaque(const Image& image, const Rect& target, const Rect& clip);
 
  private:
   std::uint32_t width_ = 0;
@@ -154,6 +160,7 @@ struct StripCell {
   std::string text;  ///< `UnitSpecials`: the label beside the icon
   bool glow = false;  ///< `UIInventory`: `BackGlowImage` rather than `BackImage`
   bool plus = false;  ///< `HeroSkills`: the `PlusSign`
+  std::optional<Color> owner_colour;
 };
 
 /// One command button, as the bar draws it. Mirrors `sim::CommandButton` in
@@ -185,6 +192,10 @@ struct BarContent {
   std::string name;              ///< the selection's name, translated
   std::vector<Slot> values;      ///< indexed by a widget's `Value`
   std::int32_t health = -1;      ///< 0..100, negative for "no health bar"
+  std::int32_t army_health = -1; ///< 0..100 for a selected hero's army, -1 none
+  std::int32_t current_health = 0;
+  std::int32_t max_health = 0;
+  bool show_health_text = true;
   const Image* thumbnail = nullptr;
   /// The portrait by virtual path -- the class `icon` -- used when
   /// `thumbnail` is null. The cache decodes it once.
@@ -270,6 +281,15 @@ struct WidgetState {
   /// One per item, or empty: `kItemLarge` sets it in the list's `BoldFont`,
   /// `kItemCentred` centres its lines. The help's headings.
   std::vector<std::uint8_t> item_flags;
+  /// Optional tree presentation for a list. When `item_depths` covers every
+  /// row, the painter indents its text and draws connector/disclosure marks.
+  std::vector<std::uint8_t> item_depths;
+  std::vector<std::uint8_t> item_tree_flags;
+  std::vector<std::uint32_t> item_tree_ancestor_lines;
+  static constexpr std::uint8_t kItemTreeBranch = 1;
+  static constexpr std::uint8_t kItemTreeExpanded = 2;
+  static constexpr std::uint8_t kItemTreePreviousSibling = 4;
+  static constexpr std::uint8_t kItemTreeNextSibling = 8;
   /// One per item, or empty: the datum the toolkit keeps beside a row
   /// (`CUIList`'s item data, which 0x00463080 reads back as a string) --
   /// the editor's icon combo lists names and carries the bitmap paths.

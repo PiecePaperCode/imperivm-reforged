@@ -6,6 +6,7 @@
 // over a synthetic session whose classes declare exactly what the retail
 // ones do, so that the retail data can only differ in its values.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <string>
@@ -14,6 +15,7 @@
 
 #include "imperivm/core/game/class_graph.hpp"
 #include "imperivm/core/script/host.hpp"
+#include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/host_setup.hpp"
 #include "imperivm/core/sim/infobar.hpp"
@@ -35,15 +37,22 @@ std::span<const std::byte> bytes_of(std::string_view text) noexcept {
 /// One in-memory script, the shape `test_group.cpp` uses.
 class OneScript final : public ScriptResolver {
  public:
-  OneScript(std::string path, std::string text)
-      : path_(std::move(path)), text_(std::move(text)) {}
+  OneScript(std::string path, std::string text, std::string other_path = {},
+            std::string other_text = {})
+      : path_(std::move(path)),
+        text_(std::move(text)),
+        other_path_(std::move(other_path)),
+        other_text_(std::move(other_text)) {}
   std::span<const std::byte> source(std::string_view path) override {
-    return path == path_ ? bytes_of(text_) : std::span<const std::byte>{};
+    if (path == path_) return bytes_of(text_);
+    return path == other_path_ ? bytes_of(other_text_) : std::span<const std::byte>{};
   }
 
  private:
   std::string path_;
   std::string text_;
+  std::string other_path_;
+  std::string other_text_;
 };
 
 /// The shipped declarations, cut down: a unit with the six retail slots, a
@@ -53,6 +62,8 @@ ClassGraph info_graph() {
   ClassGraph graph;
   const char* docs[] = {
       R"(<class id="Object" cpp_class="CVXDecor"><properties sight="0"/></class>)",
+      R"(<class id="Building" parent="Object" cpp_class="CVXBuilding"><method sig="idle" vs="unit_idle.vs"/><method sig="repair" vs="repair.vs"/></class>)",
+      R"(<class id="TestGate" parent="Building" cpp_class="CVXBuilding"><properties maxhealth="1000"/></class>)",
       R"(<class id="Unit" parent="Object" cpp_class="CVXUnit">
       <properties maxhealth="200" maxstamina="10" damage="10" armor_slash="3" max_food="20"/>
       <properties interface="thumb,unit,items"/>
@@ -108,7 +119,15 @@ constexpr std::string_view kMap = R"(<mapobject>
 	<scriptobj class="RPeasant" num="4" player="1" x="500" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
 	<scriptobj class="RSentry" num="5" player="1" x="600" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
 	<scriptobj class="RHero1" num="6" player="1" x="700" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+	<scriptobj class="TestGate" num="7" player="1" x="800" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
 </mapobject>)";
+
+constexpr std::string_view kCommands = R"(<commands>
+<cmd name="walk" method="move"><src obj="RHastatus"/></cmd>
+<cmd name="repair gate" method="repair" queueicon="gameres/icons/upgrades/repair.bmp" execdelay="60000">
+  <src obj="TestGate"/>
+</cmd>
+</commands>)";
 
 constexpr std::string_view kSpecials =
     "[Spike armor]\nicon = gameres/infobar/unit specials/spike armor.bmp\nname = Spike armor\n"
@@ -117,7 +136,9 @@ constexpr std::string_view kSpecials =
 struct Fixture {
   script::HostRegistry registry;
   ClassGraph graph = info_graph();
-  OneScript scripts{"unit_idle.vs", "//void, Obj This\nSleep(100000);\n"};
+  OneScript scripts{"unit_idle.vs", "//void, Obj This\nSleep(100000);\n", "repair.vs",
+                    "//void, Obj This\nThis.Progress();\nSleep(100000);\n"};
+  std::vector<std::span<const std::byte>> command_docs{bytes_of(kCommands)};
   std::unique_ptr<GameSession> session;
   std::unique_ptr<InfoBar> bar;
 
@@ -127,6 +148,7 @@ struct Fixture {
     inputs.classes = &graph;
     inputs.scripts = &scripts;
     inputs.map_objects = bytes_of(kMap);
+    inputs.commands = command_docs;
     auto made = GameSession::create(registry, inputs, /*seed=*/1);
     REQUIRE(made.ok());
     session = std::move(made.value());
@@ -147,6 +169,42 @@ struct Fixture {
 };
 
 }  // namespace
+
+TEST(infobar_skips_iconless_unit_orders) {
+  Fixture f;
+  f.select({1});
+  auto& world = f.session->world();
+  Command order;
+  order.name = "walk";
+  REQUIRE(command_system(world)->set_command(world, 1, "move", order) != 0);
+  const auto info = f.bar->describe(0);
+  CHECK(info.queue.empty());
+  CHECK(info.holder.empty());
+  CHECK(info.items.empty());
+}
+
+TEST(infobar_shows_repair_progress_for_a_building_without_interface_tags) {
+  Fixture f;
+  f.select({8});
+
+  SelectionInfo info = f.bar->describe(0);
+  CHECK(info.queue.empty());
+  CHECK(std::find(info.tags.begin(), info.tags.end(), "queue") == info.tags.end());
+
+  CommandSystem* commands = command_system(f.session->world());
+  REQUIRE(commands != nullptr);
+  Command repair;
+  repair.name = "repair gate";
+  repair.delay = 60000;
+  CHECK(commands->set_command(f.session->world(), 8, "repair", repair) != 0);
+  f.session->advance(1, 500);
+
+  info = f.bar->describe(0);
+  REQUIRE(info.queue.size() == 1);
+  CHECK(info.queue[0].icon == "gameres/icons/upgrades/repair.bmp");
+  CHECK(info.queue[0].health >= 0);
+  CHECK(std::find(info.tags.begin(), info.tags.end(), "queue") != info.tags.end());
+}
 
 TEST(infobar_reads_one_units_declarations) {
   Fixture f;
@@ -230,6 +288,11 @@ TEST(infobar_lists_a_heros_army_in_the_holder_strip) {
   HeroSystem* heroes = hero_system_of(world);
   REQUIRE(heroes != nullptr);
   REQUIRE(heroes->hero(7) != nullptr);
+  f.select({7});
+  const auto alone = f.bar->describe(0);
+  CHECK(alone.name == "Kaeso");
+  CHECK(alone.army_health == -1);
+  CHECK(alone.holder.empty());
   // Two hastati and an archer attached, in that order; a peasant left out.
   CHECK(heroes->attach(world, 1, 7));
   CHECK(heroes->attach(world, 3, 7));
@@ -240,6 +303,8 @@ TEST(infobar_lists_a_heros_army_in_the_holder_strip) {
   CHECK(holder_list(world, std::vector<ObjectId>{7}) == (std::vector<ObjectId>{1, 3, 2}));
   f.select({7});
   SelectionInfo info = f.bar->describe(0);
+  CHECK(info.name == "Kaeso /3 Units");
+  CHECK(info.army_health == 100);
   REQUIRE(info.holder.size() == 2);
   CHECK(info.holder[0].icon == "gameres/icons/RHastatus.bmp");
   CHECK(info.holder[0].number == "2");
@@ -250,12 +315,18 @@ TEST(infobar_lists_a_heros_army_in_the_holder_strip) {
   CHECK(info.holder[1].objects == (std::vector<ObjectId>{3}));
   CHECK(info.holder[0].key != info.holder[1].key);
 
+  REQUIRE(world.set_health(1, 250));
+  info = f.bar->describe(0);
+  CHECK(info.health == 100);
+  CHECK(info.army_health == 75);  // (250 + 600 + 200) / (600 + 600 + 200)
+
   // The hero with a peasant: a `Multi` selection lists the selected objects
   // and then the army, and the army folds into the hero's cell, whose number
   // counts the army and whose click selects the hero alone.
   CHECK(holder_list(world, std::vector<ObjectId>{7, 4}) == (std::vector<ObjectId>{7, 4, 1, 3, 2}));
   f.select({7, 4});
   info = f.bar->describe(0);
+  CHECK(info.army_health == -1);
   REQUIRE(info.holder.size() == 2);
   CHECK(info.holder[0].object == 7);
   CHECK(info.holder[0].number == "3");
@@ -277,4 +348,23 @@ TEST(infobar_lists_a_heros_army_in_the_holder_strip) {
   info = f.bar->describe(0);
   REQUIRE(info.holder.size() == 2);
   CHECK(info.holder[0].number.empty());
+
+  // Two newly recruited heroes of the same class each get a portrait before
+  // either has a roster record.
+  const auto cls = f.graph.find("RHero1");
+  const ObjectId first = world.spawn(imperivm::core::NativeClass::hero, nullptr, cls);
+  const ObjectId second = world.spawn(imperivm::core::NativeClass::hero, nullptr, cls);
+  world.set_owner(first, 0);
+  world.set_owner(second, 0);
+  world.set_health(first, 1000);
+  world.set_health(second, 1000);
+  REQUIRE(heroes->hero(first) == nullptr);
+  REQUIRE(heroes->hero(second) == nullptr);
+  f.select({first, second});
+  info = f.bar->describe(0);
+  REQUIRE(info.holder.size() == 2);
+  CHECK(info.holder[0].objects == (std::vector<ObjectId>{first}));
+  CHECK(info.holder[1].objects == (std::vector<ObjectId>{second}));
+  CHECK(info.holder[0].number.empty());
+  CHECK(info.holder[1].number.empty());
 }

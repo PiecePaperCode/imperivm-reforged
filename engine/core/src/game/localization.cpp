@@ -200,18 +200,23 @@ std::size_t TranslationTable::merge(const TranslationTable& other) {
 
 std::string_view TranslationTable::translate_in_context(std::string_view text,
                                                         std::string_view context) const {
+  return translate_in_context(text, context, {});
+}
+
+std::string_view TranslationTable::translate_in_context(std::string_view text,
+                                                        std::string_view context,
+                                                        std::string_view fallback_context) const {
   // An exact key first; then the folded index, with or without a context --
   // the game scripts' basenames arrive in the pack's upper case (`2 SCORE
   // LIMIT`) and the table keys them as `Score limit`.
-  if (context.empty() && contains(text)) return translate(text);
-  {
+  if (context.empty() && fallback_context.empty() && contains(text)) return translate(text);
+  const auto find_context = [&](std::string_view wanted_context) -> const std::string* {
+    if (wanted_context.empty()) return nullptr;
     std::string probe;
-    probe.reserve(text.size() + 1 + context.size());
+    probe.reserve(text.size() + 1 + wanted_context.size());
     probe.append(text);
-    if (!context.empty()) {
-      probe.push_back('@');
-      probe.append(context);
-    }
+    probe.push_back('@');
+    probe.append(wanted_context);
     for (char& c : probe) {
       if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
@@ -220,7 +225,12 @@ std::string_view TranslationTable::translate_in_context(std::string_view text,
         [](const std::pair<std::string, std::uint32_t>& entry, const std::string& wanted) {
           return entry.first < wanted;
         });
-    if (it != folded_.end() && it->first == probe) return entries_[it->second].result;
+    if (it != folded_.end() && it->first == probe) return &entries_[it->second].result;
+    return nullptr;
+  };
+  if (const std::string* found = find_context(context); found != nullptr) return *found;
+  if (fallback_context != context) {
+    if (const std::string* found = find_context(fallback_context); found != nullptr) return *found;
   }
   return translate(text);
 }

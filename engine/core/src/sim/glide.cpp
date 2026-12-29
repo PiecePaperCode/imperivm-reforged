@@ -23,6 +23,13 @@ void TurnGlide::capture(const World& world, std::vector<Mark>& out) {
     mark.id = slot.id;
     mark.position = slot.state.position;
     mark.moving = slot.state.flags.has_active_path;
+    const auto& clock = slot.clock;
+    if (mark.moving && clock.slot != kNoAnim && clock.origin_given &&
+        clock.timer_at != kNoAnimTimer && clock.duration > 0) {
+      mark.step_origin = clock.origin;
+      mark.step_start = clock.main_start;
+      mark.step_duration = clock.duration;
+    }
     mark.animating = slot.animating;
     mark.anim_slot = slot.object->anim.anim_slot;
     mark.elapsed = slot.object->anim.elapsed_ms;
@@ -75,19 +82,33 @@ const TurnGlide::Mark* TurnGlide::walked(const World& world, const WorldObject& 
   return before;
 }
 
+Point TurnGlide::Mark::step_position(GameTime at) const noexcept {
+  const auto elapsed = std::clamp<GameTime>(at - step_start, 0, step_duration);
+  const auto dx = static_cast<std::int64_t>(position.x) - step_origin.x;
+  const auto dy = static_cast<std::int64_t>(position.y) - step_origin.y;
+  return {step_origin.x + static_cast<std::int32_t>(dx * elapsed / step_duration),
+          step_origin.y + static_cast<std::int32_t>(dy * elapsed / step_duration)};
+}
+
 Point TurnGlide::position(const World& world, const WorldObject& slot, GameTime at) const noexcept {
   const Point here = slot.state.position;
-  // A step handed to an animation with an origin -- the walk's -- is drawn
-  // where the animation has it (0x0053d830), from the point it came from to
-  // its end by the clock's place in the step. Before the step began the
-  // object stood where it came from.
+  if (world_ != &world || world.time() != now_time_) return here;
+  const GameTime when = std::clamp(at, before_time_, now_time_);
+  const Mark* prior = find(before_, slot.id);
+  const auto ends_step_at = [&](Point end) {
+    return prior != nullptr && prior->step_duration > 0 && prior->position == end;
+  };
   const AnimClock& clock = slot.clock;
   if (clock.slot != kNoAnim && clock.origin_given && clock.duration > 0 &&
-      clock.timer_at != kNoAnimTimer && world_ == &world && world.time() == now_time_ &&
-      clock.main_start <= now_time_) {
-    const GameTime when = std::clamp(at, before_time_, now_time_);
+      clock.timer_at != kNoAnimTimer && clock.main_start <= now_time_) {
     if (when >= clock.main_start) return world.current_position(slot, when);
-    return clock.origin;
+    // The new step's origin is the old step's destination. Showing it
+    // throughout the earlier part of this turn would skip the old stride.
+    return ends_step_at(clock.origin) ? prior->step_position(when) : clock.origin;
+  }
+  if (!slot.state.is_held() && ends_step_at(here)) {
+    // The last stride can finish in this turn and hand its clock to idle.
+    return prior->step_position(when);
   }
   const Mark* before = walked(world, slot);
   if (before == nullptr) return here;

@@ -85,6 +85,6 @@ struct ZoomGroundStats {
 ZoomGroundStats compose_zoom_ground(const Grid& terrain, const Grid& light,
                                     std::uint32_t divisor, const ZoomGroundArt& art,
                                     ui::Image& out,
-                                    std::span<const bool> counted = {});
+                                    std::span<const bool> counted = {}, bool downsample = true);
 
 }  // namespace imperivm::core

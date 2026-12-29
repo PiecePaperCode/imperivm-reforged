@@ -11,7 +11,8 @@ sort, camera. Flat ground, first pose, no animation, no fog, no UI.
 ./build/engine/app/imperivm --game $GAME --map Adventures/GreatBattles/2_Great_Battles_Numantia.bfhp
 ```
 
-Pan with the arrow keys (shift to go faster) or by dragging. `--at X,Y` opens the view on a
+Pan with the arrow keys (shift to go faster), by dragging, or by moving the pointer to a
+focused window edge. `--at X,Y` opens the view on a
 world position, `--map-index N` picks a map inside a multi-map container, `--screenshot FILE`
 writes a PNG and `--frames N` quits after N frames, which together make the renderer testable
 from a shell script. Setting `IMPERIVM_DEBUG_SHEETS` logs every sprite sheet as it is uploaded
@@ -69,11 +70,9 @@ with a table in L1. What varies per player is one kilobyte of palette.
   covered pixels become index 1, and a two-entry palette makes 0 transparent and 1 black. The
   modulate alpha decides how dark the pass lands — 110/255 here, chosen to match the reference
   render because the value is not recorded anywhere in the data.
-- **Team colour** keeps each slot's brightness and takes hue and saturation from the player's
-  colour. The real per-player ramps are in the executable and have not been sourced; slots
-  0..63 are not a sorted gradient, so laying a generated ramp over them would scramble the
-  shading. The player colour itself *is* shipped data — `player<i>.xml`'s `color`, RGB555
-  packed into a decimal integer — so the hue is right even though the ramp is a preview.
+- **Team colour** uses a 64-entry ramp generated from the player's packed
+  RGB555 color. A sprite index within the team block encodes value in its high
+  three bits and saturation in its low three bits. See [the RLE format](../formats/rle.md).
 - **Only frame (0, 0) of each sheet is uploaded.** A map draws several hundred distinct sheets
   and holds every entity in its first pose; uploading every facing and every animation step of
   all of them costs tens of megabytes of atlas for pixels nothing samples. Numantia's 1,542
@@ -279,6 +278,13 @@ behind are occluded, and adjacent thatched roofs overlap in the right order.
   sampled -- bilinearly over the 16-unit light grid -- at the world point the mesh put under
   that pixel, and `WorldView` darkens every sprite by the fog at the point it stands on. The
   ground is re-shaded when the fog grid moves, which is once a tick, and re-uploaded then.
+  In Imperivm II 1.02, REA identifies the 16-unit light sampler at `0x0046a760`
+  and the visibility test at `0x0046b210`. That test samples light for units,
+  arrows and water steps, with class and ownership exceptions. A separate
+  shipyard palette rule was not established by that routine. Reforged draws
+  a shipyard at full brightness once its individual anchor is explored.
+  This is a presentation rule. It does not stamp exploration or light on
+  the surrounding terrain, and does not reveal any other settlement member.
 - **Animation.** Every entity is drawn in row 0 of its frame table, because animation playback
   belongs to the simulation and a static map has none. `WorldView` draws the row the world's
   animation cursor names.
@@ -290,8 +296,9 @@ behind are occluded, and adjacent thatched roofs overlap in the right order.
   `UNITS\BOAR` (8 columns) and `UNITS\CNUMIDIANRIDER` (12), which show the animal head-on,
   in left profile a quarter of the way round, and from behind at the halfway column.
   `core::sim::facing_column` is the mapping and `MovementSystem` writes its result onto the
-  animation cursor; `WorldView` reads it and nothing else re-derives it. Column 0 stays the right
-  answer *here*, because a map object is authored `dir=(0,1)` and that is the column it names.
+  animation cursor and `WorldView` reads it. Imperivm II adventures supply signed vectors in
+  `map.obj.xml`. The loader applies those vectors to placed units and ships, and a spawned
+  template passes its heading to the clone. The default `(0,1)` selects column 0.
 - **Water animation.** `dwater.vq` and `swater.vq` are fifteen stacked 440 × 320 frames; the
   renderer uses the first and does not advance it.
 - **RGB555 sprites.** Classes 0 and 5 — cursors, clouds, fire — have no palette and cannot go

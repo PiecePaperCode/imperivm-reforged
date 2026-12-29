@@ -51,7 +51,7 @@ def app(game_dir) -> Path:
         pytest.skip("the app is not built")
     path = max(candidates, key=lambda p: p.stat().st_mtime)
     probe = subprocess.run(
-        [str(path), "--game", str(game_dir), "--map", ZAMA, "--frames", "2", *SIZE],
+        [str(path), "--game", str(game_dir), "--map", CROSSROADS, "--frames", "2", *SIZE],
         capture_output=True, text=True, timeout=120,
     )
     if probe.returncode != 0:
@@ -121,6 +121,50 @@ def test_two_windows_play_one_game_and_their_clicks_are_orders(app, game_dir):
     assert sum(int(queued) for _, _, queued in host["turn_lines"]) > 0
     assert host["world"] == join["world"], host_out + join_out
     assert host["netcmds"] == join["netcmds"]
+
+
+def test_ground_move_feedback_is_drawn_only_for_the_issuing_peer(app, game_dir, tmp_path):
+    (host_rc, host_out), (join_rc, join_out) = play(
+        app, game_dir, CROSSROADS, port=47859,
+        host_extra=("--user-dir", str(tmp_path / "host"), "--input", "turn:2;rclick:300,250"),
+        join_extra=("--user-dir", str(tmp_path / "join"), "--input", "turn:2"),
+    )
+    assert host_rc == 0 and join_rc == 0, host_out + join_out
+    assert host_out.count("feedback:     ground move at ") == 1, host_out
+    assert "feedback:     ground move at " not in join_out, join_out
+    applied = re.search(r"^net:\s+turn \d+: \d+ order\(s\), [1-9]\d* command\(s\) queued", host_out, re.M)
+    assert applied is not None, host_out
+    assert host_out.index("feedback:     ground move at ") < applied.start(), host_out
+    assert fields(host_out)["world"] == fields(join_out)["world"], host_out + join_out
+    assert fields(host_out)["netcmds"] == fields(join_out)["netcmds"]
+
+
+def test_networked_players_use_profile_display_names(app, game_dir, tmp_path):
+    host_user = tmp_path / "host-user"
+    join_user = tmp_path / "join-user"
+    for user, directory, name in (
+        (host_user, "host-folder-key", "Mario"),
+        (join_user, "join-folder-key", "Luigi"),
+    ):
+        profile = user / "Profiles" / directory
+        profile.mkdir(parents=True)
+        (profile / "player.ini").write_text(f"[Player]\nname={name}\n")
+        (user / "settings.ini").write_text(f"[Profiles]\ndefault={directory}\n")
+
+    (host_rc, host_out), (join_rc, join_out) = play(
+        app, game_dir, ZAMA, port=47858, turns=10,
+        host_extra=("--user-dir", str(host_user)),
+        join_extra=("--user-dir", str(join_user)),
+    )
+
+    assert host_rc == 0, host_out
+    assert join_rc == 0, join_out
+    assert "player name:   Mario" in host_out, host_out
+    assert "player name:   Luigi" in join_out, join_out
+    for output in (host_out, join_out):
+        assert "player seat:   0 Mario" in output, output
+        assert "player seat:   1 Luigi" in output, output
+    assert fields(host_out)["world"] == fields(join_out)["world"], host_out + join_out
 
 
 def test_two_windows_agree_through_loss_on_another_seat(app, game_dir):

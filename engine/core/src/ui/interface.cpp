@@ -431,11 +431,13 @@ struct NamedTag {
   std::string_view name;
   SelectionTag tag;
 };
-constexpr std::array<NamedTag, 8> kTags{{
+constexpr std::array<NamedTag, 11> kTags{{
     {"thumb", SelectionTag::kThumb},   {"empty", SelectionTag::kEmpty},
     {"building", SelectionTag::kBuilding}, {"unit", SelectionTag::kUnit},
     {"hero", SelectionTag::kHero},     {"holder", SelectionTag::kHolder},
     {"items", SelectionTag::kItems},   {"queue", SelectionTag::kQueue},
+    {"thumbnail", SelectionTag::kThumbnail}, {"health", SelectionTag::kHealth},
+    {"armyhealth", SelectionTag::kArmyHealth},
 }};
 
 struct NamedShow {
@@ -518,6 +520,17 @@ const Widget* Screen::find(std::string_view widget) const noexcept {
   return nullptr;
 }
 
+std::string Screen::legacy_translation_context(std::string_view widget,
+                                                std::string_view attribute) const {
+  const Widget* found = find(widget);
+  if (found == nullptr) return {};
+  for (const Attribute& entry : found->attributes) {
+    if (!iequal(entry.key, attribute) || entry.source_section.empty()) continue;
+    return name + " Params:" + entry.source_section;
+  }
+  return {};
+}
+
 // -- loading ----------------------------------------------------------------
 
 namespace {
@@ -594,7 +607,10 @@ void collect(Loader& loader, const IniDocument& document, std::string_view secti
         }
       }
     }
-    if (!seen) out.keyed.push_back(Attribute{std::string{entry.key}, std::string{entry.value}});
+    if (!seen) {
+      out.keyed.push_back(Attribute{std::string{entry.key}, std::string{entry.value},
+                                    std::string{section}});
+    }
   }
   if (template_value.empty() || depth >= 8) return;
 
@@ -855,7 +871,7 @@ Result<Screen> load_screen(std::string_view path, std::string_view screen,
       const std::string value = resolve_value(entry.value);
       if (iequal(entry.key, "RectWH") || iequal(entry.key, "Rect")) {
         if (rect_set) {
-          if (keep != nullptr) keep->push_back(Attribute{entry.key, value});
+          if (keep != nullptr) keep->push_back(Attribute{entry.key, value, entry.source_section});
           continue;
         }
         const bool ltrb = iequal(entry.key, "Rect");
@@ -896,7 +912,7 @@ Result<Screen> load_screen(std::string_view path, std::string_view screen,
           if (!known && unknown_styles != nullptr) unknown_styles->emplace_back(name);
         }
       }
-      if (keep != nullptr) keep->push_back(Attribute{entry.key, value});
+      if (keep != nullptr) keep->push_back(Attribute{entry.key, value, entry.source_section});
     }
   };
 

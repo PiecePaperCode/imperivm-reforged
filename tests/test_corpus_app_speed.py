@@ -26,11 +26,12 @@ from conftest import requires_game
 pytestmark = requires_game
 
 ZAMA = "Adventures/GreatBattles/1_Great_Battles_Zama.bfhp"
+ARENA = "Scenarios/Arena of Sorrow.BFHP"
 SIZE = ["--width", "640", "--height", "480"]
 
 
 @pytest.fixture(scope="module")
-def app(game_dir) -> Path:
+def executable() -> Path:
     candidates = [
         path
         for directory in corpus.tool_directories()
@@ -38,16 +39,20 @@ def app(game_dir) -> Path:
     ]
     if not candidates:
         pytest.skip("the app is not built")
-    path = max(candidates, key=lambda p: p.stat().st_mtime)
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+@pytest.fixture(scope="module")
+def app(game_dir, executable) -> Path:
     if not (game_dir / ZAMA).is_file():
         pytest.skip(f"{ZAMA} is not in this installation")
     probe = subprocess.run(
-        [str(path), "--game", str(game_dir), "--map", ZAMA, "--frames", "2", *SIZE],
+        [str(executable), "--game", str(game_dir), "--map", ZAMA, "--frames", "2", *SIZE],
         capture_output=True, text=True, timeout=120,
     )
     if probe.returncode != 0:
         pytest.skip("the app cannot start here, even headless: " + probe.stderr[-200:])
-    return path
+    return executable
 
 
 def run(app: Path, game_dir: Path, *extra: str) -> str:
@@ -80,3 +85,24 @@ def test_ok_on_the_options_screen_posts_the_shipped_position_as_999(app, game_di
 def test_no_speed_is_posted_without_the_options_screen(app, game_dir):
     out = run(app, game_dir, "--frames", "60")
     assert "speed:" not in out, out
+
+
+def test_maximum_slider_speed_runs_turns_without_waiting_and_can_pause(executable, game_dir, tmp_path):
+    if not (game_dir / ARENA).is_file():
+        pytest.skip("the Imperivm II options screen and scenario are required")
+    # Drag the game-speed track on the II options layout at 640x480. A paced
+    # clock gets only its first turn within the timeout at this interval.
+    script = "wait:2;drag:180,402,639,402;press:OkButton;turn:30;hash;key:P;hash;wait:3;hash"
+    done = subprocess.run(
+        [str(executable), "--game", str(game_dir), "--map", ARENA, "--play", *SIZE,
+         "--user-dir", str(tmp_path), "--menu", "options", "--frames", "100",
+         "--turn-interval", "60000", "--turn-length", "100", "--input", script],
+        capture_output=True, text=True, timeout=45,
+    )
+    if "SDL_Init failed" in done.stderr or "SDL_CreateGPUDevice" in done.stderr:
+        pytest.skip("the app cannot start here, even headless: " + done.stderr[-200:])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "asked 3001, 3001 per mille" in done.stdout
+    checkpoints = re.findall(r"hash:\s+at turn (\d+), hash ([0-9a-f]+)", done.stdout)
+    assert len(checkpoints) == 3 and checkpoints[0][0] == "30", done.stdout
+    assert checkpoints[1] == checkpoints[2], done.stdout

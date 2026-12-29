@@ -107,17 +107,14 @@ const SpriteFrame* upload_sprite_frame(SpriteRenderer& renderer, const core::Rle
 /// This is the whole of team colour. The atlas is untouched; one kilobyte of
 /// palette is added, and every player draws the same index texels.
 ///
-/// A caveat the specification is explicit about: the real per-player ramps are
-/// not in the sprite files -- they live in the executable or the balance data
-/// and have not been sourced. What is in the file is the neutral block the
-/// artist painted, and slots 0..63 are *not* a sorted gradient, so laying a
-/// generated dark-to-light ramp over the indices would scramble the shading.
-/// So this keeps each slot's own brightness and takes only hue and saturation
-/// from `team`: folds and highlights survive, the cloth changes colour. It is a
-/// faithful preview of the mechanism, not a reproduction of a particular
-/// player's palette, and it matches what the Python exporter does.
+/// Uses the original indexed brightness and saturation ramp.
 PaletteRow upload_team_palette(SpriteRenderer& renderer, const core::RleImage& image,
                                core::Rgb888 team, std::uint8_t transparent_index);
+
+/// Applies the veteran palette after any team-color substitution.
+PaletteRow upload_effect_palette(SpriteRenderer& renderer, const core::RleImage& image,
+                                  const core::Rgb888* team, std::uint8_t transparent_index,
+                                  core::VeteranTint tint, bool imperivm_ii, int brightness);
 
 /// The palette a 1-bit shadow mask is drawn through: index 0 transparent,
 /// index 1 opaque black. Modulate alpha at draw time decides how dark it lands.

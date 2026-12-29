@@ -500,6 +500,39 @@ TEST(economy_loyalty_change_is_capped_per_window) {
   CHECK(economy.find(id)->loyalty_tenths == 0);
 }
 
+TEST(imperivm_ii_loyalty_defense_uses_the_halls_current_sight) {
+  World world;
+  EconomySystem economy;
+  economy.enable_imperivm_ii_capture_rules();
+  ClassGraph graph;
+  constexpr std::string_view military = R"(<class id="Military" cpp_class="CVXUnit">
+    <properties/>
+  </class>)";
+  REQUIRE(graph.add(std::as_bytes(std::span(military)), "military.sc.xml").ok());
+  graph.link();
+  world.set_class_graph(&graph);
+
+  const ObjectId anchor = world.spawn(NativeClass::town_hall, nullptr);
+  const ObjectId defender = world.spawn(NativeClass::unit, nullptr, graph.find("Military"));
+  REQUIRE(world.set_position(anchor, {2000, 2000}));
+  REQUIRE(world.set_position(defender, {2850, 2000}));
+  REQUIRE(world.set_owner(defender, 0));
+  REQUIRE(world.set_health(defender, 100));
+  world.find(anchor)->sight = 500;
+
+  SettlementInit init = town_hall();
+  init.owner = 0;
+  init.anchor = anchor;
+  const SettlementId town = economy.create(world, init);
+  economy.start(world);
+  run(economy, world, 200, 2000);
+  CHECK(economy.find(town)->loyalty_tenths == 103);
+
+  world.find(anchor)->sight = 600;
+  run(economy, world, 200, 2000);
+  CHECK(economy.find(town)->loyalty_tenths == 116);
+}
+
 /// Garrisoning writes no loyalty: the original's five loyalty writers are the
 /// two constructors, `SetLoyalty`, `DecreaseLoyalty` and the two ticks, and
 /// the holder entry is none of them. So no town passes 100 points, and
@@ -583,6 +616,15 @@ TEST(economy_repair_heals_one_building_per_interval_in_turn) {
   economy.add_building(world, id, b, 5000);
   economy.start(world);
 
+  CombatSystem combat;
+  REQUIRE(world.add_system(&combat));
+  for (ObjectId object : {a, b}) {
+    Combatant row;
+    row.id = object;
+    row.health = 1000;
+    combat.add(row);
+  }
+
   run(economy, world, 400, 2000);
   CHECK(world.state(a)->health == 1020);
   CHECK(world.state(b)->health == 1000);
@@ -590,6 +632,48 @@ TEST(economy_repair_heals_one_building_per_interval_in_turn) {
   run(economy, world, 400, 2000);
   CHECK(world.state(a)->health == 1020);
   CHECK(world.state(b)->health == 1020);
+  CHECK(combat.health(a) == 1020);
+  CHECK(combat.health(b) == 1020);
+}
+
+TEST(imperivm_ii_settlement_repairs_do_not_erase_siege_damage_or_rebuild_a_ruined_gate) {
+  World world;
+  EconomySystem economy;
+  economy.enable_legacy_repair();
+  ClassGraph graph;
+  constexpr std::string_view gate_class = R"(<class id="Gate" cpp_class="CVXGate">
+    <properties maxhealth="5000" auto_repair="no"/>
+  </class>)";
+  REQUIRE(graph.add(std::as_bytes(std::span(gate_class)), "gate.sc.xml").ok());
+  graph.link();
+  world.set_class_graph(&graph);
+  const ObjectId gate = world.spawn(NativeClass::gate, nullptr, graph.find("Gate"));
+  REQUIRE(world.state(gate) != nullptr);
+  world.set_health(gate, 5000);
+  SettlementInit init = town_hall();
+  init.anchor = gate;
+  init.anchor_max_health = 5000;
+  init.population = 200;
+  init.max_population = 200;
+  economy.create(world, init);
+  economy.start(world);
+
+  CombatSystem combat;
+  REQUIRE(world.add_system(&combat));
+  Combatant row;
+  row.id = gate;
+  row.health = 5000;
+  combat.add(row);
+
+  for (int shot = 0; shot < 39; ++shot) {
+    CHECK(combat.apply_damage(world, gate, 120, kNoObject) == 120);
+    world.set_health(gate, combat.health(gate));
+    run(economy, world, 400, 2000);
+  }
+  CHECK(world.state(gate)->damage_state == 3);
+  CHECK(combat.health(gate) == 1080);
+  run(economy, world, 400, 6000);
+  CHECK(world.state(gate)->health == 1080);
 }
 
 /// `BurnTime = 500`, `GoldBurnAmount = 20`, `FoodBurnAmount = 20`.
@@ -1359,6 +1443,11 @@ TEST(the_holders_settlement_is_a_two_hop_walk_and_neither_hop_is_the_units_own) 
   CHECK(held.value.as_object().type == kTypeSettlement);
   CHECK(held.value.as_object().id == set->object);
 
+  // A wagon following a garrisoned unit must stop when the building is gone,
+  // even while the holder and its settlement record still exist.
+  REQUIRE(world.despawn(init.anchor));
+  CHECK(holder_sett(crew).value.as_object().type == script::kNoType);
+
   // Held by something that owns no settlement -- a ship, a transport -- stops
   // at the second hop rather than answering with the first thing it finds.
   REQUIRE(world.put_in_holder(crew, world.spawn(NativeClass::unit, nullptr)));
@@ -1382,6 +1471,22 @@ TEST(the_holders_settlement_is_a_two_hop_walk_and_neither_hop_is_the_units_own) 
   // ...and the name key has the same shape of hole, which is why `find_by_name`
   // refuses the empty string rather than scanning for it.
   CHECK(bare.find_by_name("") == nullptr);
+}
+
+TEST(settlement_object_index_preserves_first_match_after_replacement) {
+  SettlementStore store;
+  SettlementInit town{};
+  town.anchor = 11;
+  const auto first = store.create(town);
+  town.anchor = 12;
+  const auto second = store.create(town);
+  REQUIRE(store.add_building(first, 12, 500));
+  CHECK(store.for_object(12) == store.find(first));
+  town.anchor = 13;
+  REQUIRE(store.replace(first, town));
+  CHECK(store.for_object(11) == nullptr);
+  CHECK(store.for_object(12) == store.find(second));
+  CHECK(store.for_object(13) == store.find(first));
 }
 
 TEST(economy_host_transfers_resources) {
@@ -1512,6 +1617,11 @@ TEST(economy_settlement_members_answer_as_their_bodies) {
   CHECK(economy.find(outpost)->can_be_captured);
   CHECK(!call("CanBeCaptured", {handle(outpost)}).value.truthy_scalar());
   CHECK(call("CanBeCaptured", {handle(town)}).value.truthy_scalar());
+  economy.enable_imperivm_ii_capture_rules();
+  CHECK(call("CanBeCaptured", {handle(outpost)}).value.truthy_scalar());
+  economy.find(outpost)->can_be_captured = false;
+  CHECK(!call("CanBeCaptured", {handle(outpost)}).value.truthy_scalar());
+  economy.find(outpost)->can_be_captured = true;
   economy.find(outpost)->owner = kNeutralPassive;
   CHECK(call("CanBeCaptured", {handle(outpost)}).value.truthy_scalar());
 
@@ -1748,6 +1858,34 @@ struct CaptureBench {
 };
 
 }  // namespace
+
+TEST(economy_neutral_visit_transfers_the_settlement_to_the_first_arrival) {
+  CaptureBench b;
+  REQUIRE(b.set_player(b.settlement_handle(), kNeutralWildlife + 1).status ==
+          script::HostStatus::ok);
+  b.economy.enable_imperivm_ii_capture_rules();
+  CHECK(b.world.set_position(b.anchor, {2000, 2000}));
+  const auto first = b.world.spawn(NativeClass::unit, nullptr);
+  const auto second = b.world.spawn(NativeClass::unit, nullptr);
+  b.world.set_owner(first, 2);
+  b.world.set_owner(second, 3);
+  b.world.set_health(first, 100);
+  b.world.set_health(second, 100);
+  b.world.set_position(first, {2800, 2000});
+  b.world.set_position(second, {2900, 2000});
+  run(b.economy, b.world, 100, 100);
+  CHECK(b.economy.find(b.town)->owner == kNeutralWildlife);
+
+  b.world.set_position(first, {2200, 2000});
+  run(b.economy, b.world, 100, 100);
+  CHECK(b.economy.find(b.town)->owner == 2);
+  CHECK(b.owner_of(b.anchor) == 2);
+  CHECK(b.owner_of(b.barracks) == 2);
+
+  b.world.set_position(second, {2100, 2000});
+  run(b.economy, b.world, 200, 100);
+  CHECK(b.economy.find(b.town)->owner == 2);
+}
 
 TEST(economy_capture_moves_the_settlement_and_its_buildings_but_not_its_garrison) {
   // The assertion that could only be written from the disassembly. The worker
@@ -5128,8 +5266,8 @@ TEST(research_entry_points_read_the_rows_first_ledger_triple) {
   (void)b.add(b.classes.temple, 0, NativeClass::building);
 
   const auto free_call = [&](const char* name, std::vector<script::Value> args) {
-    return call_host(b.registry, b.world, script::CallKind::free_function, name,
-                     static_cast<std::uint16_t>(args.size()), std::move(args));
+    const auto arity = static_cast<std::uint16_t>(args.size());
+    return call_host(b.registry, b.world, script::CallKind::free_function, name, arity, std::move(args));
   };
   const auto yes = [](const script::HostOutcome& out) {
     return out.status == script::HostStatus::ok && out.value.is_integer() &&
@@ -5680,6 +5818,43 @@ TEST(set_food_production_replaces_the_rate_and_starts_a_settlement_producing) {
   // It replaces rather than adds, which is what "production" means here.
   CHECK(set(9).status == script::HostStatus::ok);
   CHECK(s->food_rate == 9);
+}
+
+TEST(imperivm_ii_uses_the_shared_trader_for_outpost_shipments) {
+  ClassGraph graph;
+  REQUIRE(graph.add(bytes_of(R"(<class id="Wagon" cpp_class="CVXWagon" parent="">
+      <properties max_load="1000"/></class>)"), "wagon.sc.xml").ok());
+  REQUIRE(graph.add(bytes_of(R"(<class id="Trader" cpp_class="CVXWagon" parent="Wagon"/>)"),
+                    "trader.sc.xml").ok());
+  REQUIRE(graph.add(bytes_of(R"(<class id="GOutpost" cpp_class="CVXOutpost" parent="">
+      <properties race="Gaul"/></class>)"), "goutpost.sc.xml").ok());
+  graph.link();
+
+  World world;
+  EconomySystem economy;
+  world.set_class_graph(&graph);
+  REQUIRE(world.add_system(&economy));
+  SettlementInit init;
+  init.anchor = world.spawn(NativeClass::outpost, nullptr, graph.lookup("GOutpost"));
+  init.owner = 0;
+  init.max_gold = 5000;
+  init.gold = 2200;
+  const SettlementId fort = economy.create(world, init);
+
+  const ObjectId caravan = make_mule(world, fort, Resource::gold, 1000, /*boat=*/false);
+  REQUIRE(caravan != kNoObject);
+  REQUIRE(world.find(caravan) != nullptr);
+  CHECK(world.find(caravan)->class_index == graph.lookup("Trader"));
+  CHECK(world.find(caravan)->state.cargo == 1000);
+  CHECK(economy.resource(fort, Resource::gold) == 1200);
+
+  REQUIRE(economy.set_resource(fort, Resource::gold, 600));
+  const ObjectId partial = make_mule(world, fort, Resource::gold, 1000, /*boat=*/false);
+  REQUIRE(partial != kNoObject);
+  REQUIRE(world.find(partial) != nullptr);
+  CHECK(world.find(partial)->class_index == graph.lookup("Trader"));
+  CHECK(world.find(partial)->state.cargo == 600);
+  CHECK(economy.resource(fort, Resource::gold) == 0);
 }
 
 /// The mule's load lives on the **object**, not in the shipment table.
@@ -6625,6 +6800,8 @@ TEST(create_ship_spawns_the_class_into_the_settlements_holder) {
             "trireme.sc.xml");
   graph.add(bytes_of(R"(<class id="Peasant" parent="Object" cpp_class="CVXUnit"><properties sight="100" maxhealth="50"/></class>)"),
             "peasant.sc.xml");
+  graph.add(bytes_of(R"(<class id="ShipL" parent="Trireme" cpp_class="CVXShip"/>)"),
+            "shipl.sc.xml");
   graph.link();
 
   World world;
@@ -6682,6 +6859,16 @@ TEST(create_ship_spawns_the_class_into_the_settlements_holder) {
   CHECK(world.find(peasant)->state.owner == 2);
   CHECK(world.find(peasant)->state.holder == ids.holder);
   CHECK(economy.settlements().find(id)->holder.contains(peasant));
+
+  const auto legacy_ship =
+      call_host(registry, world, script::CallKind::member, "CreateShip", 0,
+                {script::Value::object(kTypeSettlement, ids.settlement)});
+  REQUIRE(legacy_ship.value.is_object());
+  const WorldObject* legacy = world.find(legacy_ship.value.as_object().id);
+  REQUIRE(legacy != nullptr);
+  CHECK(legacy->class_index == graph.find("ShipL"));
+  CHECK(legacy->state.owner == 2);
+  CHECK(legacy->state.holder == ids.holder);
 
   CHECK(create("NoSuchClass") == kNoObject);
   const script::HostOutcome bad =
@@ -6879,6 +7066,38 @@ TEST(economy_settlement_setters_clamp_only_from_above) {
   CHECK(s->population == -3);
   set("SetPopulation", 500);
   CHECK(s->population == 80);
+}
+
+TEST(economy_attach_waits_out_a_full_garrison_without_forcing_entry) {
+  BarrackBench b;
+  auto& holder = b.economy.settlements().find(b.town)->holder;
+  holder.max_units = holder.count();
+  const ObjectId soldier = b.world.spawn(NativeClass::unit, nullptr);
+  std::vector<script::Value> args{b.settlement_value(), script::Value::object(kTypeObj, soldier)};
+  const auto ordinary = b.call("AddUnit", 1, args);
+  CHECK(ordinary.status == script::HostStatus::ok);
+  CHECK(ordinary.value.as_integer() == 0);
+
+  script::Scheduler scheduler;
+  script::Chunk chunk;
+  chunk.source_name = "data/subai/unit_attach.vs";
+  script::CallContext ctx;
+  HostContext state;
+  state.world = &b.world;
+  ctx.user = &state;
+  ctx.arguments = args;
+  ctx.scheduler = &scheduler;
+  ctx.script = scheduler.spawn(scheduler.add_chunk(std::move(chunk)));
+  const auto add = b.registry.entry(b.registry.find(script::CallKind::member, "AddUnit", 1)).fn;
+  REQUIRE(add != nullptr);
+  const auto refused = add(ctx);
+  CHECK(refused.status == script::HostStatus::suspend);
+  CHECK(refused.suspend_for > 0);
+  CHECK(refused.value.as_integer() == 0);
+  CHECK(!holder.contains(soldier));
+  ++holder.max_units;
+  CHECK(add(ctx).status == script::HostStatus::ok);
+  CHECK(holder.contains(soldier));
 }
 
 /// `AddUnit` (0x005c1b20) answers **true** when the unit or the settlement

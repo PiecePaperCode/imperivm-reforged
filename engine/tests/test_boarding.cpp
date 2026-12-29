@@ -912,6 +912,31 @@ TEST(unboard_all_units_drops_every_passenger_on_a_drawn_point) {
   CHECK(f.world.rng().state() == state);
 }
 
+TEST(a_transport_waits_to_land_the_whole_company_on_the_requested_shore) {
+  Fixture f;
+  f.open_field(64, 32);
+  f.terrain_with_a_sea_from(99);
+  f.world.mutable_lsa().build(f.world.terrain(), f.movement.grid());
+  const auto west = f.world.lsa().at(pt(300, 512));
+  const auto east = f.world.lsa().at(pt(700, 512));
+  REQUIRE(west != kNoLsa && east != kNoLsa && west != east);
+  const auto ship = f.make_ship(pt(300, 512));
+  const ObjectId first = f.make_unit(pt(200, 512));
+  const ObjectId second = f.make_unit(pt(200, 520));
+  REQUIRE(f.world.put_in_holder(first, ship.holder));
+  REQUIRE(f.world.put_in_holder(second, ship.holder));
+
+  CHECK(unboard_all(f.world, ship.ship, east) == 0);
+  CHECK(f.aboard(first, ship));
+  CHECK(f.aboard(second, ship));
+  REQUIRE(f.world.set_position(ship.ship, pt(520, 512)));
+  CHECK(unboard_all(f.world, ship.ship, east) == 2);
+  for (const auto unit : {first, second}) {
+    CHECK(!f.aboard(unit, ship));
+    CHECK(f.world.lsa().at(f.world.resolve_position(unit)) == east);
+  }
+}
+
 /// `Ship::ApplyAiTransport` lands the passengers the way `UnboardAllUnits`
 /// does and then orders each of their squads on with the crossing's verb at
 /// its point -- once per squad, in order of first appearance, keeping the

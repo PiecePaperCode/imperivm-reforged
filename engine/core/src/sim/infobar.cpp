@@ -65,19 +65,6 @@ bool is_a(const World& world, const ClassGraph& graph, ObjectId id, std::string_
   return index != kNoClass && world.class_is_a(id, index);
 }
 
-/// The percentage `health / max_health`, or -1 when there is no health.
-std::int32_t health_percent(const World& world, ObjectId id) {
-  const WorldObject* slot = world.find(id);
-  if (slot == nullptr) return -1;
-  std::int32_t max = 0;
-  if (const CombatSystem* combat = combat_system_of(const_cast<World&>(world))) {
-    max = combat->max_health(id);
-  }
-  if (max <= 0) return -1;
-  const std::int32_t health = std::clamp(slot->state.health, 0, max);
-  return health * 100 / max;
-}
-
 /// The `BuildingQueue` strip's cells for `id`'s command queue, as `gbr.exe`
 /// fills it (refresh 0x006bf940, fill 0x006ee810).
 ///
@@ -97,8 +84,7 @@ std::int32_t health_percent(const World& world, ObjectId id) {
 ///     (`[obj+0x128]`, `[obj+0x12c]`, read at 0x006bfa94), none when the end
 ///     is not past the start. Only the first cell has one.
 ///
-/// A row with no `queueicon` gets a cell with no icon: the fill reads
-/// nothing else. Every shipped building row that can be queued has one.
+/// Orders without a queue icon (including movement) have no production tile.
 void queue_cells(World& world, ObjectId id, GameTime now, std::vector<InfoCell>& out) {
   CommandSystem* commands = command_system(world);
   const CommandQueue* queue = commands == nullptr ? nullptr : commands->find(id);
@@ -112,6 +98,7 @@ void queue_cells(World& world, ObjectId id, GameTime now, std::vector<InfoCell>&
       return;
     }
     InfoCell cell;
+    if (def->queue_icon.empty()) continue;
     cell.icon = def->queue_icon;
     const bool first = out.empty();
     cell.frame = first ? InfoCell::Frame::train : InfoCell::Frame::wait;
@@ -184,6 +171,9 @@ std::string selection_class(const World& world, std::span<const ObjectId> select
 
   if (is_a(world, *graph, first, "Wagon")) return "Wagons";
 
+  // Imperivm II uses one group class for all troop selections.
+  if (!exists("MultiOne") && exists("Multi")) return "Multi";
+
   bool one_class = true;
   for (const ObjectId id : live) {
     if (class_of(id) != class_of(first)) {
@@ -242,8 +232,8 @@ std::vector<ObjectId> holder_list(World& world, std::span<const ObjectId> select
     return out;
   }
 
-  // Several: listed only for a `Multi` selection that is not all sentries
-  // (0x006d2c2b..0x006d2c55); else the list is cleared.
+  // III summarizes homogeneous groups in its MultiOne panel. II has only
+  // the Multi panel and uses its holder for homogeneous groups too.
   bool one_class = true;
   bool all_sentries = true;
   for (const ObjectId id : live) {
@@ -251,7 +241,7 @@ std::vector<ObjectId> holder_list(World& world, std::span<const ObjectId> select
     if (!is_a(world, *graph, id, "Sentry")) all_sentries = false;
   }
   const bool hero_first = is_a(world, *graph, live.front(), "Hero");
-  if ((one_class && !hero_first) || all_sentries) return out;
+  if ((one_class && !hero_first && graph->find("MultiOne") != kNoClass) || all_sentries) return out;
   out = live;
   for (const ObjectId id : live) {
     if (const std::vector<ObjectId>* army = army_of(id)) out.insert(out.end(), army->begin(), army->end());
@@ -444,7 +434,12 @@ SelectionInfo InfoBar::describe(PlayerId player) {
       info.name = impl_->translate_class_name(graph->property(shown, "display_name"),
                                               graph->classes()[shown].id, false);
     }
-    info.health = health_percent(world, subject);
+    info.max_health = object_max_health(world, *named);
+    if (info.max_health > 0) {
+      info.current_health = std::clamp(named->state.health, 0, info.max_health);
+      info.health = static_cast<std::int32_t>(
+          static_cast<std::int64_t>(info.current_health) * 100 / info.max_health);
+    }
   } else if (subject != kNoObject) {
     // A multiple selection is named by its plural, and its bar is the
     // `Multi` class's own value2 rather than a health bar.
@@ -484,6 +479,11 @@ SelectionInfo InfoBar::describe(PlayerId player) {
   // train frame and the bar `Obj::Progress` stamped, the rest the wait frame.
   // See `queue_cells` for the rule.
   queue_cells(world, subject, session.scheduler().now(), info.queue);
+  if (!info.queue.empty() &&
+      std::none_of(info.tags.begin(), info.tags.end(),
+                   [](const std::string& tag) { return same_fold(tag, "queue"); })) {
+    info.tags.emplace_back("queue");
+  }
 
   // The `UIHolder` strip: 0x006d2ad0's list, folded into cells by
   // 0x006d2d20's keys (see the header).
@@ -512,7 +512,9 @@ SelectionInfo InfoBar::describe(PlayerId player) {
       ObjectId first = id;
       bool pick = true;
       bool hero_cell = false;
-      if (heroes != nullptr && heroes->hero(id) != nullptr) {
+      // Recruited heroes can be in the garrison before their first attachment
+      // creates a roster. Give each its own target portrait from the start.
+      if (member->state.flags.is_hero) {
         key = kHeroKey | id;
         hero_cell = true;
       } else if (const ObjectId hero = heroes == nullptr ? kNoObject : heroes->hero_of(id);
@@ -544,6 +546,9 @@ SelectionInfo InfoBar::describe(PlayerId player) {
         found->max += max;
       }
     }
+    std::int64_t army_count = 0;
+    std::int64_t army_health = 0;
+    std::int64_t army_max_health = 0;
     for (Group& group : groups) {
       const WorldObject* first = world.find(group.first);
       InfoCell cell;
@@ -557,6 +562,19 @@ SelectionInfo InfoBar::describe(PlayerId player) {
       if (shown > 0) cell.number = std::to_string(shown);
       cell.health = group.max > 0 ? static_cast<std::int32_t>(group.health * 100 / group.max) : -1;
       info.holder.push_back(std::move(cell));
+      army_count += group.count;
+      army_health += group.health;
+      army_max_health += group.max;
+    }
+    if (one_hero && army_count > 0) {
+      info.army_health = army_max_health > 0
+                             ? static_cast<std::int32_t>(army_health * 100 / army_max_health)
+                             : 0;
+      const auto* translations = session.host_context().translations;
+      const auto units =
+          translations == nullptr ? "Units" : translations->translate_in_context("Units", "selection");
+      info.name += " /" + std::to_string(army_count) + " ";
+      info.name += units;
     }
   }
 

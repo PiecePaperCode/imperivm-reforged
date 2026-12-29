@@ -82,7 +82,8 @@ Result<GameProperties> GameProperties::parse(std::span<const std::byte> xml) {
   const std::string_view season = doc->attribute(properties, "season");
   if (!season.empty()) out.season = to_string(season);
   out.start_map = doc->attribute_int(properties, "start_map", 1);
-  out.game_type = doc->attribute_int(properties, "game_type", 0);
+  out.game_type = doc->attribute_int(properties, "game_type",
+                                     doc->attribute_int(properties, "adventure", 0));
   return out;
 }
 

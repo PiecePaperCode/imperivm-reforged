@@ -41,6 +41,7 @@
 // `InternalKind` is, and why `WorldObject::object` is allowed to be null.
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -140,11 +141,9 @@ inline constexpr std::uint32_t kSyncHidden = 0x00200000u;
 ///      (`0x007b8ee0`) and, per member, `"Party unit of class %s, this ptr is
 ///      0x%08x, handle is %d\n"` (`0x007b8ea4`); it picks the members by
 ///      testing this bit at `0x004d0101`. The engine names the bit itself.
-///   5. Nothing sets it at load. `<scriptobj flags>` bits 16..21 are clear on
-///      all 27,070 objects across the 29 shipped maps (docs/formats/map.md), so
-///      a freshly loaded world has an empty party -- and bit 19 is therefore
-///      *not* one of that document's unexplained bits (26 and 29; 27 is
-///      `kSyncUnspawned` below).
+///   5. Imperivm II authors this bit on some adventure units. The Scipio
+///      object in Punic Wars Maps/5 carries 0xA1480001 and the next map
+///      expects its named binding NO_Leader to travel with it.
 ///
 /// **`UNITFLAG_NOAI` is not this bit's neighbour.** It is `0x00040000`, bit 18,
 /// of a *different* word: `obj + 0x194`, which is the map's `UnitFlags`
@@ -156,6 +155,7 @@ inline constexpr std::uint32_t kSyncHidden = 0x00200000u;
 /// This paragraph used to end by saying the map file does not carry that word,
 /// and **it does**: see `kUnitFlagNoAI` below.
 inline constexpr std::uint32_t kSyncParty = 0x00080000u;
+inline constexpr std::uint32_t kSyncMessenger = 0x04000000u;
 /// Bit 28 -- a unit that is training. Runtime only; see `ObjectFlags::training`.
 inline constexpr std::uint32_t kSyncTraining = 0x10000000u;
 /// Bit 27 -- **not in play**: an object the map placed as a spawn *template*,
@@ -1068,6 +1068,19 @@ class AnimEndHandler {
 /// needs this class to grow a field to do it.
 class World {
  public:
+  // Host-provided, synchronous traversal of disjoint object ranges.
+  using RangeTask = std::function<void(std::size_t, std::size_t)>;
+  using RangeExecutor = std::function<void(std::size_t, const RangeTask&)>;
+  void set_range_executor(RangeExecutor executor) { range_executor_ = std::move(executor); }
+
+  // A synchronous barrier between simulation phases. Only disjoint writes
+  // with immutable inputs belong here. Call from the simulation thread.
+  template <typename F>
+  void run_ranges(std::size_t count, std::size_t threshold, const F& task) const {
+    if (range_executor_ && count >= threshold) range_executor_(count, task);
+    else task(0, count);
+  }
+
   World() = default;
   explicit World(TickConfig config) noexcept : clock_(config) {}
 
@@ -2135,13 +2148,20 @@ class World {
   std::size_t scan(const ClassFilter& filter, bool filtered, std::vector<ObjectId>& out,
                    Test&& test) const;
   void reindex(WorldObject& slot) { index_.file(slot); }
+  void index_object_ids(std::size_t first);
   void rebuild_index(std::uint64_t next_arrival);
   [[nodiscard]] std::int32_t sight_for_class(ClassIndex index) const noexcept;
 
   Clock clock_{};
-  /// Spawn order, which is ascending id order: `despawn` erases and never
-  /// reorders, so `find` is a binary search and every iteration is stable.
+  /// Spawn order, which is ascending id order: `despawn` erases and never reorders.
   std::vector<WorldObject> objects_;
+  // Derived, sorted slots. Settlement membership itself is live and may
+  // change independently when the economy attaches or transfers a building.
+  std::vector<std::size_t> building_slots_;
+  /// Object id to one-based slot. A zero marks a missing id. A bounded table
+  /// covers ordinary ids without allocating for arbitrary ids in saved games.
+  static constexpr ObjectId kIndexedObjectIds = 65536;
+  std::vector<std::uint32_t> slots_by_id_;
   ObjectId next_id_ = 1;
   /// Derived from `objects_`: never hashed, never saved, rebuilt on load.
   SpatialIndex index_;
@@ -2165,6 +2185,7 @@ class World {
   AnimEndHandler* anim_end_ = nullptr;
   ArmSource arm_source_ = nullptr;
   void* arm_user_ = nullptr;
+  RangeExecutor range_executor_;
   bool timers_swept_ = false;
   /// The world's own arming counter, for a world no scheduler sweeps.
   /// Derived on load from the timers it holds.

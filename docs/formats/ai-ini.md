@@ -88,6 +88,122 @@ Naming a profile is rare: of the 304 `playerdata` rows in the shipped containers
 carry `AI=""`, 16 omit the attribute, and **three** name a profile — the two `DEFENSIVE`
 rows and the one `CHAOTIC` row above.
 
+### Imperivm II startup and script lookup
+
+REA with Ghidra recovered the II startup routine at `0x006b69c0`. It
+replaces the player's AI instance, uppercases the supplied profile name, and
+stores a nonzero difficulty before calling `0x006b2b60`. That routine loads
+variables through `0x006d7420` and starts `Main.vs` through the script
+dispatcher at `0x006b3400`. The lookup at `0x006d0ab0` tries the active
+profile's path and falls back to the shared script when that path is absent.
+Reforged applies this lookup during startup, during play, and when rebuilding
+the script library for a save. The shipped pack stays the script source.
+
+II's `Outpost_Behavior_Watch.vs` uses `Obj::SetBlind` and
+`Obj::SetPosSimple` for its moving observer. The handlers at `0x004ff200`
+and `0x004ff060` toggle its visibility contribution and relocate it
+respectively. The position handler clamps to the inset map bounds and calls
+the object's position setter directly. Reforged now supplies both hosts.
+
+The II spellcaster host `FindUnit2HTL` uses the one-argument wrapper at
+`0x004df670` and worker at `0x004df1e0`. Mode 1 ranks wounded friendly
+units by health fraction and distance beyond spell range, with minor wounds
+scored at 1000. Its circle scan does not fall back to the caster's squad.
+Modes 2 and 3 use the friendly-unit predicate at `0x004df150`. Mode 2
+requires military class and experience below half the caster's. Mode 3
+looks for higher raw experience. Reforged binds the one-argument form
+used by the shipped spellcaster scripts. II also
+uses the member form of `pr` in arena and unit scripts. Reforged routes
+it to the existing debug sink so those scripts can continue.
+
+### Imperivm II recruitment
+
+II's `ESH_EnabledUnits` writes `RomeUnitsEnabled`. Script calls to
+`GetRaceStr(1)` must return `Rome` so the research and army scripts read the
+same key. The II executable's unit, research and training command columns
+start at `0x0077c100`, `0x0077c160` and `0x0077c1c0`. Each contains
+six entries for each of four nations. The training command can differ from
+the class id. The Roman infantry row names class `RHastatus` and invokes
+`trainRSwordsman`, which the II barracks offers. Arena unit and command
+columns begin at `0x0077c220` and `0x0077c230`.
+
+For headless self-play, pass `--all-computer` to `imrun` after the
+positionals. With `IMRUN_UNTIL_OVER=1`, the runner stops on a real match
+result. `IMRUN_CAPTURES=1` records ownership changes and
+`IMRUN_SIEGE=2400` samples the units, leaders and gates at strongholds.
+II's elimination script checks playable seats 1 through 8. World slots
+beyond those seats may keep running map scripts after the last rival loses.
+
+The `--ai-var NAME=N` runner option applies a temporary override to each
+AI seat in a fresh match. In a paired Four Kingdoms experiment with seeds
+1 and 2, each run had a 40-minute budget at 400 ms per turn. The stock
+profile, a two-target concentration variant with retreats disabled, and a
+three-target variant with wagon support each captured the independent
+stronghold in both runs. None captured a player's starting stronghold or
+declared a winner. The live game continues to use the shipped AI settings.
+
+### Imperivm II siege and capture
+
+The original AI selects the gate in `Settlement::BestGate` (II
+`0x006c2370`) by distance plus one fifth of its current health. Through
+`GS_Siege.vs`, it chooses between attacking the gate, entering a breach,
+fighting defenders inside, and capturing the central building. II's
+`Squad::Siege` wrapper at `0x006b9830` calls the planner at `0x006b9900`.
+The planner's melee fallback uses the `ai_attack_gate` command for gates.
+The breach handler at `0x006cbb80` queues the advance and capture commands.
+
+Two rules differ from III. II's AI-facing `CanBeCaptured` at
+`0x006c2870` reads the settlement flag directly, including for independent
+outposts. The loyalty gain tick at `0x00506ba0` scans a radius of
+`floor(sight * 160 / 100)` around the central building. The object's
+`sight` getter at `0x00503250` confirms the field used in that calculation.
+Reforged selects both rules when loading II's constants. The II capture
+script and executable use the same tenths-of-a-point accumulator model as
+III for loyalty loss.
+
+### Mediterráneo script provenance
+
+The II test installation's `Packs/data.pak` and
+`Scenarios/Ancient world.BFHP` (Mediterráneo) were byte-identical to the
+original installation's copies. The III pack contains different versions
+of `AI.INI`, `Main.vs`, `Recruiter.vs`, `EvalRecruit.vs`,
+`GS_Siege.vs`, `AIOSendSquad.vs` and `ES_Shipyard.vs`. Both the app
+and headless runner resolve scripts against the selected installation's
+pack and map container. Mediterráneo contains no `.vs` overrides. The
+II base profile declares 41 scripts, all present at their exact paths.
+The four Defensive overrides are also present. The five `AIO*.vs`
+files are outside the manifest. The squad order runner loads
+`AIOSendSquad.vs` on demand.
+
+In a Medium run on Mediterráneo, tracing that script showed land advance
+orders, a valid naval transport selection and a hero boarding order. A
+boarding order alone does not verify arrival at the destination. In the
+50-minute runs, both the map-default and Medium configurations recruited
+and captured settlements. Only Medium captured starting cities on the
+tested seed. The baseline repeatedly trapped on `FindUnit2HTL/1`
+in II spellcaster scripts before that callback was implemented. Research
+also trapped on `StopPlayerScript/2` before the scheduler could stop and
+release a named script for an individual player.
+
+The installed `20051005NatPatch102.pak` is LZIS-wrapped and contains only
+`DATA/CONST.INI`. Its changes relative to the base pack are
+`ArcherAgainstHeroChance=50` and `WindOfWisdomLimit=12`. The current
+simulation installation loader reads constants from the base pack. The
+patch contains no AI script overrides, and its effect on the stall has
+not been measured.
+
+### Hard regression on Mediterráneo
+
+With seed 1, an idle human in seat 1 and all seven opponents set to Hard,
+the baseline left the human capital intact for 50 simulated minutes.
+After binding `FindUnit2HTL/1`, the same seed and settings produced a
+capital capture at turn 4143 (13:48.6 at 200 ms per turn) and a human
+defeat at turn 4146. The trace showed no missing spellcaster targeting
+calls. The II Hard profile requests 20 druids per 100 military units
+and attempts to attach druids to 25 percent of heroes. Easy sets both
+variables to zero, so the missing callback affected the higher difficulty
+even when its settings were already being loaded.
+
 ## Difficulty
 
 `[Vars.All]` holds the base values and the three named sections overlay them. `gbr.exe`

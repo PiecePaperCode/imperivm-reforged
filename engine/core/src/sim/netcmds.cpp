@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "imperivm/core/sim/fog.hpp"
+#include "imperivm/core/sim/match.hpp"
 #include "imperivm/core/sim/player.hpp"
 
 namespace imperivm::core::sim {
@@ -138,6 +139,11 @@ NetTurnReport apply_turn(World& world, const NetTurn& turn, OrderVerifier* verif
       continue;
     }
     if (order->kind == NetOrderKind::diplomacy) {
+      if (const auto* match = match_system_of(world); match != nullptr &&
+          match->outcome(order->issuer) == MatchOutcome::lost) {
+        ++report.unapplied;
+        continue;
+      }
       // The players' table alone, on every peer, like the speed: no sink.
       // 0x004e5f80: with a second player, the word goes to `SetRelation`,
       // which returns at once for a player's own record; without one, the

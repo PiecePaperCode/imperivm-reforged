@@ -159,7 +159,8 @@ bool AreaFinder::step(ObstructionGrid& live) {
 // the structure
 // --------------------------------------------------------------------------
 
-SmartPathfinder::SmartPathfinder(std::int32_t size, std::span<const Cell> seeds) : n_(size) {
+SmartPathfinder::SmartPathfinder(std::int32_t size, std::span<const Cell> seeds)
+    : n_(size), nodes_(seeds.size()) {
   // 0x00416200: a record per seed, its point the seed cell's centre.
   areas_.resize(seeds.size());
   for (std::size_t i = 0; i < seeds.size(); ++i) areas_[i].seed = centre_of(seeds[i]);
@@ -379,7 +380,7 @@ std::uint32_t SmartPathfinder::area_search(std::uint32_t start, Point heading, b
       const Connection& connection = connections_[link.connection];
       if (connection.disabled) continue;
       const std::uint32_t g = connection.cost + nodes_[current].g;
-      Node& next = nodes_[link.area];
+      Node& next = touch(link.area);
       // Strictly cheaper only.
       if (!(g < next.g)) continue;
       // Waiting in the heap is an estimate neither 0 nor the closed mark.
@@ -488,9 +489,6 @@ Path SmartPathfinder::search(GridSearch& grid, const CellView& live_view,
   CellView view = live_view;
   view.open = false;
 
-  // 0x0040e260: every record's flags clear, estimate 0, cost all-ones.
-  nodes_.assign(areas_.size(), Node{});
-
   if (request.ignore_passability) return grid.run(view, request, goals, false);
 
   // A walled-in start moves to the first free probe round it (0x0040dc90).
@@ -520,16 +518,23 @@ Path SmartPathfinder::search(GridSearch& grid, const CellView& live_view,
   // Not in the original, which would index past its records: a start off the
   // block map goes to the grid search.
   if (start_area >= areas_.size()) return grid.run(live_view, request, goals, false);
-  nodes_[start_area].joined = true;
-  for (const Link& link : areas_[start_area].links) nodes_[link.area].joined = true;
+  // Each search starts with fresh node flags and costs. Clear only the
+  // areas it touches, since nearby movement often needs just a few.
+  if (++generation_ == 0) {
+    std::fill(nodes_.begin(), nodes_.end(), Node{});
+    generation_ = 1;
+  }
+  touch(start_area).joined = true;
+  for (const Link& link : areas_[start_area].links) touch(link.area).joined = true;
 
   const std::vector<Point>& points = goals.live();
   bool near = false;
   for (const Point& p : points) {
     const std::uint32_t a = area_at(p);
     if (a >= areas_.size()) continue;
-    nodes_[a].goal = true;
-    if (nodes_[a].joined) near = true;
+    Node& goal = touch(a);
+    goal.goal = true;
+    if (goal.joined) near = true;
   }
   if (points.empty()) {
     // No goal point left: the area under where the search heads, when that
@@ -539,7 +544,7 @@ Path SmartPathfinder::search(GridSearch& grid, const CellView& live_view,
     if (shift_cell(h.x) > 1 && shift_cell(h.y) > 1 && h.x < live.extent_x() &&
         h.y < live.extent_y() && !view.blocked(shift_cell(h.x), shift_cell(h.y))) {
       const std::uint32_t a = area_at(h);
-      if (a < areas_.size()) nodes_[a].goal = true;
+      if (a < areas_.size()) touch(a).goal = true;
     }
   }
 

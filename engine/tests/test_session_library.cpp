@@ -160,3 +160,49 @@ TEST(a_save_binds_when_the_only_thing_running_is_a_command_verb) {
   CHECK(reloaded.value()->load(saved.value()).ok());
   CHECK(reloaded.value()->scheduler().live_count() == scheduler.live_count());
 }
+
+TEST(capture_visits_every_catapult_even_when_only_one_operator_remains) {
+  script::HostRegistry registry;
+  register_all_hosts(registry);
+  ClassGraph graph;
+  graph.add(bytes_of(R"(<class id="RHastatus" cpp_class="CVXUnit">
+      <properties maxhealth="200"/>
+      <method sig="idle" vs="DATA/AI/GS_Capture.vs"/>
+    </class>)"), "test_session_library.cpp");
+  graph.link();
+  Scripts scripts;
+  // Exercise the loader with the two nested walks. A one-person crew has
+  // nobody to unload, so the inner loop initializes its index but never runs.
+  scripts.add("DATA/AI/GS_Capture.vs", R"(//void, Obj This
+    int  nEnemyInPer = 0;
+    int i, visits, nCount, nMilInCats, nMaxCatsUnits;
+    ObjList ol; ol = Group("engines").GetObjList;
+    visits = 0;
+    for (i = 0; i < ol.count; i += 1) {
+      Catapult cat; cat = ol[i].AsCatapult;
+      visits += 1;
+      nCount = 1;
+      for (i = 1; i < nCount && nMilInCats > nMaxCatsUnits; i += 1) {
+        nMilInCats -= 1;
+      }
+    }
+    if (visits == 4) This.AddToGroup("finished");
+    Sleep(10000);
+  )");
+  auto made = make(registry, graph, scripts);
+  REQUIRE(made.ok());
+  GameSession& run = *made.value();
+  auto& groups = run.world().groups();
+  const auto engines = groups.intern("engines");
+  for (int i = 0; i < 4; ++i) {
+    const auto id = run.world().spawn(imperivm::core::NativeClass::catapult, nullptr);
+    run.world().set_health(id, 100);
+    run.world().set_position(id, Point{1000, 1000});
+    REQUIRE(groups.add(engines, id));
+  }
+  run.scheduler().set_instruction_budget(2048);
+  REQUIRE(run.start_object_scripts() > 0);
+  run.advance(1, 400);
+  CHECK(run.report().traps.empty());
+  CHECK(groups.contains(groups.find("finished"), kUnit));
+}

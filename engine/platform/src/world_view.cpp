@@ -1,11 +1,14 @@
 #include "imperivm/platform/world_view.hpp"
 
 #include "imperivm/core/sim/anim.hpp"
+#include "imperivm/core/sim/combat.hpp"
+#include "imperivm/core/sim/movement.hpp"
 #include "imperivm/core/sim/flying.hpp"
 #include "imperivm/core/sim/gate.hpp"
 #include "imperivm/core/sim/glide.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +32,17 @@ constexpr std::int32_t kSpriteMargin = 512;
 /// the reference render rather than recovered. Kept identical to
 /// `MapRenderer`'s: a unit's shadow and a tree's must land the same weight.
 constexpr float kShadowAlpha = 110.0F / 255.0F;
+
+core::VeteranTint veteran_tint(const sim::World& world, const sim::CombatSystem* combat,
+                               core::ClassIndex military, const sim::WorldObject& object) {
+  if (combat == nullptr || military == core::kNoClass || !object.state.flags.is_unit ||
+      object.state.flags.is_hero || sim::object_is_dead(object)) return core::VeteranTint::none;
+  const auto* fighter = combat->find(object.id);
+  if (fighter == nullptr) return core::VeteranTint::none;
+  const auto tint = core::veteran_tint_for_level(fighter->base_effective_level());
+  return tint != core::VeteranTint::none && world.class_is_a(object.id, military)
+             ? tint : core::VeteranTint::none;
+}
 
 /// Reduce a sprite row or column to one the sheet actually has.
 ///
@@ -149,6 +163,7 @@ const WorldView::Pose* WorldView::EntityArt::for_slot(std::int32_t slot) const n
 bool WorldView::create(Vfs& vfs, SpriteRenderer& renderer, std::string* error) {
   vfs_ = &vfs;
   renderer_ = &renderer;
+  imperivm_ii_ = !vfs.contains("menuini/selectmap.ini");
 
   const ByteSpan zbins = vfs.read("DATA\\ZBINS.XML");
   auto bins = core::ZBins::parse(as_core_bytes(zbins));
@@ -163,6 +178,7 @@ bool WorldView::create(Vfs& vfs, SpriteRenderer& renderer, std::string* error) {
 }
 
 void WorldView::set_player_colors(std::span<const core::Rgb888> players) {
+  if (std::ranges::equal(players_, players)) return;
   players_.assign(players.begin(), players.end());
   // Team palettes are keyed on (sheet, owner) and were built from the previous
   // colours, so they are no longer answers to the question being asked.
@@ -288,26 +304,26 @@ std::size_t WorldView::adopt_frame_tables(core::Entity& entity) {
   return conflicts;
 }
 
-PaletteRow WorldView::palette_for(std::int32_t sheet, core::PlayerId owner, bool create) {
+PaletteRow WorldView::palette_for(std::int32_t sheet, core::PlayerId owner, bool create,
+                                  core::VeteranTint tint, int brightness) {
   Sheet& stored = sheets_[static_cast<std::size_t>(sheet)];
-  // Team colour is a swap of palette slots 0..63, and only a class 2 sheet has
-  // that block. Everything else -- shadows, neutral scenery, effects -- draws
-  // through the palette the artist shipped.
-  if (!stored.sprite.player_color) return stored.sprite.neutral;
-  if (owner == core::kNoPlayer || owner >= players_.size()) return stored.sprite.neutral;
+  if (stored.shadow || stored.image.palette_size() == 0) return stored.sprite.neutral;
+  const core::Rgb888* team = stored.sprite.player_color && owner < players_.size() &&
+                             players_[owner] != core::Rgb888{} ? &players_[owner] : nullptr;
+  if (team == nullptr && !brightness && tint == core::VeteranTint::none) return stored.sprite.neutral;
 
-  const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(sheet))
-                             << 8) |
-                            owner;
+  const std::uint64_t key = (static_cast<std::uint64_t>(sheet) << 16) |
+                            (static_cast<std::uint64_t>(brightness) << 12) |
+                            (static_cast<std::uint64_t>(tint) << 8) |
+                            (team == nullptr ? core::kNoPlayer : owner);
   const auto found = palettes_.find(key);
   if (found != palettes_.end()) return found->second;
   if (!create) return stored.sprite.neutral;
 
-  const core::Rgb888 team = players_[owner];
-  if (team.red == 0 && team.green == 0 && team.blue == 0) return stored.sprite.neutral;
-
-  PaletteRow row = upload_team_palette(*renderer_, stored.image, team,
-                                       stored.sprite.transparent_index);
+  PaletteRow row = !brightness && tint == core::VeteranTint::none
+      ? upload_team_palette(*renderer_, stored.image, *team, stored.sprite.transparent_index)
+      : upload_effect_palette(*renderer_, stored.image, team, stored.sprite.transparent_index,
+                               tint, imperivm_ii_, brightness);
   if (!row.valid) row = stored.sprite.neutral;
   palettes_.emplace(key, row);
   return row;
@@ -316,6 +332,19 @@ PaletteRow WorldView::palette_for(std::int32_t sheet, core::PlayerId owner, bool
 // --------------------------------------------------------------------------
 // what an object is showing
 // --------------------------------------------------------------------------
+
+namespace {
+
+std::uint32_t building_row(const sim::WorldObject& object, std::uint32_t row,
+                           std::uint32_t rows) {
+  if (rows == 4 && object.state.flags.is_building && !object.timeline.valid() &&
+      !object.object->is_a(core::NativeClass::catapult)) {
+    return static_cast<std::uint32_t>(object.state.damage_state);
+  }
+  return row;
+}
+
+}  // namespace
 
 WorldView::Cursor WorldView::cursor_for(const sim::WorldObject& object,
                                         const EntityArt& art) const {
@@ -331,6 +360,16 @@ WorldView::Cursor WorldView::cursor_for(const sim::WorldObject& object,
   // already holds, and the two would part company the first time one of them
   // rounded differently.
   out.column = anim.variation;
+
+  if (object.state.flags.built && !object.clock_drives &&
+      object.object->is_a(core::NativeClass::catapult)) {
+    const auto* state = object.object->entity->state(anim.state_idx);
+    if (state != nullptr && state->has_anim()) {
+      if (const Pose* pose = art.for_slot(state->anim_idx); pose != nullptr) out.pose = pose;
+      out.row = static_cast<std::uint32_t>(std::max(0, state->anim_row.value_or(0)));
+      return out;
+    }
+  }
 
   // An animation is showing whenever the object has a resolved timeline and a
   // slot, which is **not** the same test as `animating`. `animating` goes false
@@ -479,8 +518,79 @@ void WorldView::begin_view(const sim::World& world) {
   draw_time_ = std::max(glide_.since(), now - lag);
 }
 
+// Missiles have their own art but no selectable sprite in the world.
+WorldView::Cursor WorldView::projectile_cursor(const sim::World& world,
+                                               const sim::Projectile& shot) {
+  const auto* classes = world.class_graph();
+  const auto* entities = world.entity_resolver();
+  if (shot.class_index == core::kNoClass || classes == nullptr || entities == nullptr ||
+      draw_time_ < shot.launched || draw_time_ >= shot.impact) {
+    return {};
+  }
+  if (shot.shooter == core::kNoObject && shade_ && shade_(shot.aim) < 32) return {};
+  if (hidden_) {
+    const auto* shooter = world.find(shot.shooter);
+    if (shooter != nullptr && hidden_(*shooter)) return {};
+  }
+
+  const core::Entity* entity =
+      entities->resolve(classes->entity_path(shot.class_index, core::Season::base));
+  const EntityArt* art = art_for(entity);
+  if (art == nullptr) return {};
+  Cursor cursor;
+  cursor.pose = &art->base;
+  cursor.column = sim::facing_column({shot.aim.x - shot.origin.x, shot.aim.y - shot.origin.y},
+                                     entity->variations());
+  if (const core::EntityAnim* animation = entity->anim(1); animation != nullptr) {
+    const core::AnimTimeline timeline = entity->timeline(*animation);
+    if (timeline.valid()) {
+      if (const Pose* pose = art->for_slot(1); pose != nullptr) cursor.pose = pose;
+      cursor.row = timeline.row_of_step(
+          timeline.sample(draw_time_ - shot.launched, core::AnimRepeat::hold).step);
+    }
+  }
+  return cursor;
+}
+
+void WorldView::prepare_placement(const core::Entity* entity, core::PlayerId owner) {
+  const auto* art = art_for(entity);
+  if (art == nullptr) return;
+  for (const LayerArt& layer : art->base) {
+    Sheet& sheet = sheets_[static_cast<std::size_t>(layer.sheet)];
+    const auto* frame = sheet.sprite.at(0, 0);
+    if (frame == nullptr || !frame->region.valid()) {
+      (void)upload_sprite_frame(*renderer_, sheet.image, vfs_->pixel_store(), sheet.sprite, 0, 0);
+    }
+    (void)palette_for(layer.sheet, owner, true);
+  }
+  (void)renderer_->commit_uploads();
+}
+
+void WorldView::draw_placement(const core::Entity* entity, core::PlayerId owner,
+                               std::span<const sim::Point> positions, const Camera& camera) {
+  const auto* art = art_for(entity);
+  if (art == nullptr) return;
+  for (const sim::Point position : positions) {
+    const auto at = camera.project(position);
+    for (const LayerArt& layer : art->base) {
+      const Sheet& sheet = sheets_[static_cast<std::size_t>(layer.sheet)];
+      const auto* frame = sheet.sprite.at(0, 0);
+      if (frame == nullptr || !frame->region.valid()) continue;
+      renderer_->draw(frame->region, static_cast<float>(at.x + layer.offset_x + frame->left),
+                      static_cast<float>(at.y + layer.offset_y + frame->top),
+                      palette_for(layer.sheet, owner, false),
+                      Rgba{1.0f, 1.0f, 1.0f, sheet.shadow ? kShadowAlpha : 0.7f});
+    }
+  }
+}
+
 std::size_t WorldView::prepare(const sim::World& world, std::string* error) {
   if (vfs_ == nullptr || renderer_ == nullptr) return 0;
+  std::array<core::Rgb888, sim::kNeutralWildlife> colours{};
+  for (core::PlayerId owner = 0; owner < colours.size(); ++owner) {
+    colours[owner] = core::expand_x1r5g5b5(world.players().setup(owner).colour);
+  }
+  set_player_colors(colours);
   begin_view(world);
 
   stats_.objects = world.size();
@@ -490,15 +600,22 @@ std::size_t WorldView::prepare(const sim::World& world, std::string* error) {
   stats_.internal = 0;
   stats_.templates = 0;
 
+  const auto* combat = sim::combat_system_of(const_cast<sim::World&>(world));
+  const auto* classes = world.class_graph();
+  const auto military = classes == nullptr ? core::kNoClass : classes->lookup("Military");
   std::size_t staged = 0;
   for (const sim::WorldObject& object : world.objects()) {
     if (hidden_ && hidden_(object)) continue;
     const Cursor cursor = visible_cursor(object);
     if (cursor.pose == nullptr) continue;
 
+    const auto tint = veteran_tint(world, combat, military, object);
+    const int brightness = gate_highlight_ && object.object->is_a(core::NativeClass::gate)
+                               ? gate_highlight_(object.id) : 0;
     for (const LayerArt& layer : *cursor.pose) {
       Sheet& sheet = sheets_[static_cast<std::size_t>(layer.sheet)];
-      const std::uint32_t row = wrap(cursor.row, sheet.sprite.rows);
+      const std::uint32_t row = wrap(building_row(object, cursor.row, sheet.sprite.rows),
+                                     sheet.sprite.rows);
       const std::uint32_t column = wrap(cursor.column, sheet.sprite.columns);
 
       const SpriteFrame* before = sheet.sprite.at(row, column);
@@ -511,9 +628,30 @@ std::size_t WorldView::prepare(const sim::World& world, std::string* error) {
       // Palette rows are staged too, and a row created while a draw list was
       // being built would be sampled a frame before it existed -- the sprite
       // comes out of the shader as whatever the lookup texture happened to
-      // hold, which is memorably white. So every (sheet, owner) pairing the
+      // hold, which is memorably white. So every palette variant the
       // scene can ask for is claimed here, and `draw` only ever reads back.
-      (void)palette_for(layer.sheet, object.state.owner, true);
+      (void)palette_for(layer.sheet, object.state.owner, true, tint, brightness);
+    }
+  }
+
+  if (combat != nullptr) {
+    for (const auto visuals : {combat->projectiles(), combat->impact_effects()}) {
+      for (const sim::Projectile& shot : visuals) {
+        const Cursor cursor = projectile_cursor(world, shot);
+        if (cursor.pose == nullptr) continue;
+        for (const LayerArt& layer : *cursor.pose) {
+          Sheet& sheet = sheets_[static_cast<std::size_t>(layer.sheet)];
+          const auto row = wrap(cursor.row, sheet.sprite.rows);
+          const auto column = wrap(cursor.column, sheet.sprite.columns);
+          const SpriteFrame* frame = sheet.sprite.at(row, column);
+          if ((frame == nullptr || !frame->region.valid()) &&
+              upload_sprite_frame(*renderer_, sheet.image, vfs_->pixel_store(),
+                                  sheet.sprite, row, column) != nullptr) {
+            ++staged;
+            ++stats_.frames;
+          }
+        }
+      }
     }
   }
 
@@ -578,6 +716,9 @@ void WorldView::build(const sim::World& world, const Camera& camera) {
   stats_.templates = 0;
   stats_.culled = 0;
 
+  const auto* combat = sim::combat_system_of(const_cast<sim::World&>(world));
+  const auto* classes = world.class_graph();
+  const auto military = classes == nullptr ? core::kNoClass : classes->lookup("Military");
   for (const sim::WorldObject& object : world.objects()) {
     // What the fog hides is neither drawn nor picked. `prepare` skipped it
     // from the day the fog was drawn and this did not, so an enemy standing in
@@ -612,7 +753,12 @@ void WorldView::build(const sim::World& world, const Camera& camera) {
       ++stats_.culled;
       continue;
     }
-    const float shade = shade_ ? static_cast<float>(shade_(ground)) / 32.0F : 1.0F;
+    const std::int32_t light = object_shade_ ? object_shade_(object, ground)
+                                           : (shade_ ? shade_(ground) : 32);
+    const float shade = static_cast<float>(light) / 32.0F;
+    const auto tint = veteran_tint(world, combat, military, object);
+    const int brightness = gate_highlight_ && object.object->is_a(core::NativeClass::gate)
+                               ? gate_highlight_(object.id) : 0;
     // Two per-layer offsets the original's visuals carry and the entity data
     // does not: a gate's portcullis raised by its position (`sim/gate.hpp`),
     // and a bird's body lifted by its altitude above the ground while its
@@ -620,15 +766,19 @@ void WorldView::build(const sim::World& world, const Camera& camera) {
     // and neither is worked out here. They move the picture and not the sort
     // key: the original writes them beside the layer's own offset, and what
     // its depth sort does with them is not read.
+    const bool gate = object.object->is_a(core::NativeClass::gate);
     const std::int32_t raise = sim::gate_raise(object, draw_time_);
     const std::int32_t lift = sim::flying_lift(world, drawn.flight, drawn.elapsed);
     placed_.push_back(Placed{&object, at, lift});
 
     for (const LayerArt& layer : *cursor.pose) {
       Sheet& sheet = sheets_[static_cast<std::size_t>(layer.sheet)];
-      const SpriteFrame* frame =
-          sheet.sprite.at(wrap(cursor.row, sheet.sprite.rows),
-                          wrap(cursor.column, sheet.sprite.columns));
+      const bool portcullis = gate && layer.declared == sim::kGateLayer;
+      if (portcullis && object.state.damage_state == 3 && sheet.sprite.rows != 4) continue;
+      // Fortifications carry their four damage poses in the base sheets.
+      const auto row = building_row(object, cursor.row, sheet.sprite.rows);
+      const SpriteFrame* frame = sheet.sprite.at(wrap(row, sheet.sprite.rows),
+                                                  wrap(cursor.column, sheet.sprite.columns));
       // Not staged, or an RGB555 sheet an index atlas cannot hold. Either way
       // there is nothing to sample, and drawing an invalid region would sample
       // whatever else is in the page.
@@ -648,7 +798,7 @@ void WorldView::build(const sim::World& world, const Camera& camera) {
       // arithmetic at all.
       item.x = static_cast<float>(at.x + layer.offset_x + frame->left);
       std::int32_t rise = 0;
-      if (layer.declared == sim::kGateLayer) rise += raise;
+      if (portcullis && object.state.damage_state != 3) rise += raise;
       if (sim::flying_lifts_layer(layer.z)) rise += lift;
       item.y = static_cast<float>(at.y + layer.offset_y + frame->top - rise);
       item.width = static_cast<float>(frame->region.width);
@@ -662,7 +812,7 @@ void WorldView::build(const sim::World& world, const Camera& camera) {
             "id %u sheet %d grid %ux%u row %u col %u region p%u %u,%u %ux%u lt %d,%d "
             "off %d,%d layer %u z %d at %.0f,%.0f\n",
             object.id, layer.sheet, sheet.sprite.rows, sheet.sprite.columns,
-            wrap(cursor.row, sheet.sprite.rows), wrap(cursor.column, sheet.sprite.columns),
+            wrap(row, sheet.sprite.rows), wrap(cursor.column, sheet.sprite.columns),
             frame->region.page, frame->region.x, frame->region.y, frame->region.width,
             frame->region.height, frame->left, frame->top, layer.offset_x, layer.offset_y,
             layer.declared, layer.z, item.x, item.y);
@@ -675,10 +825,47 @@ void WorldView::build(const sim::World& world, const Camera& camera) {
         item.palette = sheet.sprite.neutral;
         item.modulate = Rgba{1.0F, 1.0F, 1.0F, kShadowAlpha};
       } else {
-        item.palette = palette_for(layer.sheet, object.state.owner, false);
+        item.palette = palette_for(layer.sheet, object.state.owner, false, tint, brightness);
         item.modulate = Rgba{shade, shade, shade, 1.0F};
       }
       items_.push_back(item);
+    }
+  }
+
+  if (combat != nullptr) {
+    for (const auto visuals : {combat->projectiles(), combat->impact_effects()}) {
+      for (const sim::Projectile& shot : visuals) {
+        const Cursor cursor = projectile_cursor(world, shot);
+        if (cursor.pose == nullptr) continue;
+        const auto elapsed = draw_time_ - shot.launched;
+        const auto duration = shot.impact - shot.launched;
+        const auto interpolate = [elapsed, duration](std::int32_t from, std::int32_t to) {
+          return from + static_cast<std::int32_t>((static_cast<std::int64_t>(to) - from) *
+                                                  elapsed / duration);
+        };
+        const ScreenPoint at = camera.project({interpolate(shot.origin.x, shot.aim.x),
+                                               interpolate(shot.origin.y, shot.aim.y)});
+        for (const LayerArt& layer : *cursor.pose) {
+          const Sheet& sheet = sheets_[static_cast<std::size_t>(layer.sheet)];
+          const SpriteFrame* frame = sheet.sprite.at(wrap(cursor.row, sheet.sprite.rows),
+                                                     wrap(cursor.column, sheet.sprite.columns));
+          if (frame == nullptr || !frame->region.valid()) continue;
+          DrawItem item;
+          item.bin = static_cast<std::uint32_t>(zbins_.bin_for(layer.z));
+          item.order = static_cast<std::uint32_t>(items_.size());
+          item.sort_x = at.x + layer.sort_offset_x;
+          item.sort_y = at.y + layer.sort_offset_y;
+          item.x = static_cast<float>(at.x + layer.offset_x + frame->left);
+          item.y = static_cast<float>(at.y + layer.offset_y + frame->top);
+          item.width = static_cast<float>(frame->region.width);
+          item.height = static_cast<float>(frame->region.height);
+          item.region = frame->region;
+          item.palette = sheet.sprite.neutral;
+          item.shadow = sheet.shadow;
+          item.modulate = Rgba{1.0F, 1.0F, 1.0F, sheet.shadow ? kShadowAlpha : 1.0F};
+          items_.push_back(item);
+        }
+      }
     }
   }
 
@@ -786,16 +973,39 @@ std::size_t WorldView::draw(const sim::World& world, const Camera& camera,
     for (const Marked& mark : marked) {
       if (mark.marks.ring < 0) continue;
       const SelectionRings::Ring* ring = rings_->for_radius(mark.marks.selection_radius);
-      if (ring == nullptr) continue;
       // Centred on the anchor. A reading: the draw places the image by a
       // point the image reports (0x0062b63a), which has not been read; every
       // ring is drawn centred in its frame. A bird's rises with its body: the
       // draw adds the offset its visual update stored beside the body's
       // (`sim::flying_lift`), which the bar below does not.
       const std::int32_t centre_y = mark.at.y - mark.lift;
-      renderer.draw_mask(ring->region, static_cast<float>(mark.at.x - ring->width / 2),
-                         static_cast<float>(centre_y - ring->height / 2),
-                         rgb555(static_cast<std::uint16_t>(mark.marks.ring)));
+      const auto colour = rgb555(static_cast<std::uint16_t>(mark.marks.ring));
+      if (ring != nullptr) {
+        renderer.draw_mask(ring->region, static_cast<float>(mark.at.x - ring->width / 2),
+                           static_cast<float>(centre_y - ring->height / 2), colour);
+      } else {
+        // Imperivm II's packs lack the later edition's selection sprites.
+        const auto radius = std::clamp(mark.marks.selection_radius, 5, kSpriteMargin);
+        const auto depth = std::max(3, core::world_to_screen_y(radius / 2));
+        const auto dot = [&](int x, int y) {
+          renderer.fill_rect(static_cast<float>(mark.at.x + x),
+                             static_cast<float>(centre_y + y), 1.0F, 1.0F, colour);
+        };
+        const auto edge = [](int offset, int axis, int other_axis) {
+          const double ratio = static_cast<double>(offset) / axis;
+          return static_cast<int>(std::lround(other_axis * std::sqrt(1.0 - ratio * ratio)));
+        };
+        for (int x = -radius; x <= radius; ++x) {
+          const int y = edge(x, radius, depth);
+          dot(x, -y);
+          dot(x, y);
+        }
+        for (int y = -depth; y <= depth; ++y) {
+          const int x = edge(y, depth, radius);
+          dot(-x, y);
+          dot(x, y);
+        }
+      }
       static const bool trace = std::getenv("IMPERIVM_DEBUG_VIEW") != nullptr;
       if (trace) std::printf("ring id %u at %d,%d\n", mark.id, mark.at.x, centre_y);
       ++stats_.rings;

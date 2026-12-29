@@ -14,6 +14,7 @@ headless (`conftest.py` sets `IMPERIVM_HEADLESS=1`).
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -22,6 +23,7 @@ import pytest
 
 import corpus
 from conftest import requires_game
+from imperivm import png
 
 pytestmark = requires_game
 
@@ -35,7 +37,7 @@ OVERLAYS = re.compile(r"^overlays:\s+band (\d+), rings (\d+), bars (\d+) \(mode 
 
 
 @pytest.fixture(scope="module")
-def app(game_dir) -> Path:
+def app() -> Path:
     candidates = [
         path
         for directory in corpus.tool_directories()
@@ -43,14 +45,14 @@ def app(game_dir) -> Path:
     ]
     if not candidates:
         pytest.skip("the app is not built")
-    if not (game_dir / ALESIA).is_file():
-        pytest.skip(f"{ALESIA} is not in this installation")
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
 def run(app: Path, game_dir: Path, tmp_path: Path, steps: list[str],
         extra: tuple[str, ...] = ()) -> tuple[str, list[tuple[int, ...]]]:
     """One paused run of Alesia's opening; the `overlays:` line of every shot."""
+    if not (game_dir / ALESIA).is_file():
+        pytest.skip(f"{ALESIA} is not in this installation")
     script = ";".join(["key:P", "wait:3", *steps])
     done = subprocess.run(
         [str(app), "--game", str(game_dir), "--map", ALESIA, "--play", *SIZE, *extra,
@@ -60,6 +62,137 @@ def run(app: Path, game_dir: Path, tmp_path: Path, steps: list[str],
     out = done.stdout + done.stderr
     assert done.returncode == 0, out[-2000:]
     return out, [tuple(map(int, m.groups())) for m in OVERLAYS.finditer(done.stdout)]
+
+
+def test_numantia_unit_selection_adds_white_pixels(app, game_dir, tmp_path):
+    map_path = "Adventures/Numantia.BFHP"
+    if not (game_dir / map_path).is_file():
+        pytest.skip(f"{map_path} is not in this installation")
+    before = tmp_path / "before.png"
+    selected = tmp_path / "selected.png"
+    script = (
+        f"wait:6;key:P;look:class:Unit;wait:5;shot:{before};"
+        f"select:class:Unit;wait:5;shot:{selected}"
+    )
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", map_path,
+         "--play", "--player", "0", "--no-fog", *SIZE, "--frames", "40", "--input", script],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert done.returncode == 0, done.stderr
+    assert [m.group(2) for m in OVERLAYS.finditer(done.stdout)] == ["0", "1"]
+    unmarked, marked = png.read(before), png.read(selected)
+
+    def white_at(image, x, y):
+        offset = (y * image.width + x) * image.channels
+        return image.pixels[offset:offset + 3] == bytes((255, 255, 255))
+
+    assert sum(
+        white_at(marked, x, y) and not white_at(unmarked, x, y)
+        for y in range(374, 396)
+        for x in range(488, 536)
+    ) > 10
+
+
+def test_numantia_same_class_group_shows_a_counted_portrait(app, game_dir, tmp_path):
+    map_path = "Adventures/Numantia.BFHP"
+    if not (game_dir / map_path).is_file():
+        pytest.skip(f"{map_path} is not in this installation")
+    selected = tmp_path / "group.png"
+    cleared = tmp_path / "empty.png"
+    script = (
+        f"wait:6;key:P;select:600,601,602;wait:5;shot:{selected};"
+        f"press:Holder@0;wait:4;select:;wait:4;shot:{cleared}"
+    )
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", map_path,
+         "--play", "--player", "0", *SIZE, "--frames", "55", "--input", script],
+        capture_output=True, text=True, timeout=45,
+        env={**os.environ, "IMPERIVM_INFOBAR": "1"},
+    )
+    assert done.returncode == 0, done.stderr
+    assert re.search(r'^infobar: holder 0 icon \S+ number "3" selects 600 601 602$',
+                     done.stdout, re.M), done.stdout
+    assert "holder: 3 of 3 selected in place: 600 601 602" in done.stdout
+    roster, empty = png.read(selected), png.read(cleared)
+    def portrait(image):
+        return b"".join(
+            image.pixels[(y * image.width + 515) * image.channels:
+                         (y * image.width + 565) * image.channels]
+            for y in range(15, 70)
+        )
+
+    assert portrait(roster) != portrait(empty)
+
+
+def test_numantia_uses_red_team_colours_on_units_and_buildings(app, game_dir, tmp_path):
+    map_path = "Adventures/Numantia.BFHP"
+    if not (game_dir / map_path).is_file():
+        pytest.skip(f"{map_path} is not in this installation")
+    unit = tmp_path / "unit.png"
+    hall = tmp_path / "hall.png"
+    script = f"wait:7;key:P;look:600;wait:5;shot:{unit};look:class:BaseTownhall;wait:6;shot:{hall}"
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", map_path, "--play",
+         "--player", "0", "--no-fog", *SIZE, "--frames", "45", "--input", script],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert done.returncode == 0, done.stderr
+
+    for path, bounds in ((unit, (485, 335, 540, 392)), (hall, (424, 135, 567, 248))):
+        image = png.read(path)
+        left, top, right, bottom = bounds
+        red_pixels = 0
+        for y in range(top, bottom):
+            for x in range(left, right):
+                offset = (y * image.width + x) * image.channels
+                red, green, blue = image.pixels[offset:offset + 3]
+                red_pixels += red > 100 and red > 2 * max(green, blue)
+        assert red_pixels > 150, path
+
+
+def test_numantia_move_feedback_and_empty_hud(app, game_dir, tmp_path):
+    map_path = "Adventures/Numantia.BFHP"
+    if not (game_dir / map_path).is_file():
+        pytest.skip(f"{map_path} is not in this installation")
+    empty, empty_click, unit, move, later, cleared = (
+        tmp_path / f"{name}.png"
+        for name in ("empty", "empty-click", "unit", "move", "later", "cleared")
+    )
+    script = (
+        f"wait:6;key:P;look:class:Unit;wait:5;shot:{empty};"
+        f"rclick:700,655;wait:2;shot:{empty_click};"
+        f"select:class:Unit;wait:4;shot:{unit};rclick:700,655;wait:3;shot:{move};"
+        f"wait:8;shot:{later};select:;wait:3;shot:{cleared}"
+    )
+    done = subprocess.run(
+        [str(app), "--headless", "--game", str(game_dir), "--map", map_path,
+         "--play", "--player", "0", "--no-fog", *SIZE, "--frames", "75", "--input", script],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert done.returncode == 0, done.stderr
+    assert re.search(r"^queue:.*\| move$", done.stdout, re.M), done.stdout
+
+    def region(path, left, top, right, bottom):
+        image = png.read(path)
+        return b"".join(
+            image.pixels[(y * image.width + left) * image.channels:
+                         (y * image.width + right) * image.channels]
+            for y in range(top, bottom)
+        )
+
+    def ground(path):
+        return region(path, 670, 625, 730, 685)
+
+    def hud(path):
+        return region(path, 0, 0, 275, 75)
+
+    assert ground(empty) == ground(empty_click)
+    assert ground(unit) != ground(move)
+    assert ground(move) != ground(later)
+    assert ground(cleared) == ground(unit)
+    assert hud(empty) != hud(unit)
+    assert hud(cleared) == hud(empty)
 
 
 def test_the_band_is_drawn_while_held_and_the_selection_is_ringed(app, game_dir, tmp_path):

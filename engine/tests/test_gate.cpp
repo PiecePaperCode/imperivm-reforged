@@ -31,6 +31,7 @@
 #include "imperivm/core/sim/command.hpp"
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/gate.hpp"
+#include "imperivm/core/sim/orders.hpp"
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/host_context.hpp"
 #include "imperivm/core/sim/movement.hpp"
@@ -237,6 +238,33 @@ TEST(a_gate_lets_units_through_above_twenty_and_is_open_only_at_seventy) {
   CHECK(!gate_fully_open(*f.world.find(unit), t));
 }
 
+TEST(a_gate_without_a_type_ten_marker_blocks_at_its_map_position) {
+  GateField field;
+  std::string xml(kGateEntity);
+  const std::string marker = R"(<point idx="2" type="10" x="0" y="0"/>)";
+  xml.erase(xml.find(marker), marker.size());
+  const auto entity = Entity::parse(bytes_of(xml));
+  REQUIRE(entity.ok());
+  auto& gate = field.gate_slot();
+  gate.object->entity = &entity.value();
+
+  Point a, b;
+  REQUIRE(gate_axis(gate, a, b));
+  CHECK(a == (Point{960, 1000}));
+  CHECK(b == (Point{1040, 1000}));
+  const Point route[] = {kSouth, Point{1000, 700}};
+  CHECK(route_crossing(route, a, b) == 300);
+  CHECK(!gate_lets_through(gate, field.world.time()));
+  gate.state.damage_state = 3;
+  CHECK(gate_lets_through(gate, field.world.time()));
+
+  field.world.set_health(field.gate, 0);
+  CHECK(is_selectable(field.world, field.gate));
+  Selection selection;
+  REQUIRE(selection.add(field.gate));
+  CHECK(selection.prune(field.world) == 0);
+}
+
 /// 0x00417ed0 over 0x0040aab0: the first leg that meets the segment, ends
 /// included, and the distance to the meeting point -- each leg's length and
 /// the last piece rounded down on their own, the point itself truncated.
@@ -336,7 +364,7 @@ TEST(the_gate_lines_follow_the_gates_and_list_each_cell_once) {
   CHECK(line->cells.size() == 12);  // x 60..65, rows 62 and 63
 
   // A third type-7 marker is the axis's second end: 0x005293f0 keeps the
-  // first and overwrites the second; with no type-10 marker, untranslated.
+  // first and overwrites the second. A markerless axis is still placed at the gate.
   const Result<Entity> three = Entity::parse(bytes_of(
       "<entity name=\"g\" type=\"vx/building\" variations=\"1\" pass_file=\"\" radius=\"1\">"
       "<points><point idx=\"1\" type=\"7\" x=\"-40\" y=\"0\"/>"
@@ -349,8 +377,8 @@ TEST(the_gate_lines_follow_the_gates_and_list_each_cell_once) {
   f.world.advance(100);
   REQUIRE(f.world.gate_lines().lines().size() == 2);
   CHECK(f.world.gate_lines().lines()[1].gate == late);
-  CHECK((f.world.gate_lines().lines()[1].a == Point{-40, 0}));
-  CHECK((f.world.gate_lines().lines()[1].b == Point{40, 0}));
+  CHECK((f.world.gate_lines().lines()[1].a == Point{460, 500}));
+  CHECK((f.world.gate_lines().lines()[1].b == Point{540, 500}));
   // A gate that goes takes its line with it.
   REQUIRE(f.world.despawn(f.gate));
   f.world.advance(100);

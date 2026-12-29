@@ -407,6 +407,52 @@ TEST(the_stride_is_the_walk_animations_step_for_a_march_member_too) {
   CHECK(field.move(member).route.stride == 40);
 }
 
+TEST(an_open_field_march_preserves_the_rows_of_a_group_without_a_hero) {
+  Field f;
+  std::vector<ObjectId> units;
+  std::vector<Point> starts;
+  // Rear ranks get their timer first. Each step approaches the previous
+  // position of the soldier ahead, who is taking the same diagonal step.
+  for (int row = 0; row < 4; ++row) {
+    for (int col = 0; col < 7; ++col) {
+      starts.push_back({1000 + col * 40, 1000 + row * 40});
+      units.push_back(f.unit("Soldier", starts.back()));
+      f.world.set_owner(units.back(), 1);
+    }
+  }
+  for (std::size_t i = 0; i < units.size(); ++i) {
+    f.movement.order_goto(f.world, units[i], {starts[i].x - 600, starts[i].y + 800}, 0);
+  }
+  bool aligned = true;
+  for (int tick = 0; tick < 110; ++tick) {
+    f.world.advance(100);
+    const auto lead = f.at(units.front());
+    for (std::size_t i = 1; i < units.size(); ++i) {
+      const auto p = f.at(units[i]);
+      aligned &= p.x - lead.x == starts[i].x - starts.front().x &&
+                 p.y - lead.y == starts[i].y - starts.front().y;
+    }
+  }
+  CHECK(aligned);
+  CHECK(f.movement.avoidance().holds == 0);
+  CHECK(f.movement.avoidance().sidesteps == 0);
+  CHECK(f.at(units.front()) == (Point{400, 1800}));
+}
+
+TEST(a_delayed_front_rank_still_blocks_a_parallel_step) {
+  Field f;
+  const auto rear = f.unit("Soldier", {1000, 1000});
+  const auto front = f.unit("Soldier", {1040, 1000});
+  f.world.set_owner(rear, 1);
+  f.world.set_owner(front, 1);
+  f.movement.order_goto(f.world, rear, {1800, 1000}, 0);
+  f.movement.order_goto(f.world, front, {1840, 1000}, 0);
+  f.world.arm_anim_timer(front, f.world.time(), 500);
+  f.world.advance(10);
+  CHECK(f.at(front) == (Point{1040, 1000}));
+  CHECK(f.at(rear) != f.at(front));
+}
+
 TEST(a_standing_unit_is_walked_round_at_once_and_draws_nothing) {
   Field field;
   // Steps of 40 from x = 100 end on x = 500, where the stander is. Tested
@@ -1409,6 +1455,27 @@ TEST(a_lock_is_the_route_end_and_goes_with_the_route) {
   field.movement.stop(field.world, walker);
   CHECK(!field.movement.owned_lock(field.world, walker, lock));
   CHECK(field.movement.spot_free(field.world, other, Point{910, 500}, 15));
+}
+
+TEST(route_endpoint_search_handles_shared_columns_and_retargeting) {
+  Field field;
+  const auto a = field.unit("Soldier", Point{100, 500});
+  const auto b = field.unit("Soldier", Point{100, 700});
+  const auto other = field.unit("Soldier", Point{300, 300});
+  const auto free_at = [&](Point p) {
+    return field.movement.spot_free(field.world, other, p, 15);
+  };
+  field.movement.order_goto(field.world, a, Point{900, 500}, 0, 0, kNoObject, true);
+  field.movement.order_goto(field.world, b, Point{900, 700}, 0, 0, kNoObject, true);
+  CHECK(!free_at({900, 500}));
+  CHECK(!free_at({900, 700}));
+  field.movement.order_goto(field.world, a, Point{600, 500}, 0, 0, kNoObject, true);
+  CHECK(free_at({900, 500}));
+  CHECK(!free_at({600, 500}));
+  CHECK(!free_at({900, 700}));
+  field.movement.forget(b);
+  CHECK(free_at({900, 700}));
+  CHECK(!free_at({600, 500}));
 }
 
 TEST(a_class_that_ignores_passability_owns_no_lock) {

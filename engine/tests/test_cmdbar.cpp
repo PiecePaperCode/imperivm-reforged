@@ -3,6 +3,7 @@
 // shaped like the shipped ones.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <map>
 #include <string>
@@ -65,6 +66,17 @@ ClassGraph graph_of() {
       R"(<class id="RHouse" parent="RepairableBuilding" cpp_class="CVXBuilding"/>)",
       // A building whose rows issue themselves through a `groupdispatch=`.
       R"(<class id="RArena" parent="Building" cpp_class="CVXBuilding"><properties maxhealth="3000"/></class>)",
+      R"(<class id="BaseTownhall" parent="Building" cpp_class="CVXTownHall"><properties maxhealth="5000"/><method sig="createfoodmulesmall" vs="idle.vs"/></class>)",
+      R"(<class id="ITownhall" parent="BaseTownhall" cpp_class="CVXTownHall"/>)",
+      R"(<class id="BaseVillage" parent="Building" cpp_class="CVXBuilding"><properties maxhealth="3000"/></class>)",
+      R"(<class id="IVillage" parent="BaseVillage" cpp_class="CVXBuilding"/>)",
+      R"(<class id="RVillage" parent="BaseVillage" cpp_class="CVXBuilding"/>)",
+      R"(<class id="GVillage" parent="BaseVillage" cpp_class="CVXBuilding"/>)",
+      R"(<class id="CVillage" parent="BaseVillage" cpp_class="CVXBuilding"/>)",
+      R"(<class id="Outpost" parent="Building" cpp_class="CVXOutpost"><properties maxhealth="3000"/></class>)",
+      R"(<class id="BaseShipyard" parent="Building" cpp_class="CVXTownHall"><properties maxhealth="3000"/></class>)",
+      R"(<class id="RShipyard1" parent="BaseShipyard" cpp_class="CVXTownHall"/>)",
+      R"(<class id="Wagon" parent="Unit" cpp_class="CVXUnit"/>)",
       // A hero and the warriors that follow him, for the Detach row.
       R"(<class id="RVeles" parent="Unit" cpp_class="CVXUnit"/>)",
       R"(<class id="RHero" parent="Unit" cpp_class="CVXHero"/>)",
@@ -139,6 +151,40 @@ constexpr std::string_view kCommands = R"(<commands>
 </cmd>
 </commands>)";
 
+constexpr std::string_view kSettlementCommands = R"(<commands>
+<cmd name="createfoodmule1" method="createfoodmulesmall" mod="yes" groupverifier="verify_never.vs" button="actions/Create Mule Food.bmp">
+  <src obj="BaseVillage"/><src obj="BaseTownhall"/><src obj="Outpost"/><src obj="BaseShipyard"/>
+</cmd>
+<cmd name="createfoodmule2" method="createfoodmulebig" mod="no" groupverifier="verify_always.vs" button="actions/Create Mule Food.bmp">
+  <src obj="BaseVillage"/><src obj="BaseTownhall"/><src obj="Outpost"/><src obj="BaseShipyard"/>
+</cmd>
+<cmd name="creategoldmule1" method="creategoldmulesmall" mod="yes" groupverifier="verify_never.vs" button="actions/Create Mule Gold.bmp">
+  <src obj="BaseVillage"/><src obj="BaseTownhall"/><src obj="Outpost"/><src obj="BaseShipyard"/>
+</cmd>
+<cmd name="creategoldmule2" method="creategoldmulebig" mod="no" groupverifier="verify_always.vs" button="actions/Create Mule Gold.bmp">
+  <src obj="BaseVillage"/><src obj="BaseTownhall"/><src obj="Outpost"/><src obj="BaseShipyard"/>
+</cmd>
+<cmd name="createfoodboat1" method="createfoodboatsmall" mod="yes" button="actions/Boat Food.bmp" groupverifier="verify_never.vs"><src obj="BaseShipyard"/></cmd>
+<cmd name="createfoodboat2" method="createfoodboatbig" mod="no" button="actions/Boat Food.bmp" groupverifier="verify_always.vs"><src obj="BaseShipyard"/></cmd>
+<cmd name="creategoldboat1" method="creategoldboatsmall" mod="yes" button="actions/Boat Gold.bmp" groupverifier="verify_never.vs"><src obj="BaseShipyard"/></cmd>
+<cmd name="creategoldboat2" method="creategoldboatbig" mod="no" button="actions/Boat Gold.bmp" groupverifier="verify_always.vs"><src obj="BaseShipyard"/></cmd>
+<cmd name="loadgold1" method="loadgoldbig" mod="no" button="actions/Load Gold.bmp"><src obj="Wagon"/></cmd>
+<cmd name="loadgold2" method="loadgoldsmall" mod="yes" button="actions/Load Gold.bmp"><src obj="Wagon"/></cmd>
+<cmd name="loadfood1" method="loadfoodbig" mod="no" button="actions/Load Food.bmp"><src obj="Wagon"/></cmd>
+<cmd name="loadfood2" method="loadfoodsmall" mod="yes" button="actions/Load Food.bmp"><src obj="Wagon"/></cmd>
+<cmd name="buildship" method="build_ship" traincommand="yes" button="actions/Ship.bmp"><src obj="BaseShipyard"/></cmd>
+<cmd name="tribute" button="states/tribute.bmp"><cmdtext target="BaseTownhall"/><src obj="BaseVillage"/><src obj="Outpost"/><src obj="BaseShipyard"/></cmd>
+<cmd name="stoptribute" button="states/Stop Tribute.bmp"><src obj="BaseVillage"/><src obj="Outpost"/><src obj="BaseShipyard"/></cmd>
+<cmd name="Outpost Attack" method="attack" button="Actions/Attack.bmp"><cmdtext target="Unit"/><src obj="Outpost"/></cmd>
+<cmd name="autotrain_start_i" method="autotrain_start" groupverifier="verify_always.vs" button="actions/autotrainingStart.bmp"><src obj="ITownhall"/></cmd>
+<cmd name="autotrain_stop_i" method="autotrain_stop" groupverifier="verify_never.vs" button="actions/autotrainingStop.bmp"><src obj="ITownhall"/></cmd>
+<cmd name="townhall_military_training" method="military_training" button="actions/Military training.bmp"><src obj="BaseTownhall"/></cmd>
+<cmd name="trainpeasantr" method="trainpeasant" button="actions/train peasant.bmp"><src obj="RVillage"/></cmd>
+<cmd name="trainpeasantg" method="trainpeasant" button="actions/train peasant.bmp"><src obj="GVillage"/></cmd>
+<cmd name="trainpeasantc" method="trainpeasant" button="actions/train peasant.bmp"><src obj="CVillage"/></cmd>
+<cmd name="trainpeasanti" method="trainpeasant" button="actions/train peasant.bmp"><src obj="IVillage"/></cmd>
+</commands>)";
+
 constexpr std::string_view kMap = R"(<mapobject>
 	<scriptobj class="RHastatus" num="0" player="1" x="100" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
 	<scriptobj class="RSentry" num="1" player="1" x="200" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
@@ -154,6 +200,17 @@ constexpr std::string_view kMap = R"(<mapobject>
 	<scriptobj class="RBlacksmith" num="11" player="1" x="1200" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
 </mapobject>)";
 
+constexpr std::string_view kSettlementMap = R"(<mapobject>
+  <scriptobj class="ITownhall" num="0" player="1" x="100" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+  <scriptobj class="IVillage" num="1" player="1" x="200" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+  <scriptobj class="Outpost" num="2" player="1" x="300" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+  <scriptobj class="RShipyard1" num="3" player="1" x="400" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+  <scriptobj class="Wagon" num="4" player="1" x="500" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+  <scriptobj class="RVillage" num="5" player="1" x="600" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+  <scriptobj class="GVillage" num="6" player="1" x="700" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+  <scriptobj class="CVillage" num="7" player="1" x="800" y="100" flags="0xA0400002" dir.x="0" dir.y="1"/>
+</mapobject>)";
+
 /// An AI profile naming only its root script.
 constexpr const char* kAiProfile = "[Scripts]\nMain.vs = void\n";
 
@@ -167,7 +224,8 @@ struct Fixture {
 
   /// `extra` is a second commands file, read after the first; `map` the
   /// objects.
-  explicit Fixture(std::string_view extra = {}, std::string_view map = kMap) {
+  explicit Fixture(std::string_view extra = {}, std::string_view map = kMap,
+                   bool legacy_game = false) {
     if (!extra.empty()) command_docs.push_back(bytes_of(extra));
     register_all_hosts(registry);
     scripts.add("idle.vs", "//void, Obj This\nSleep(100000);\n");
@@ -182,6 +240,9 @@ struct Fixture {
                 "if (cmdparam != 'RHastatus') { reasonText = 'wrong param'; return false; }\n"
                 "if (cmdcost_gold != 50) { reasonText = 'wrong cost'; return false; }\n"
                 "return objs.count == 1;\n");
+    scripts.add("verify_always.vs",
+                "//bool, ObjList objs, str OUT reasonText\n"
+                "reasonText = '';\nreturn true;\n");
     scripts.add("repair.vs", "//void, Obj b\nSleep(100000);\n");
     // `RESEARCH.VS`'s shape: it waits out the row's `execdelay` in
     // `.Progress()`. Its `onfinish` records whether it was cancelled.
@@ -225,6 +286,7 @@ struct Fixture {
     inputs.map_objects = bytes_of(map);
     inputs.commands = command_docs;
     inputs.ai_profile = bytes_of(kAiProfile);
+    if (legacy_game) inputs.constants = bytes_of("[GamePlay]\nIndependentVillagePop=50\n");
     auto made = GameSession::create(registry, inputs, /*seed=*/1);
     REQUIRE(made.ok());
     session = std::move(made.value());
@@ -240,6 +302,19 @@ struct Fixture {
     selection.clear();
     for (const ObjectId id : ids) selection.add(id);
   }
+  [[nodiscard]] ObjectId object_of_class(std::string_view name) const {
+    const auto wanted = graph.lookup(name);
+    const auto objects = session->world().objects();
+    const auto found = std::find_if(objects.begin(), objects.end(), [wanted](const WorldObject& object) {
+      return object.class_index == wanted;
+    });
+    return found == objects.end() ? kNoObject : found->id;
+  }
+  void select_class(std::string_view name) {
+    const ObjectId id = object_of_class(name);
+    REQUIRE(id != kNoObject);
+    select({id});
+  }
   [[nodiscard]] const CommandQueue* queue(ObjectId id) {
     CommandSystem* commands = command_system(session->world());
     return commands == nullptr ? nullptr : commands->find(id);
@@ -247,6 +322,130 @@ struct Fixture {
 };
 
 }  // namespace
+
+TEST(cmdbar_imperivm_ii_shows_only_large_resource_transfers_on_settlements) {
+  Fixture f(kSettlementCommands, kSettlementMap, true);
+  std::vector<CommandButton> buttons;
+  const auto button = [&buttons](std::string_view name) -> const CommandButton* {
+    const auto found = std::find_if(buttons.begin(), buttons.end(), [name](const CommandButton& row) {
+      return row.name == name;
+    });
+    return found == buttons.end() ? nullptr : &*found;
+  };
+
+  f.select_class("ITownhall");
+  buttons = f.bar->describe(0);
+  CHECK(button("createfoodmule1") == nullptr);
+  CHECK(button("creategoldmule1") == nullptr);
+  CHECK(button("createfoodmule2") != nullptr);
+  CHECK(button("creategoldmule2") != nullptr);
+  CHECK(button("createfoodmule2")->enabled);
+  CHECK(button("townhall_military_training") != nullptr);
+  CHECK(button("autotrain_start_i") != nullptr);
+  REQUIRE(button("autotrain_stop_i") != nullptr);
+  CHECK(!button("autotrain_stop_i")->enabled);
+  CHECK(button("autotrain_stop_i")->reason == "Not now");
+  CHECK(f.bar->press(0, "createfoodmule1", CommandBar::Keys{}) == CommandBar::Press::unknown);
+  CHECK(f.bar->press(0, "createfoodmule2", CommandBar::Keys{}) == CommandBar::Press::issued);
+  CHECK(f.bar->check(0, "createfoodmule1") == CommandBar::Press::unknown);
+  CommandSystem* commands = command_system(f.session->world());
+  REQUIRE(commands != nullptr);
+  const CommandDef* small_mule = commands->table().find("createfoodmule1");
+  REQUIRE(small_mule != nullptr);
+  const std::array<ObjectId, 1> townhall{f.object_of_class("ITownhall")};
+  CHECK(commands->issue(f.session->world(), townhall, *small_mule, Point{}, kNoObject,
+                        true, false, 1, /*user=*/true) == 0);
+  CHECK(commands->issue(f.session->world(), townhall, *small_mule, Point{}, kNoObject,
+                        true, false, 1, /*user=*/false) == 1);
+
+  f.select_class("IVillage");
+  buttons = f.bar->describe(0);
+  CHECK(button("createfoodmule1") == nullptr);
+  CHECK(button("createfoodmule2") != nullptr);
+  CHECK(button("tribute") != nullptr);
+  CHECK(button("stoptribute") != nullptr);
+  CHECK(button("trainpeasanti") != nullptr);
+  CHECK(button("trainpeasantr") == nullptr);
+  CHECK(button("trainpeasantg") == nullptr);
+  CHECK(button("trainpeasantc") == nullptr);
+
+  const std::array<std::pair<std::string_view, std::string_view>, 3> other_villages{{
+      {"RVillage", "trainpeasantr"}, {"GVillage", "trainpeasantg"}, {"CVillage", "trainpeasantc"},
+  }};
+  for (const auto& [class_name, command_name] : other_villages) {
+    f.select_class(class_name);
+    buttons = f.bar->describe(0);
+    CHECK(button(command_name) != nullptr);
+    CHECK(button("trainpeasanti") == nullptr);
+  }
+
+  f.select_class("Outpost");
+  buttons = f.bar->describe(0);
+  CHECK(button("createfoodmule1") == nullptr);
+  CHECK(button("createfoodmule2") != nullptr);
+  CHECK(button("tribute") != nullptr);
+  CHECK(button("stoptribute") != nullptr);
+  CHECK(button("Outpost Attack") != nullptr);
+
+  f.select_class("RShipyard1");
+  buttons = f.bar->describe(0);
+  CHECK(button("createfoodmule2") != nullptr);
+  CHECK(button("createfoodboat1") == nullptr);
+  CHECK(button("creategoldboat1") == nullptr);
+  CHECK(button("createfoodboat2") != nullptr);
+  CHECK(button("creategoldboat2") != nullptr);
+  CHECK(button("createfoodboat2")->enabled);
+  CHECK(button("buildship") != nullptr);
+  CHECK(button("tribute") != nullptr);
+  CHECK(button("stoptribute") != nullptr);
+  CHECK(f.bar->press(0, "createfoodboat1", CommandBar::Keys{}) == CommandBar::Press::unknown);
+
+  f.select_class("Wagon");
+  buttons = f.bar->describe(0);
+  CHECK(button("loadgold1") != nullptr);
+  CHECK(button("loadfood1") != nullptr);
+  CHECK(button("loadgold2") == nullptr);
+  CHECK(button("loadfood2") == nullptr);
+
+  f.select({f.object_of_class("IVillage"), f.object_of_class("RShipyard1")});
+  buttons = f.bar->describe(0);
+  CHECK(button("createfoodmule2") != nullptr);
+  CHECK(button("tribute") != nullptr);
+  CHECK(button("createfoodboat2") == nullptr);
+  CHECK(button("Outpost Attack") == nullptr);
+}
+
+TEST(cmdbar_non_ii_keeps_authored_small_transfer_rows) {
+  Fixture f(kSettlementCommands, kSettlementMap);
+  f.select_class("ITownhall");
+  auto buttons = f.bar->describe(0);
+  CHECK(std::any_of(buttons.begin(), buttons.end(), [](const CommandButton& row) {
+    return row.name == "createfoodmule1";
+  }));
+  CommandSystem* commands = command_system(f.session->world());
+  REQUIRE(commands != nullptr);
+  const CommandDef* small_mule = commands->table().find("createfoodmule1");
+  REQUIRE(small_mule != nullptr);
+  CHECK(command_available_to_user(f.session->world(), *small_mule));
+  const std::array<ObjectId, 1> townhall{f.object_of_class("ITownhall")};
+  CHECK(commands->issue(f.session->world(), townhall, *small_mule, Point{}, kNoObject,
+                        true, false, 1, /*user=*/true) == 1);
+
+  f.select_class("RShipyard1");
+  buttons = f.bar->describe(0);
+  const auto small_boat = std::find_if(buttons.begin(), buttons.end(), [](const CommandButton& row) {
+    return row.name == "createfoodboat1";
+  });
+  REQUIRE(small_boat != buttons.end());
+  CHECK(!small_boat->enabled);
+  CHECK(small_boat->reason == "Not now");
+
+  f.select_class("Wagon");
+  buttons = f.bar->describe(0);
+  CHECK(std::any_of(buttons.begin(), buttons.end(), [](const CommandButton& row) {
+    return row.name == "loadgold2";
+  }));
+}
 
 TEST(cmdbar_offers_the_rows_the_selections_classes_declare) {
   Fixture f;

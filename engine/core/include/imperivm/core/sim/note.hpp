@@ -90,6 +90,10 @@ struct NoteDefinition {
   /// `locationx`/`locationy`. `(-1, -1)` is the shipped "nowhere", and 51 of
   /// the 122 declarations carry it.
   Point location{-1, -1};
+
+  [[nodiscard]] bool on_map(std::string_view name) const noexcept {
+    return !map.empty() && map == name && location.x >= 0 && location.y >= 0;
+  }
 };
 
 /// Every note a container declares.
@@ -109,7 +113,8 @@ class NoteCatalogue {
   /// A `<note>` with no `id` is skipped rather than stored, because nothing
   /// could ever name it; a duplicate id is skipped too, first-in wins, which
   /// is what a `std::map` insert does with a key it already holds.
-  [[nodiscard]] Result<std::size_t> add(std::span<const std::byte> xml);
+  [[nodiscard]] Result<std::size_t> add(std::span<const std::byte> xml,
+                                        bool legacy_location_pins = false);
 
   /// The definition `id` names, or null. Byte-exact and case-sensitive, as the
   /// original's `std::map<std::string, ...>` lookup is.

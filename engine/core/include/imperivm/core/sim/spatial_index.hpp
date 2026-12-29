@@ -40,6 +40,7 @@
 // read against a grid sweep, put back into spawn (id) order; see
 // `SweepOrder` in `sim/world.hpp`.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -139,6 +140,9 @@ class SpatialIndex {
   [[nodiscard]] static std::int32_t axis_cell(std::int64_t v) noexcept;
   void unfile_cell(WorldObject& slot) noexcept;
 
+  // One bit per cell, in the same row-major order as the grid walk.
+  static_assert(kCellsPerSide % 64 == 0);
+  std::array<std::uint64_t, kCells / 64> occupied_{};
   std::vector<std::vector<Entry>> cells_;
   std::uint64_t next_arrival_ = 1;
 };

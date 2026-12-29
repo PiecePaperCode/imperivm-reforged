@@ -97,6 +97,7 @@
 #include <vector>
 
 #include "imperivm/core/script/host.hpp"
+#include "imperivm/core/sim/lsa.hpp"
 #include "imperivm/core/sim/system.hpp"
 
 namespace imperivm::core::sim {
@@ -296,8 +297,9 @@ std::size_t unboarding_points(World& world, Point centre, std::vector<Point>& ou
 /// `Ship::UnboardAllUnits`'s body (0x005c84b0): every passenger onto a random
 /// free land point nearby, in the holder's order, until the points run out.
 /// Shared with `Ship::ApplyAiTransport`, which lands the ship's passengers
-/// the same way before it orders their squads on. Returns how many landed.
-std::size_t unboard_all(World& world, ObjectId ship);
+/// the same way before it orders their squads on. With a designated shore,
+/// wait for enough spots there for every passenger. Returns how many landed.
+std::size_t unboard_all(World& world, ObjectId ship, LsaId shore = kNoLsa);
 
 /// 0x005c81d0: one point drawn uniformly from `points` with the world
 /// generator and removed, the rest keeping their order. `kHeldPosition` for an

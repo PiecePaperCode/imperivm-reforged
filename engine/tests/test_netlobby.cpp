@@ -239,6 +239,15 @@ TEST(a_roster_survives_the_wire_and_says_it_is_a_roster) {
   }
 }
 
+TEST(a_neural_computer_seat_survives_the_lobby_wire) {
+  Start roster = sample_roster();
+  roster.rows[2].difficulty = 6;
+  Start back;
+  REQUIRE(decode(encode(roster, false), back) == DecodeStatus::ok);
+  CHECK(back.rows[2].type == SeatRow::Type::computer);
+  CHECK(back.rows[2].difficulty == 6);
+}
+
 TEST(a_start_never_carries_an_open_seat) {
   // A lobby may wait for a joiner; a match cannot. The host closes unfilled
   // seats before it starts, and a start that did not is refused.
@@ -252,27 +261,41 @@ TEST(a_start_never_carries_an_open_seat) {
 
 TEST(a_roster_row_out_of_range_is_refused) {
   Start back;
-  for (int field = 0; field < 5; ++field) {
+  for (int field = 0; field < 6; ++field) {
     Start roster = sample_roster();
     SeatRow& row = roster.rows[2];
     if (field == 0) row.slot = 16;
     if (field == 1) row.race = 8;
-    if (field == 2) row.difficulty = 3;
+    if (field == 2) row.difficulty = 7;
     if (field == 3) row.team = 5;
     if (field == 4) row.bonus = 4;
+    if (field == 5) row.race = -2;
     CHECK(decode(encode(roster, false), back) == DecodeStatus::bad_field);
+  }
+}
+
+TEST(reforged_difficulties_use_the_existing_roster_difficulty_byte) {
+  for (std::uint8_t difficulty = 3; difficulty <= 5; ++difficulty) {
+    Start roster = sample_roster();
+    roster.rows[1].difficulty = difficulty;
+    Start back;
+
+    CHECK(decode(encode(roster, false), back) == DecodeStatus::ok);
+    CHECK(back.rows[1].difficulty == difficulty);
   }
 }
 
 TEST(a_choice_survives_the_wire_and_is_applied_within_bounds) {
   Choice choice;
   choice.race = 4;
+  choice.colour = 0x001f;
   choice.team = 2;
   choice.bonus = 1;
   choice.ready = true;
   Choice back;
   REQUIRE(decode(encode(choice), back) == DecodeStatus::ok);
   CHECK(back.race == 4 && back.team == 2 && back.bonus == 1 && back.ready);
+  CHECK(back.colour == 0x001f);
   every_prefix_refused(choice);
 
   SeatRow row;
@@ -280,6 +303,7 @@ TEST(a_choice_survives_the_wire_and_is_applied_within_bounds) {
   row.bonus = 2;
   CHECK(apply_choice(row, back));
   CHECK(row.race == 4 && row.team == 2 && row.bonus == 1 && row.ready);
+  CHECK(row.colour == 0x001f);
   CHECK(!apply_choice(row, back));  // nothing changed the second time
 
   // Out of range: a race becomes Random; a team or bonus keeps what it had.
@@ -292,6 +316,11 @@ TEST(a_choice_survives_the_wire_and_is_applied_within_bounds) {
   CHECK(row.team == 2);
   CHECK(row.bonus == 1);
   CHECK(!row.ready);
+  row.race = 1;
+  row.fixed_race = true;
+  CHECK(apply_choice(row, back));
+  CHECK(row.race == 1);
+  CHECK(row.colour == 0x001f);
 }
 
 TEST(discovery_survives_the_wire) {

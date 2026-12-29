@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
+#include <numbers>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +30,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <deque>
 #include <map>
 #include <iterator>
 #include <memory>
@@ -56,11 +59,17 @@
 #include "imperivm/core/sim/combat.hpp"
 #include "imperivm/core/sim/infobar.hpp"
 #include "imperivm/core/sim/session.hpp"
+#include "imperivm/core/sim/reforged_ai.hpp"
+#include "imperivm/platform/simulation_workers.hpp"
 #include "imperivm/core/sim/economy.hpp"
 #include "imperivm/core/sim/fog.hpp"
+#include "imperivm/core/sim/feeder.hpp"
 #include "imperivm/core/sim/area.hpp"
 #include "imperivm/core/sim/hero.hpp"
 #include "imperivm/core/sim/movement.hpp"
+#include "imperivm/core/sim/player_host.hpp"
+#include "imperivm/core/sim/world_host.hpp"
+#include "imperivm/core/ui/battle_alerts.hpp"
 #include "imperivm/core/ui/dialog.hpp"
 #if IMPERIVM_HAVE_NET
 #include "netplay.hpp"
@@ -74,6 +83,7 @@
 #include "imperivm/platform/audio.hpp"
 #include "imperivm/core/formats/lzis.hpp"
 #include "imperivm/sound/music.hpp"
+#include "imperivm/sound/wav.hpp"
 #include "imperivm/sound/placement.hpp"
 #include "imperivm/sound/sound_entity.hpp"
 #include "imperivm/platform/fog_view.hpp"
@@ -91,13 +101,40 @@
 #include "imperivm/platform/vfs.hpp"
 #include "imperivm/platform/ui_renderer.hpp"
 #include "imperivm/platform/window.hpp"
+#include "imperivm/platform/window_geometry.hpp"
 #include "imperivm/platform/world_view.hpp"
+#include "retail_cursor.hpp"
 
 namespace {
 
 namespace platform = imperivm::platform;
 namespace core = imperivm::core;
 namespace gamedata = imperivm::gamedata;
+
+constexpr int kMaxSpeedOption = 100;
+constexpr auto kFastSimulationSlice = SDL_MS_TO_NS(24);
+
+template <typename Plot>
+void trace_line(core::sim::Point from, core::sim::Point to, Plot plot) {
+  const auto dx = std::abs(to.x - from.x);
+  const auto dy = -std::abs(to.y - from.y);
+  const int step_x = from.x < to.x ? 1 : -1;
+  const int step_y = from.y < to.y ? 1 : -1;
+  auto error = dx + dy;
+  for (int guard = 0; guard < 100000; ++guard) {
+    plot(from.x, from.y);
+    if (from.x == to.x && from.y == to.y) break;
+    const auto doubled = 2 * error;
+    if (doubled >= dy) {
+      error += dy;
+      from.x += step_x;
+    }
+    if (doubled <= dx) {
+      error += dx;
+      from.y += step_y;
+    }
+  }
+}
 
 struct Arguments {
   std::string game;
@@ -121,6 +158,7 @@ struct Arguments {
   int at_y = -1;
   bool borderless = false;
   bool fullscreen = false;
+  bool fullscreen_given = false;
   bool animate = false;
   /// Run the simulation, not just draw the map. See `start_play`.
   bool play = false;
@@ -224,8 +262,9 @@ constexpr const char* kUsage = R"(usage: imperivm [--game DIR] [--map CONTAINER 
                         also $IMPERIVM_USER_DIR. See "User data" below
   --host PORT           host a networked match; --join HOST:PORT joins one
   --width W --height H  the window's size (the headless frame's, in pixels)
+  --fullscreen          start fullscreen; --windowed overrides saved settings
   --frames N            quit after N frames; --screenshot PNG shoots the last
-  --input SCRIPT        scripted input, one step a frame: click:X,Y rclick:X,Y
+  --input SCRIPT        scripted input, one step a frame: click:X,Y dblclick:X,Y rclick:X,Y
                         drag:X1,Y1,X2,Y2 hold:X1,Y1,X2,Y2 release:X,Y
                         move:X,Y key:NAME text:S press:WIDGET wait:N shot:PNG
                         turn:N over select:WHAT look:WHAT, separated by ';' (turn:N waits for the N-th turn,
@@ -344,6 +383,10 @@ Arguments parse_arguments(int argc, char** argv) {
       args.borderless = true;
     } else if (flag == "--fullscreen") {
       args.fullscreen = true;
+      args.fullscreen_given = true;
+    } else if (flag == "--windowed") {
+      args.fullscreen = false;
+      args.fullscreen_given = true;
     } else if (flag == "--animate") {
       args.animate = true;
     } else if (flag == "--players") {
@@ -510,7 +553,7 @@ class Application {
   bool start_sheet();
   void draw_sheet();
   void tick_map(platform::Window::Frame& frame);
-  void tick_play(platform::Window::Frame& frame);
+  void tick_play(platform::Window::Frame& frame, bool already_advanced);
   void draw_status();
   void handle_play_mouse(const SDL_Event& event);
   void tick_sheet(platform::Window::Frame& frame);
@@ -519,7 +562,22 @@ class Application {
   Arguments args_;
   platform::Vfs vfs_;
   platform::Window window_;
+  using Cursor = std::unique_ptr<SDL_Cursor, decltype(&SDL_DestroyCursor)>;
+  Cursor cursor_{nullptr, SDL_DestroyCursor};
+  Cursor move_fight_cursor_{nullptr, SDL_DestroyCursor};
+  Cursor attack_cursor_{nullptr, SDL_DestroyCursor};
+  Cursor action_cursor_{nullptr, SDL_DestroyCursor};
+  Cursor target_cursor_{nullptr, SDL_DestroyCursor};
+  void update_order_cursor(core::sim::OrderTarget target);
   platform::SpriteRenderer renderer_;
+  platform::Sprite move_feedback_;
+  core::sim::Point move_feedback_point_{};
+  std::uint64_t move_feedback_at_ = 0;
+  bool move_feedback_drawn_ = false;
+  void show_move_feedback(core::sim::Point point);
+  void draw_move_feedback();
+  void draw_catapult_preview();
+  std::map<std::string, platform::Sprite> catapult_previews_;
   platform::RenderTarget target_;
   /// The sound device and its mixer, one pool of channels per sound type
   /// (docs/engine/sound.md).
@@ -566,6 +624,15 @@ class Application {
   platform::MapRenderer map_;
   bool map_mode_ = false;
   bool dragging_ = false;
+  platform::CameraEdgeMotion camera_pan_motion_;
+  std::uint64_t camera_pan_ticks_ns_ = 0;
+  double drag_fraction_x_ = 0.0;
+  double drag_fraction_y_ = 0.0;
+  [[nodiscard]] bool camera_input_blocked() const noexcept;
+  bool request_player_camera_look(std::int32_t x, std::int32_t y);
+  void start_map_drag();
+  void drag_map(float xrel, float yrel);
+  void update_camera_pan();
   /// The view is centred on the first drawable frame, not at load: on a HiDPI
   /// display the drawable is not the window, and centring against the wrong
   /// one puts the camera half a screen out.
@@ -576,6 +643,64 @@ class Application {
   /// `ViewPos` reads. `view_seen_` is where this app last put the camera, so
   /// a difference between the two is a `View` the frame has not followed yet.
   core::sim::ViewState view_state_;
+  core::sim::ShortcutTable groups_;
+  int last_group_ = -1;
+  std::uint64_t group_time_ = 0;
+  bool group_pressed_ = false;
+  void control_group(int slot, bool assign);
+  void refresh_groups();
+  struct SuspendedAdventureMap {
+    std::vector<std::byte> session;
+    core::sim::ViewState view;
+    std::vector<core::ObjectId> departed_party;
+  };
+  std::map<std::string, SuspendedAdventureMap> suspended_adventure_maps_;
+  std::vector<core::sim::EnvEntry> adventure_carry_;
+  void follow_adventure_map_change();
+  struct ConversationVoice {
+    std::int32_t ticket = 0;
+    std::string path;
+    std::string speaker;
+    std::string portrait;
+    std::string text;
+    std::vector<std::byte> bytes;
+    std::int64_t start = 0;
+    std::int64_t end = 0;
+    bool waits_for_input = false;
+  };
+  struct LocalConversationLine {
+    std::string sound;
+    std::string text;
+  };
+  std::map<std::pair<std::string, std::string>, LocalConversationLine> conversation_voices_;
+  struct ConversationPrompt {
+    core::script::ScriptId script;
+    std::string name;
+    std::vector<std::size_t> replies;
+    std::optional<std::size_t> pressed;
+    std::optional<std::size_t> answer;
+  };
+  std::optional<ConversationPrompt> conversation_prompt_;
+  std::int64_t conversation_caption_until_ = 0;
+  std::int32_t next_phrase_ticket_ = 0;
+  std::int32_t active_phrase_ticket_ = 0;
+  bool active_phrase_waits_ = false;
+  void dismiss_conversation_phrase();
+  std::int32_t dialogue_pressed_ticket_ = 0;
+  std::deque<ConversationVoice> conversation_audio_;
+  void load_conversation_voices();
+  ConversationVoice conversation_line(std::string_view conversation, std::string_view speaker,
+                                      std::string_view text,
+                                      const core::sim::ConversationActor* actor) const;
+  std::int32_t queue_conversation_voice(std::string_view conversation, std::string_view speaker,
+                                        std::string_view text, const core::sim::ConversationActor* actor);
+  std::optional<std::size_t> choose_conversation_phrase(
+      core::script::ScriptId script, std::string_view name,
+      std::span<const core::sim::ConversationChoice> choices, const core::sim::ConversationPhrase* question,
+      const core::sim::ConversationActor* actor);
+  void tick_conversation_audio();
+  void clear_conversation_audio();
+  bool handle_dialogue_click(const SDL_Event& event);
   core::sim::Point view_seen_;
 
   // -- play mode
@@ -687,6 +812,7 @@ class Application {
   void bar_key(const SDL_Event& event);
   std::vector<core::ObjectId> picked_;
   bool reported_outcome_ = false;
+  void refresh_elimination_status();
   /// Trap messages and verbs already printed, so each is said once.
   std::set<std::string> reported_;
   platform::Camera camera_;
@@ -704,6 +830,9 @@ class Application {
   /// a game loaded here keeps what the last one set (`sim/process.hpp`).
   /// Declared before `session_`, which borrows it.
   core::sim::ProcessGlobals process_;
+#ifndef __EMSCRIPTEN__
+  platform::SimulationWorkers workers_{std::thread::hardware_concurrency()};
+#endif
   std::unique_ptr<core::sim::GameSession> session_;
   /// What the info bar shows, read from the data through the session. See
   /// `sim/infobar.hpp`; the app only carries its answer to the renderer.
@@ -794,6 +923,12 @@ class Application {
   /// It is the installation's `Saves/`, which is a person's run.
   bool user_dir_is_installation_ = true;
   TemporaryDirectory temporary_user_dir_;
+  std::string toolbar_notice_;
+  std::uint64_t toolbar_until_ = 0;
+  void toolbar_notice(std::string text) {
+    toolbar_notice_ = std::move(text);
+    toolbar_until_ = SDL_GetTicks() + 2500;
+  }
   bool quicksave();
   bool quickload();
   /// Every save this app writes and reads goes through these; the quick
@@ -862,6 +997,8 @@ class Application {
   /// speed a match starts at; `NormalSpeed` does (0x0052683b).
   struct Settings {
     int resolution = 0;
+    bool fullscreen = false;
+    std::string text_language;
     int sound_volume = 68;
     int music_volume = 80;
     int speech_volume = 52;
@@ -876,6 +1013,7 @@ class Application {
     int game_speed = 13;
     int scroll_speed = 50;
     int difficulty = 1;
+    bool reforged_ai = false;
   };
   Settings settings_;
   /// The skirmish setup's rules (`SETTINGS.INI` beside the players'
@@ -1013,11 +1151,18 @@ class Application {
     std::vector<EditorNode> nodes;
     std::vector<std::int32_t> rows;  ///< the node each palette row shows
     std::int32_t chosen = -1;        ///< the node whose tool is the map's
+    std::int32_t tools_root = -1;
     EditorTool tool = EditorTool::kEdit;
     std::string placing;             ///< the class a click places, or empty
     core::PlayerId player = 0;       ///< `PlaceObj`'s player combo
     core::ObjectId selected = core::kNoObject;
     bool dragging = false;
+    std::optional<platform::ScreenPoint> selection_start;
+    platform::ScreenPoint selection_end{};
+    core::sim::Point drag_anchor;
+    std::vector<std::pair<core::ObjectId, core::sim::Point>> drag_positions;
+    std::optional<platform::ScreenPoint> placement_start;
+    platform::ScreenPoint placement_end{};
     std::vector<core::ObjectId> object_ids;  ///< authored index -> object
     std::vector<core::MapObject> added;      ///< placed here
     std::set<std::int32_t> removed;          ///< authored indices deleted
@@ -1049,8 +1194,6 @@ class Application {
     /// by kind. See `core/world/editor.hpp`, "passability".
     std::map<core::ClassIndex, const core::edit::PassMask*> class_masks;
     std::vector<const core::edit::PassMask*> decor_masks;
-    /// Where the dragged object stood at the press, for the drop.
-    core::sim::Point drag_from;
     /// The brushes' undo (`core::edit::UndoStack`): a stroke is a generation.
     core::edit::UndoStack undo;
     /// The property sheet (`AdvObjProps.ini`): the objects it is about, its
@@ -1096,6 +1239,11 @@ class Application {
     /// this run, left out of the container written.
     std::int32_t map_selected = -1;
     std::set<std::string> removed_maps;
+    core::ui::Dialog* minimap = nullptr;
+    core::ui::Image minimap_picture;
+    core::ui::Image minimap_ground;
+    bool minimap_dirty = true;
+    bool minimap_ground_dirty = true;
     /// The open file dialog's rows (Import ... maps): the containers listed.
     std::vector<std::filesystem::path> import_files;
     /// Windows rolled up by their Collapse button (id 0x5000), by dialog,
@@ -1114,8 +1262,21 @@ class Application {
     std::int32_t move_dx = 0;
     std::int32_t move_dy = 0;
   };
+  struct EditorPlaytest {
+    std::filesystem::path map;
+    int index = -1;
+    std::string origin;
+    core::sim::Point camera;
+  };
+  std::optional<EditorPlaytest> editor_playtest_;
+  TemporaryDirectory editor_playtests_;
   Editor editor_;
   void start_editor();
+  void open_editor_file_picker(bool adventure);
+  void open_editor_palette();
+  void open_editor_minimap();
+  void refresh_editor_minimap();
+  void open_editor_bars();
   void apply_select_argument();
   /// `--select`'s grammar resolved against the world now: see the definition.
   [[nodiscard]] std::vector<core::ObjectId> resolve_objects(const std::string& spec) const;
@@ -1135,9 +1296,13 @@ class Application {
   /// the stack, so it draws over the others and takes the next click.
   void editor_activate_window(core::ui::Dialog* window);
   [[nodiscard]] std::int32_t editor_brush_slot(const core::ui::Dialog& pane, std::int32_t frame) const;
-  void editor_place(std::int32_t mx, std::int32_t my);
+  void editor_place(core::ClassIndex index, core::sim::Point at);
+  void editor_place_selection(platform::ScreenPoint end);
+  std::vector<core::sim::Point> editor_placement_positions(core::ClassIndex index,
+                                                          platform::ScreenPoint end);
   void editor_select(std::int32_t mx, std::int32_t my);
   void editor_delete();
+  void editor_delete_object(core::ObjectId id);
   void editor_turn(core::sim::Point towards, bool opposite);
   void editor_paint(core::sim::Point world, bool first);
   /// The passability layer, kept the way the original keeps it: rebuilt
@@ -1320,6 +1485,9 @@ class Application {
   /// garrison's, a hero's army's, a multiple selection's (`CVXUIHolder`,
   /// handler 0x006d3550). See the definition.
   void holder_click(std::size_t index, bool shift, bool ctrl);
+  void holder_attach(std::size_t index);
+  [[nodiscard]] core::ObjectId selected_legacy_garrison() const;
+  [[nodiscard]] std::vector<core::ObjectId> marked_holder_units() const;
   /// A click on the training queue's cell `index`, released over the cell it
   /// went down on: a cancel of that entry, or with Ctrl of it and every one
   /// behind it (0x006bfc20). Posted as orders, not done here.
@@ -1406,6 +1574,7 @@ class Application {
     core::game::Profile profile;
   };
   [[nodiscard]] std::vector<ProfileRow> scan_profiles() const;
+  [[nodiscard]] std::string selected_profile_name() const;
   /// Give a profile another name: the directory it lives in and the
   /// `[Player] name` inside it, which is what the list shows. The file is
   /// rewritten line by line rather than reparsed and re-emitted, because
@@ -1445,11 +1614,32 @@ class Application {
   void zoom_key(const SDL_Event& event);
   /// The pointer on the open zoom map; true when the event was the map's.
   bool zoom_mouse(const SDL_Event& event, core::ui::Dialog& dialog);
+  struct ZoomSettlement {
+    core::sim::SettlementId id;
+    core::sim::Point pixel;
+    std::int32_t radius;
+  };
+  std::vector<ZoomSettlement> zoom_settlements_;
+  struct ZoomPortal {
+    core::ObjectId id;
+    core::sim::Point pixel;
+    std::int32_t radius;
+    std::string outline;
+  };
+  std::vector<ZoomPortal> zoom_portals_;
+  core::ObjectId zoom_hovered_portal_ = core::kNoObject;
+  [[nodiscard]] const ZoomSettlement* zoom_settlement_at(core::sim::Point pixel) const;
+  [[nodiscard]] std::string zoom_settlement_name(const core::sim::Settlement& settlement) const;
+  void aim_pending_command(core::sim::OrderTarget target, core::sim::CommandBar::Keys keys);
+  void issue_default_order_at(core::sim::OrderTarget target, core::sim::CommandBar::Keys keys);
+  bool place_zoom_map(core::ui::Dialog& dialog, std::uint32_t width, std::uint32_t height);
   /// A point of the map's picture, back to the world: x is 1:1 at the
   /// divisor, y through the 46/64 projection.
   void zoom_look(std::int32_t local_x, std::int32_t local_y);
   core::ui::Image zoom_ground_;
+  core::ui::Image zoom_detailed_ground_;
   core::ui::Image zoom_view_;
+  core::ui::Rect zoom_content_;
   bool zoom_open_ = false;
   /// 8, 16 or 32: the map's width over 1024; what `zoom_ground_` was
   /// composed at.
@@ -1461,8 +1651,40 @@ class Application {
   /// When Space went down for the open map; 0 once released.
   std::uint64_t zoom_press_ticks_ = 0;
   /// The last recompose, for the 500 ms tick.
+  struct OverviewAnimation {
+    std::uint64_t duration = 5000;
+    std::uint64_t frame_time = 100;
+    int radius = 0;
+    std::string sound;
+    std::vector<core::ui::Image> frames;
+  };
+  struct OverviewNotice {
+    const OverviewAnimation* animation;
+    core::sim::Point position;
+    std::uint64_t started;
+    core::ObjectId follow;
+    bool tracks_hunger = false;
+  };
+  std::map<std::string, OverviewAnimation> overview_animations_;
+  struct OverviewObjective {
+    core::ui::Rect bounds;
+    core::sim::Point position;
+    std::string text;
+  };
+  std::map<std::string, std::vector<core::ui::Image>> objective_icons_;
+  std::vector<OverviewObjective> overview_objectives_;
+  std::vector<OverviewNotice> overview_notices_;
+  core::ui::BattleAlerts battle_alerts_;
+  std::deque<std::string> pending_battle_sounds_;
+  void play_pending_battle_alert();
+  std::uint64_t overview_sample_turn_ = ~0ull;
+  core::sim::GameTime overview_sample_time_ = 0;
+  std::map<core::sim::SettlementId, core::PlayerId> overview_owners_;
+  void load_overview_animations();
+  void update_overview_notices();
+  void push_overview_notice(std::string_view key, core::sim::Point at,
+                            core::ObjectId follow = core::kNoObject, bool tracks_hunger = false);
   std::uint64_t zoom_refresh_ticks_ = 0;
-  bool zoom_dragging_ = false;
   bool restart_play();
 
   // -- the front
@@ -1477,9 +1699,19 @@ class Application {
   /// `TRANSLATION.LOC.XML`, which every display string goes through --
   /// the menus here, the bars and the notes through the session.
   void mount_language();
+  void apply_text_language();
+  [[nodiscard]] bool english_text() const;
+  [[nodiscard]] platform::ByteSpan text_resource(std::string_view path) const;
+  void refresh_session_translations();
+  void set_menu_translator(core::ui::Dialog& dialog);
+  void load_tips();
   std::unique_ptr<core::game::TranslationTable> translations_;
   std::vector<std::byte> translation_bytes_;
+  std::unique_ptr<platform::Pack> english_text_pack_;
+  std::unique_ptr<platform::Pack> spanish_text_pack_;
   std::string language_;
+  std::string text_language_;
+  core::game::TranslationTable session_translations_;
   /// The current container's own tables (`Local/<language>/`), kept for the
   /// session's lifetime because the session views them.
   std::vector<std::vector<std::byte>> localisation_;
@@ -1510,6 +1742,7 @@ class Application {
     std::string name;
     std::string description;
     std::string picture;  // a virtual path, or empty
+    int size = 0;
   };
   [[nodiscard]] std::vector<ContainerRow> scan_containers(const std::filesystem::path& directory);
   /// `PREADVENTUREMENU.INI` in its Great Battles shape: Rome's victories and
@@ -1531,7 +1764,10 @@ class Application {
     /// blank -- a remote human, an open seat -- to multiplayer.
     int type = 1;
     std::int32_t race = -1;  ///< `kNoRace` is Random
+    bool fixed_race = false;
     int difficulty = 1;      ///< 0 easy, 1 normal, 2 hard
+    bool reforged_ai = false;
+    bool neural_ai = false;
     int team = 0;            ///< 0 none, 1..4 -- `TEAMS.BMP`'s rows
     /// 0 none, 1 wealth, 2 riches, 3 hero -- `BONUSES.BMP`'s rows and the
     /// leading numbers of `DATA/BonusScripts/`, in the order the button's
@@ -1552,7 +1788,11 @@ class Application {
   /// human, what everyone plays, who is allied.
   bool setup_pending_ = false;
   /// `MPGAMEMENU.INI` with `SETTINGS.INI` beside it, over a scenario.
+  std::filesystem::path setup_scenario_;
+  std::string setup_map_name_, setup_map_description_, setup_map_season_, setup_map_victory_;
+  int setup_map_size_ = 0;
   void open_setup_menu(const std::filesystem::path& scenario, SetupMode mode = SetupMode::local);
+  core::ui::Dialog* open_setup_rules(core::ui::Dialog* players = nullptr);
   /// The scenario list is choosing a map to host rather than to play.
   bool scenario_for_host_ = false;
   /// `Sounds/UI/PlayerDropped.wav`, said on the console either way. Type
@@ -1715,7 +1955,7 @@ class Application {
   /// the turn it stopped on and a restarted one does not jump back into the
   /// turn before. See `WorldView::set_turn_fraction`.
   bool glide_held_ = true;
-  std::uint64_t last_ticks_ = 0;
+  std::uint64_t last_ticks_ns_ = 0;
   std::uint64_t turns_run_ = 0;
   /// The local command path of an unnetworked match: what the options
   /// screen posts waits here for the next turn (`sim::LocalOrders`).
@@ -1747,10 +1987,14 @@ class Application {
   /// The game-time length of the next unnetworked turn: `--turn-length`,
   /// or `turn_interval` converted at the clock's speed.
   [[nodiscard]] std::int32_t local_turn_length() const;
+  [[nodiscard]] bool local_clock_running() const;
+  [[nodiscard]] bool unlimited_local_speed() const;
+  void advance_play(bool unlimited);
   /// One unnetworked turn: its length converted, then the posted orders
   /// applied, then the turn run -- the order `TurnNegotiator` keeps, so a
   /// speed applied with turn t converts turn t + 1 onwards, as it does in a
   /// networked match.
+  std::uint64_t next_fast_frame_ns_ = 0;
   void run_local_turn();
   /// The options screen's speed position, posted as a `set_speed` order
   /// through whichever command path this match has.
@@ -1797,7 +2041,6 @@ class Application {
 bool Application::start(const Arguments& args) {
   args_ = args;
   seed_ = args.seed;
-
   const auto root = platform::Vfs::find_installation(args.game);
   if (!root) {
     std::fprintf(stderr,
@@ -1847,10 +2090,17 @@ bool Application::start(const Arguments& args) {
 
   platform::Window::Options options;
   options.title = "Imperivm Reforged";
-  options.width = args.width;
-  options.height = args.height;
+  if (!args_.headless && !args_.size_given) {
+    const platform::WindowSize size = platform::window_size_for_resolution(settings_.resolution);
+    options.width = size.width;
+    options.height = size.height;
+  } else {
+    options.width = args.width;
+    options.height = args.height;
+  }
   options.borderless = args.borderless;
-  options.fullscreen = args.fullscreen;
+  if (!args_.fullscreen_given) args_.fullscreen = settings_.fullscreen;
+  options.fullscreen = !args_.headless && args_.fullscreen;
   // The play view is 1:1 -- one world unit across is one pixel across, and
   // there is no zoom in it. Asking for the backing-store resolution on a HiDPI
   // display would not magnify anything, it would show twice as much world at
@@ -1861,6 +2111,44 @@ bool Application::start(const Arguments& args) {
   if (!window_.open(options)) {
     std::fprintf(stderr, "%s\n", window_.error());
     return false;
+  }
+  if (!args_.headless) {
+    const auto load_cursor = [this](std::string_view path) {
+      auto bitmap = core::ui::decode_bmp(platform::as_core_bytes(vfs_.read(path)));
+      Cursor cursor{nullptr, SDL_DestroyCursor};
+      if (!bitmap.ok() || bitmap->empty()) return cursor;
+      core::ui::apply_color_key(*bitmap, bitmap->width - 1, 0);
+      SDL_Surface* surface = SDL_CreateSurfaceFrom(bitmap->width, bitmap->height,
+                                                   SDL_PIXELFORMAT_RGBA32, bitmap->rgba.data(),
+                                                   bitmap->width * 4);
+      if (surface != nullptr) {
+        cursor.reset(SDL_CreateColorCursor(surface, 0, 0));
+        SDL_DestroySurface(surface);
+      }
+      return cursor;
+    };
+    auto original_exe = vfs_.installation_path("Imperivm II.exe");
+    if (original_exe.empty()) original_exe = vfs_.installation_path("gbr.exe");
+    const auto original_exe_utf8 = original_exe.u8string();
+    std::size_t resource_size = 0;
+    const std::unique_ptr<void, decltype(&SDL_free)> resources(
+        original_exe_utf8.empty() ? nullptr : SDL_LoadFile(
+            reinterpret_cast<const char*>(original_exe_utf8.c_str()), &resource_size),
+        SDL_free);
+    const imperivm::app::RetailCursors retail(
+        {static_cast<const std::uint8_t*>(resources.get()), resource_size});
+    cursor_.reset(retail.create("IDC_DEFAULT"));
+    if (!cursor_) cursor_ = load_cursor("UI/CURSORS/ARROW.BMP");
+    if (!cursor_) cursor_.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT));
+    attack_cursor_.reset(retail.create("IDC_ATTACK"));
+    if (!attack_cursor_) attack_cursor_ = load_cursor("UI/CURSORS/SWORD.BMP");
+    if (!attack_cursor_) attack_cursor_.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR));
+    move_fight_cursor_.reset(retail.create("IDC_MOVE_IN_FIGHT"));
+    action_cursor_.reset(retail.create("IDC_DO_SOMETHING"));
+    if (!action_cursor_) action_cursor_.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER));
+    target_cursor_.reset(SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_CROSSHAIR));
+    if (cursor_) SDL_SetCursor(cursor_.get());
+    SDL_ShowCursor();
   }
 
   // The renderer targets the offscreen texture, not the swapchain, so the
@@ -1911,15 +2199,32 @@ bool Application::start_net() {
     return false;
   }
   args_.play = true;
+  args_.net.map_roster = true;
+  args_.net.name = selected_profile_name();
+  if (args_.net.name.empty()) args_.net.name = "player";
   const std::filesystem::path root = vfs_.root();
   // The game: the lobby refuses a joiner whose data.pak hashes differently.
   // The map is checked apart, against the hash the start carries.
   const std::uint64_t content = imperivm::app::hash_file(root / "Packs" / "data.pak");
-  net_ = std::make_unique<imperivm::app::NetPlay>(args_.net);
   std::string error;
   if (hosting) {
     core::sim::Start base;
     base.you = static_cast<core::PlayerId>(args_.player);
+    if (args_.net.seats.empty() && base.you + 1 < core::sim::kPlayerCount) {
+      args_.net.seats.push_back(static_cast<core::PlayerId>(base.you + 1));
+    }
+    core::sim::SeatRow host_row;
+    host_row.slot = base.you;
+    host_row.type = core::sim::SeatRow::Type::human;
+    host_row.name = args_.net.name;
+    base.rows.push_back(std::move(host_row));
+    for (const core::PlayerId seat : args_.net.seats) {
+      if (seat >= core::sim::kPlayerCount || seat == base.you) continue;
+      core::sim::SeatRow open_row;
+      open_row.slot = seat;
+      open_row.type = core::sim::SeatRow::Type::open;
+      base.rows.push_back(std::move(open_row));
+    }
     // A fresh game each time; every peer is told it, so nothing depends on
     // whose clock it came from.
     base.seed = imperivm::net::now_ms() | 1u;
@@ -1927,13 +2232,17 @@ bool Application::start_net() {
     base.map_hash = imperivm::app::hash_file(root / args_.map);
     base.map_index = static_cast<std::uint32_t>(args_.map_index);
     base.difficulty = static_cast<std::uint32_t>(std::clamp(settings_.difficulty, 0, 2));
+    net_ = std::make_unique<imperivm::app::NetPlay>(args_.net);
     if (!net_->host(base, content, &error)) {
       std::fprintf(stderr, "net: %s\n", error.c_str());
       return false;
     }
-  } else if (!net_->join(content, root, &error)) {
-    std::fprintf(stderr, "net: %s\n", error.c_str());
-    return false;
+  } else {
+    net_ = std::make_unique<imperivm::app::NetPlay>(args_.net);
+    if (!net_->join(content, root, &error)) {
+      std::fprintf(stderr, "net: %s\n", error.c_str());
+      return false;
+    }
   }
   if (!receive_late_state(root, &error)) {
     std::fprintf(stderr, "net: %s\n", error.c_str());
@@ -1946,6 +2255,14 @@ bool Application::start_net() {
   return true;
 }
 #endif
+
+static constexpr std::array<std::uint16_t, 8> kPlayerColours{
+    0x7c00, 0x7fe0, 0x03e0, 0x03ff, 0x001f, 0x7c1f, 0x7e00, 0x7fff};
+
+static std::uint16_t setup_colour(core::Rgb888 colour) {
+  return static_cast<std::uint16_t>(((colour.red >> 3) << 10) |
+                                    ((colour.green >> 3) << 5) | (colour.blue >> 3));
+}
 
 #if IMPERIVM_HAVE_NET
 bool Application::receive_late_state(const std::filesystem::path& root, std::string* error) {
@@ -1972,9 +2289,13 @@ void Application::apply_net_rows(const core::sim::Start& start) {
                                                                    : 2;
     player.name = row.name;
     player.race = row.race;
-    player.difficulty = row.difficulty;
+    player.fixed_race = row.fixed_race;
+    player.neural_ai = row.difficulty == core::sim::kNeuralLobbyDifficulty;
+    player.reforged_ai = row.difficulty >= 3 && !player.neural_ai;
+    player.difficulty = row.difficulty % 3;
     player.team = row.team;
     player.bonus = row.bonus;
+    if (row.colour <= 0x7fff) player.colour = core::expand_x1r5g5b5(row.colour);
     setup_players_.push_back(std::move(player));
   }
   const core::sim::LobbyRules& r = start.rules;
@@ -1992,6 +2313,22 @@ void Application::apply_net_rows(const core::sim::Start& start) {
 #endif
 
 bool Application::start_play() {
+  move_feedback_at_ = 0;
+  holder_marks_.clear();
+  overview_notices_.clear();
+  battle_alerts_.clear();
+  pending_battle_sounds_.clear();
+  overview_owners_.clear();
+  overview_sample_turn_ = ~0ull;
+  overview_sample_time_ = 0;
+  if (overview_animations_.empty()) load_overview_animations();
+  if (move_feedback_.frames.empty()) {
+    const auto sheet = core::RleImage::parse(platform::as_core_bytes(
+        vfs_.read("Visuals/Feedback/Point.rle.mmp")));
+    if (sheet.ok()) {
+      platform::upload_sprite(renderer_, *sheet, vfs_.pixel_store(), move_feedback_);
+    }
+  }
   if (!ensure_installation()) return false;
   std::string error;
 
@@ -2043,13 +2380,21 @@ bool Application::start_play() {
     }
   }
   class_marks_.clear();
-  // A match marks what is selected and, in the bar mode, what has health.
-  // The editor marks neither: its selection is its own and drawn by it.
-  if (args_.edit) {
-    world_view_.set_marks(nullptr, nullptr);
-  } else {
-    world_view_.set_marks(&rings_, [this](const core::sim::WorldObject& object) { return marks_for(object); });
+  // II 0x004f830e applies palette effect 1 to selected buildings.
+  int gate_light = 4;
+  if (install_ != nullptr) {
+    const auto ini = core::IniDocument::parse(install_->constants());
+    if (ini.ok()) {
+      const auto section = ini->section("GamePlay");
+      if (section != core::kNoSection)
+        gate_light = std::clamp(ini->value_int(section, "BuildingSelBright", 4), 0, 8);
+    }
   }
+  world_view_.set_gate_highlight([this, gate_light](core::ObjectId id) {
+    return session_ && !editor_.active && session_->selections().player(local_player_).contains(id)
+               ? gate_light : 0;
+  });
+  world_view_.set_marks(&rings_, [this](const core::sim::WorldObject& object) { return marks_for(object); });
   // The editor shows the map as placed, spawn templates included; a match
   // shows what is in play.
   world_view_.set_show_templates(args_.edit);
@@ -2065,11 +2410,10 @@ bool Application::start_play() {
   // for as long as it resolved against `data.pak` alone.
   scripts_ = std::make_unique<gamedata::ContainerScripts>(container_, install_->scripts());
   inputs.scripts = scripts_.get();
-  // The language pack's table: what the bars, the notes and every host
-  // `Translate` show. Never reached a session from the installation before.
-  // And the container's own, under `Local/<language>/`, merged over it.
+  // The selected text language's table, independent from the pack that
+  // supplies the presentation assets and voice files.
   if (!translation_bytes_.empty()) inputs.translations = translation_bytes_;
-  localisation_ = gamedata::read_localisation(container_, language_);
+  localisation_ = gamedata::read_localisation(container_, text_language_);
   localisation_spans_.clear();
   for (const std::vector<std::byte>& document : localisation_) localisation_spans_.emplace_back(document);
   inputs.localisations = localisation_spans_;
@@ -2081,12 +2425,49 @@ bool Application::start_play() {
     return false;
   }
   session_ = std::move(session.value());
+#ifndef __EMSCRIPTEN__
+  session_->reforged_ai().set_planning_executor(
+      [this](const auto& plan, const auto& production) { workers_.plan(plan, production); });
+  session_->world().set_range_executor(
+      [this](auto size, const auto& range) { workers_.split(size, range); });
+  map_.set_workers(workers_);
+#endif
+  refresh_session_translations();
   // The camera the scripts see and move: `View`, `ViewPos`, `SetFog`. Unset,
   // every one of them was a no-op here -- a mission's cutscene played to a
   // camera that stayed where it was.
   view_state_ = core::sim::ViewState{};
   view_seen_ = core::sim::Point{};
   session_->host_context().view = &view_state_;
+  groups_.clear();
+  last_group_ = -1;
+  group_pressed_ = false;
+  ui_.set_groups({});
+  if (!networked()) session_->host_context().shortcuts = &groups_;
+  const auto game_xml = std::string_view(reinterpret_cast<const char*>(payloads_.game.data()), payloads_.game.size());
+  view_state_.adventure = !networked() && core::xml_get_attribute(game_xml, "game/properties", "adventure") == "1";
+  load_conversation_voices();
+  if (!networked()) {
+    session_->host_context().conversation_audio = this;
+    session_->host_context().present_conversation_phrase =
+        [](void* app, std::string_view name, std::size_t, std::string_view speaker, std::string_view text,
+           const core::sim::ConversationActor* actor) {
+          return static_cast<Application*>(app)->queue_conversation_voice(name, speaker, text, actor);
+        };
+    session_->host_context().choose_conversation_phrase =
+        [](void* app, core::script::ScriptId script, std::string_view name,
+           std::span<const core::sim::ConversationChoice> choices, const core::sim::ConversationPhrase* question,
+           const core::sim::ConversationActor* actor) {
+          return static_cast<Application*>(app)->choose_conversation_phrase(script, name, choices, question, actor);
+        };
+    session_->host_context().conversation_pending = [](void* app, std::int32_t ticket) {
+      const auto& self = *static_cast<Application*>(app);
+      return ticket > 0 && (self.active_phrase_ticket_ == ticket ||
+                            (!self.conversation_audio_.empty() &&
+                             ticket >= self.conversation_audio_.front().ticket &&
+                             ticket <= self.conversation_audio_.back().ticket));
+    };
+  }
 
   // Slot 0 unless `--player` says otherwise. `game.xml` declares a
   // `start_player` and that is the right default, but `core::GameProperties`
@@ -2153,16 +2534,62 @@ bool Application::start_play() {
       match.condition = core::sim::parse_victory_condition(rules_.victory);
       match.threshold = rules_.threshold;
     }
+    // With no opponents the elimination script declares victory on turn one.
+    if (std::count_if(setup_players_.begin(), setup_players_.end(), [](const SetupPlayer& seat) {
+          return seat.type != 2 && seat.type != 3;
+        }) == 1 && (!match.condition_set || match.condition == core::sim::VictoryCondition::elimination)) {
+      match.condition_set = true;
+      match.condition = core::sim::VictoryCondition::none;
+    }
     match.world_population = rules_.world_population;
     match.starting_gold = rules_.starting_gold;
     match.fog_of_war = !rules_.no_fog;
     match.exploration = !rules_.no_exploration;
   }
   const std::size_t victory = session_->start_match(match);
+  if (setup_pending_) {
+    // Empty lobby seats still materialise their map templates. Release the
+    // entire estate before the first turn without awarding a player a capture.
+    auto& world = session_->world();
+    const auto vacant = [&match](core::PlayerId owner) {
+      return owner < 8 && match.control_set[owner] && match.controls[owner] == core::sim::PlayerControl::disabled;
+    };
+    constexpr auto neutral = core::sim::kNeutralWildlife;
+    if (auto* economy = core::sim::economy_of(world)) {
+      for (auto& town : economy->settlements().all()) {
+        if (!vacant(town.owner)) continue;
+        town.owner = neutral;
+        town.supplied = core::sim::kNoSettlement;
+        town.sentries = town.sentries_ready = town.sentries_put_back = 0;
+        if (town.is_stronghold() || town.is_village() || town.is_outpost()) town.can_be_captured = true;
+        world.set_owner(town.object, neutral);
+        for (const auto& building : town.buildings) world.set_owner(building.object, neutral);
+      }
+    }
+    std::vector<core::ObjectId> unused;
+    for (const auto& object : world.objects()) {
+      if (!vacant(object.state.owner)) continue;
+      if (object.state.flags.is_unit) unused.push_back(object.id);
+      else world.set_owner(object.id, neutral);
+    }
+    for (auto id : unused) core::sim::destroy_object(&session_->scheduler(), world, id);
+  }
+#if IMPERIVM_HAVE_NET
+  if (net_ != nullptr && !net_->has_rows()) {
+    core::sim::PlayerTable& players = session_->world().players();
+    for (const core::sim::SeatRow& row : net_->start().rows) {
+      if (row.type == core::sim::SeatRow::Type::human && row.slot < core::sim::kPlayerCount &&
+          !row.name.empty()) {
+        players.setup(row.slot).name = row.name;
+      }
+    }
+  }
+#endif
   // The game's difficulty, which `GetDifficulty`'s 136 readers multiply into
   // levels, counts and timers: the options' setting, or what the adventure
   // and campaign screens' combos last chose. It reached no match before.
-  if (core::sim::MatchSystem* system = core::sim::match_system_of(session_->world()); system != nullptr) {
+  if (core::sim::MatchSystem* system = core::sim::match_system_of(session_->world());
+      system != nullptr) {
     int difficulty = args_.difficulty >= 0 ? args_.difficulty : settings_.difficulty;
 #if IMPERIVM_HAVE_NET
     // The host's, not this machine's options: 136 readers multiply it in.
@@ -2181,7 +2608,16 @@ bool Application::start_play() {
     for (const SetupPlayer& row : setup_players_) {
       if (row.slot >= core::sim::kPlayerCount) continue;
       if ((row.type == 0 || row.type == 4) && !row.name.empty()) players.setup(row.slot).name = row.name;
-      players.setup(row.slot).difficulty = row.difficulty;
+      players.setup(row.slot).colour = setup_colour(row.colour);
+      if (row.type == 1 && (row.reforged_ai || row.neural_ai)) {
+        players.setup(row.slot).ai_script = row.neural_ai ? "NEURAL" : "REFORGED";
+        players.setup(row.slot).difficulty = row.difficulty;
+      } else {
+        if (row.type == 1 && core::sim::is_reforged_ai_profile(players.setup(row.slot).ai_script)) {
+          players.setup(row.slot).ai_script.clear();
+        }
+        players.setup(row.slot).difficulty = row.difficulty + 1;
+      }
       if (row.type != 2 && row.bonus > 0) players.setup(row.slot).bonus = row.bonus;
       for (const SetupPlayer& other : setup_players_) {
         if (other.slot == row.slot || other.slot >= core::sim::kPlayerCount) continue;
@@ -2199,6 +2635,20 @@ bool Application::start_play() {
       }
     }
     setup_pending_ = false;
+  }
+  if (settings_.reforged_ai && !networked()) {
+    core::sim::PlayerTable& players = session_->world().players();
+    for (core::PlayerId player = 0; player < core::sim::kPlayerCount; ++player) {
+      core::sim::PlayerSetup& setup = players.setup(player);
+      if (setup.control != core::sim::PlayerControl::computer) continue;
+      setup.ai_script = "REFORGED";
+      setup.difficulty = settings_.difficulty;
+    }
+    settings_.reforged_ai = false;
+  }
+  if (!networked() && !pending_load_ && local_player_ < core::sim::kPlayerCount) {
+    const std::string player_name = selected_profile_name();
+    if (!player_name.empty()) session_->world().players().setup(local_player_).name = player_name;
   }
   const std::size_t started = session_->start_object_scripts();
   const std::size_t ai = session_->start_ai();
@@ -2254,6 +2704,10 @@ bool Application::start_play() {
   // `imrun` starts them in. **This app never started a sequence before**, so
   // no campaign mission -- no narration, no objective, no `EndGame` -- ever
   // ran in it; it played every map as a skirmish.
+  if (auto* env = core::sim::env_of(session_->world())) {
+    for (const auto& entry : adventure_carry_) env->env().write_string(entry.scope, entry.key, entry.value);
+  }
+  adventure_carry_.clear();
   const std::size_t sequences =
       session_->start_sequences(payloads_.game_sequences, /*base=*/"") +
       session_->start_sequences(payloads_.map_sequences, payloads_.map_directory);
@@ -2278,6 +2732,18 @@ bool Application::start_play() {
               session_->world().objects().size(), started, implemented);
   std::printf("match:        player %u (%s), %zu victory script(s), AI started for %zu player(s)\n",
               static_cast<unsigned>(local_player_), faction.c_str(), victory, ai);
+  if (local_player_ < core::sim::kPlayerCount) {
+    std::printf("player name:   %s\n",
+                session_->world().players().setup(local_player_).name.c_str());
+  }
+  if (net_ != nullptr) {
+    for (core::PlayerId seat = 0; seat < core::sim::kPlayerCount; ++seat) {
+      const std::string& name = session_->world().players().setup(seat).name;
+      if (!name.empty()) {
+        std::printf("player seat:   %u %s\n", static_cast<unsigned>(seat), name.c_str());
+      }
+    }
+  }
   if (const core::sim::MatchSystem* rules_of = core::sim::match_system_of(session_->world())) {
     const core::sim::MatchRules& r = rules_of->rules();
     std::printf("rules:        %s \"%s\", population %d%%, gold %s, fog %s, exploration %s, bonuses %s\n",
@@ -2368,16 +2834,29 @@ bool Application::start_play() {
     }
     std::printf("loaded:       %zu objects, %zu scripts, turn %llu, hashes verified\n",
                 loaded.objects, loaded.scripts, static_cast<unsigned long long>(loaded.meta.turns));
+    if (!networked() && local_player_ < core::sim::kPlayerCount) {
+      const std::string player_name = selected_profile_name();
+      if (!player_name.empty()) session_->world().players().setup(local_player_).name = player_name;
+    }
     sync_session_ground();
     turns_run_ = loaded.meta.turns;
+    settings_.game_speed = core::sim::option_from_game_speed(session_->world().clock().config().game_speed);
     pending_load_.reset();
   }
 
-  last_ticks_ = SDL_GetTicks();
+  last_ticks_ns_ = SDL_GetTicksNS();
   return true;
 }
 
-bool Application::quicksave() { return save_to(quicksave_); }
+bool Application::quicksave() {
+  if (networked()) {
+    toolbar_notice("Quick save unavailable in multiplayer");
+    return false;
+  }
+  const bool saved = save_to(quicksave_);
+  toolbar_notice(saved ? "Game saved" : "Quick save failed");
+  return saved;
+}
 
 std::filesystem::path Application::saves_directory() const { return user_dir_; }
 
@@ -2462,16 +2941,28 @@ void Application::write_campaign_carry() {
   }
 }
 
-bool Application::quickload() { return load_from(quicksave_); }
+bool Application::quickload() {
+  if (networked()) {
+    toolbar_notice("Quick load unavailable in multiplayer");
+    return true;
+  }
+  toolbar_notice("Quick load failed");
+  return load_from(quicksave_);
+}
 
 bool Application::load_from(const std::filesystem::path& file) {
   core::sim::SaveFileContents contents;
   std::string error;
   if (!gamedata::read_save_file(file, contents, &error)) {
+    if (file == quicksave_) {
+      std::error_code ec;
+      if (!std::filesystem::exists(file, ec) && !ec) toolbar_notice("No quick save yet");
+    }
     std::printf("%s\n", error.c_str());
     return true;  // nothing was touched
   }
   if (gamedata::map_identity(contents.manifest) != identity_) {
+    if (file == quicksave_) toolbar_notice("Quick save belongs to a different map");
     std::printf("%s is a save of %s, not of this map\n", file.string().c_str(),
                 gamedata::map_identity(contents.manifest).c_str());
     return true;
@@ -2493,9 +2984,23 @@ bool Application::load_from(const std::filesystem::path& file) {
                 static_cast<int>(status.error()));
     return false;
   }
+  overview_notices_.clear();
+  battle_alerts_.clear();
+  pending_battle_sounds_.clear();
+  overview_owners_.clear();
+  overview_sample_turn_ = ~0ull;
+  overview_sample_time_ = 0;
+  holder_marks_.clear();
+  view_state_.notifications.clear();
+  zoom_refresh_ticks_ = 0;
+  clear_conversation_audio();
   sync_session_ground();
+  if (file == quicksave_) toolbar_notice("Game loaded");
+  bars_dirty_ = true;
+  pending_command_.clear();
   turns_run_ = loaded.meta.turns;
   owed_ms_ = 0.0;
+  settings_.game_speed = core::sim::option_from_game_speed(session_->world().clock().config().game_speed);
   std::printf("loaded: %s (turn %llu, hashes verified)\n", file.string().c_str(),
               static_cast<unsigned long long>(loaded.meta.turns));
   return true;
@@ -2561,15 +3066,8 @@ core::ui::Dialog* Application::open_menu(std::string_view path, MenuHandler hand
     return nullptr;
   }
   menu_handlers_.push_back(std::move(handler));
-  dialog->content().translate = translator();
-  if (translations_ != nullptr) {
-    const core::game::TranslationTable* table = translations_.get();
-    const std::string screen_path = dialog->screen().path;
-    dialog->content().translate_widget = [table, screen_path](std::string_view text, std::string_view widget,
-                                                              std::string_view attribute) {
-      return table->translate_in_context(text, core::ui::translation_context(screen_path, widget, attribute));
-    };
-  }
+  if (cursor_) SDL_SetCursor(cursor_.get());
+  set_menu_translator(*dialog);
   if (ui_.dialog_count() == 1) SDL_StartTextInput(window_.handle());
   // A menu takes the pointer away from the bars.
   ui_.set_tooltip({}, 0, 0);
@@ -2643,6 +3141,12 @@ bool Application::menus_take(const SDL_Event& event) {
       py = static_cast<std::int32_t>(event.button.y);
     }
     if (px >= 0) {
+      const bool dragging_objects = editor_.dragging || editor_.selection_start.has_value();
+      if (dragging_objects &&
+          (event.type == SDL_EVENT_MOUSE_MOTION ||
+           (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT))) {
+        return false;
+      }
       bool inside = false;
       for (std::size_t i = 0; i < ui_.dialog_count(); ++i) {
         const core::ui::Rect rect = ui_.dialog(i)->rect();
@@ -2651,6 +3155,7 @@ bool Application::menus_take(const SDL_Event& event) {
       const bool release_of_press = event.type == SDL_EVENT_MOUSE_BUTTON_UP && mouse_menu_ != ~std::size_t{0};
       // A release anywhere ends the map's drag, whoever takes the event.
       if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_LEFT) {
+        if (inside) editor_.placement_start.reset();
         editor_drop();
         editor_.dragging = false;
         editor_.painting = false;
@@ -2659,7 +3164,10 @@ bool Application::menus_take(const SDL_Event& event) {
       if (event.type == SDL_EVENT_MOUSE_MOTION && inside) editor_.pointer_on_map = false;
       if (!inside && !release_of_press) {
         if (event.type == SDL_EVENT_MOUSE_MOTION) ui_.set_tooltip({}, 0, 0);
-        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) mouse_menu_ = ~std::size_t{0};
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+          mouse_menu_ = ~std::size_t{0};
+          for (std::size_t i = 0; i < ui_.dialog_count(); ++i) ui_.dialog(i)->focus("");
+        }
         return false;
       }
     } else if (is_palette(ui_.dialog(ui_.dialog_count() - 1))) {
@@ -2739,6 +3247,8 @@ bool Application::menus_take(const SDL_Event& event) {
   std::size_t which = ui_.dialog_count() - 1;
   if (event.type == SDL_EVENT_MOUSE_MOTION) {
     which = ui_.dialog_at(static_cast<std::int32_t>(event.motion.x), static_cast<std::int32_t>(event.motion.y));
+  } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+    which = ui_.dialog_at(static_cast<int>(event.wheel.mouse_x), static_cast<int>(event.wheel.mouse_y));
   } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
     which = ui_.dialog_at(static_cast<std::int32_t>(event.button.x), static_cast<std::int32_t>(event.button.y));
     mouse_menu_ = which;
@@ -2764,7 +3274,25 @@ bool Application::menus_take(const SDL_Event& event) {
   core::ui::Dialog* dialog = ui_.dialog(which);
   if (dialog == nullptr) return false;
   // The zoom map's pointer is its own: both buttons and the drag.
-  if (zoom_open_ && dialog == zoom_dialog() && zoom_mouse(event, *dialog)) return true;
+  if (zoom_open_ && dialog == zoom_dialog()) {
+    if (event.type == SDL_EVENT_KEY_DOWN) {
+      if (event.key.key == SDLK_ESCAPE && !pending_command_.empty()) {
+        pending_command_.clear();
+        bars_dirty_ = true;
+        return true;
+      }
+      if (event.key.key >= SDLK_A && event.key.key <= SDLK_Z) {
+        const auto letter = static_cast<char>('a' + (event.key.key - SDLK_A));
+        if (std::any_of(buttons_.begin(), buttons_.end(), [letter](const auto& button) {
+              return button.key.size() == 1 &&
+                     std::tolower(static_cast<unsigned char>(button.key.front())) == letter;
+            })) {
+          return false;
+        }
+      }
+    }
+    if (zoom_mouse(event, *dialog)) return true;
+  }
   core::ui::DialogEvent out;
   switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION:
@@ -2790,6 +3318,11 @@ bool Application::menus_take(const SDL_Event& event) {
       out = dialog->mouse_up(static_cast<std::int32_t>(event.button.x),
                              static_cast<std::int32_t>(event.button.y));
       break;
+    case SDL_EVENT_MOUSE_WHEEL:
+      dialog->mouse_wheel(static_cast<int>(event.wheel.mouse_x), static_cast<int>(event.wheel.mouse_y),
+                          event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.integer_y
+                                                                          : event.wheel.integer_y);
+      return true;
     case SDL_EVENT_TEXT_INPUT:
       out = dialog->text_input(event.text.text);
       break;
@@ -2838,6 +3371,11 @@ bool Application::menus_take(const SDL_Event& event) {
   }
   if (out.kind == core::ui::DialogEvent::Kind::kNone) return true;
   if (out.kind == core::ui::DialogEvent::Kind::kEscape) {
+    if (reported_outcome_ && game_.game_type != 0 && !networked() && session_ != nullptr &&
+        session_->match_status().human_outcome == core::sim::MatchOutcome::lost &&
+        fold_name(dialog->screen().path).ends_with("endgamemenu.ini")) {
+      return true;
+    }
     // Escape with nothing to press closes the menu.
     if (zoom_open_ && ui_.dialog_count() == 1) {
       close_zoom_map();
@@ -2870,7 +3408,8 @@ void Application::open_game_menu() {
   if (reported_outcome_) {
     const core::sim::MatchStatus match =
         networked() ? session_->match_status(local_player_) : session_->match_status();
-    if (match.over && match.human != core::kNoPlayer) {
+    if ((match.over || match.human_outcome == core::sim::MatchOutcome::lost) &&
+        match.human != core::kNoPlayer) {
       open_endgame_menu(match.human_won);
       return;
     }
@@ -3019,7 +3558,7 @@ std::filesystem::path Application::settings_file() const { return saves_director
 
 void Application::load_settings() {
   // The installation's `Settings.ini` first, the engine's own over it.
-  const auto read = [this](const std::filesystem::path& path) {
+  const auto read = [this](const std::filesystem::path& path, bool engine_owned) {
     std::vector<std::byte> bytes;
     if (std::ifstream file(path, std::ios::binary); file) {
       std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -3032,23 +3571,28 @@ void Application::load_settings() {
     const core::SectionIndex section = ini->section("Options");
     for (const core::IniEntry& entry : ini->entries_of(section)) {
       if (!entry.has_key) continue;
-      const int value = SDL_atoi(std::string(entry.value).c_str());
       const std::string_view key = entry.key;
-      if (key == "Resolution") settings_.resolution = value;
-      else if (key == "SoundVolume") settings_.sound_volume = value;
-      else if (key == "MusicVolume") settings_.music_volume = value;
-      else if (key == "SpeechVolume") settings_.speech_volume = value;
-      else if (key == "ReverseSpeakers") settings_.reverse_speakers = value != 0;
-      else if (key == "NoObjectAnimations") settings_.no_object_animations = value != 0;
-      else if (key == "NoWaterAnimation") settings_.no_water_animation = value != 0;
-      else if (key == "Music") settings_.music = value != 0;
-      else if (key == "SoundFX") settings_.sound_fx = value != 0;
-      else if (key == "NatureSounds") settings_.nature_sounds = value != 0;
-      else if (key == "Speech") settings_.speech = value != 0;
-      else if (key == "Conversations") settings_.conversations = value != 0;
-      else if (key == "GameSpeed") settings_.game_speed = value;
-      else if (key == "ScrollSpeed") settings_.scroll_speed = value;
-      else if (key == "Difficulty") settings_.difficulty = value;
+      if (engine_owned && key == "TextLanguage") {
+        settings_.text_language = entry.value;
+      } else {
+        const int value = SDL_atoi(std::string(entry.value).c_str());
+        if (key == "Resolution") settings_.resolution = value;
+        else if (engine_owned && key == "Fullscreen") settings_.fullscreen = value != 0;
+        else if (key == "SoundVolume") settings_.sound_volume = value;
+        else if (key == "MusicVolume") settings_.music_volume = value;
+        else if (key == "SpeechVolume") settings_.speech_volume = value;
+        else if (key == "ReverseSpeakers") settings_.reverse_speakers = value != 0;
+        else if (key == "NoObjectAnimations") settings_.no_object_animations = value != 0;
+        else if (key == "NoWaterAnimation") settings_.no_water_animation = value != 0;
+        else if (key == "Music") settings_.music = value != 0;
+        else if (key == "SoundFX") settings_.sound_fx = value != 0;
+        else if (key == "NatureSounds") settings_.nature_sounds = value != 0;
+        else if (key == "Speech") settings_.speech = value != 0;
+        else if (key == "Conversations") settings_.conversations = value != 0;
+        else if (key == "GameSpeed") settings_.game_speed = value;
+        else if (key == "ScrollSpeed") settings_.scroll_speed = value;
+        else if (key == "Difficulty") settings_.difficulty = value;
+      }
     }
     // The tips' place, as the original keeps it in its `settings.ini`
     // (0x006d80a4 reads `[Tips] AllShown` and `LastTip`).
@@ -3078,9 +3622,13 @@ void Application::load_settings() {
       else if (key == "victorytreshold") rules_.threshold = std::string(entry.value);
     }
   };
-  read(vfs_.root() / "Settings.ini");
-  read(settings_file());
+  read(vfs_.installation_path("Settings.ini"), false);
+  read(settings_file(), true);
   load_profile_choice();
+  if (settings_.text_language.empty()) {
+    settings_.text_language = language_.empty() ? "English" : language_;
+  }
+  apply_text_language();
   apply_settings();
 }
 
@@ -3126,6 +3674,8 @@ bool Application::save_settings() const {
   if (!file) return false;
   file << "[Options]\n"
        << "Resolution=" << settings_.resolution << "\n"
+       << "Fullscreen=" << (settings_.fullscreen ? 1 : 0) << "\n"
+       << "TextLanguage=" << settings_.text_language << "\n"
        << "SoundVolume=" << settings_.sound_volume << "\n"
        << "MusicVolume=" << settings_.music_volume << "\n"
        << "SpeechVolume=" << settings_.speech_volume << "\n"
@@ -3162,16 +3712,6 @@ bool Application::save_settings() const {
   return static_cast<bool>(file);
 }
 
-/// The window sizes the resolution combobox offers, in the order the
-/// original's `Resolution=` index counts them. **Reading, labelled:** the
-/// shipped file says `0` and nothing says what 0 is; 1024 x 768 is the
-/// size every menu is authored for, and the rest are the sizes that came
-/// after it.
-constexpr struct {
-  int width;
-  int height;
-} kResolutions[] = {{1024, 768}, {1280, 800}, {1280, 1024}, {1440, 900}, {1600, 900}, {1680, 1050}, {1920, 1080}, {1920, 1200}};
-
 void Application::apply_settings() {
   // A type switched off stops what it is playing (0x006af960), and what
   // still plays takes the sliders as they now are (0x006e7377 runs
@@ -3182,9 +3722,12 @@ void Application::apply_settings() {
   follow_view(/*force=*/true);
   // The game speed is not applied here: in a match it is an order, posted
   // by the options screen's OK, and a match starts at `NormalSpeed`.
-  if (window_.handle() != nullptr && !args_.fullscreen && !args_.size_given &&
-      settings_.resolution >= 0 && static_cast<std::size_t>(settings_.resolution) < std::size(kResolutions)) {
-    window_.set_size(kResolutions[settings_.resolution].width, kResolutions[settings_.resolution].height);
+  if (window_.handle() != nullptr) {
+    window_.set_fullscreen(args_.fullscreen);
+    if (!args_.size_given) {
+      const platform::WindowSize size = platform::window_size_for_resolution(settings_.resolution);
+      window_.set_size(size.width, size.height);
+    }
   }
 }
 
@@ -3193,6 +3736,17 @@ std::int32_t Application::local_turn_length() const {
   const std::int32_t speed = session_ != nullptr ? session_->world().clock().config().game_speed
                                                  : core::sim::kDefaultGameSpeed;
   return core::sim::turn_length_from_real_ms(std::max(1, args_.turn_interval), speed);
+}
+
+bool Application::local_clock_running() const {
+  // The overview alone is a live window.
+  return !paused_ && session_ != nullptr && args_.turn_interval > 0 &&
+         ui_.dialog_count() <= (zoom_open_ ? 1u : 0u);
+}
+
+bool Application::unlimited_local_speed() const {
+  return session_ != nullptr && !networked() &&
+         session_->world().clock().config().game_speed == core::sim::game_speed_from_option(kMaxSpeedOption);
 }
 
 void Application::run_local_turn() {
@@ -3310,21 +3864,31 @@ void Application::start_speed() {
 /// writes, Cancel `0x1003` drops.
 void Application::open_options_menu() {
   auto edited = std::make_shared<Settings>(settings_);
+  edited->fullscreen = args_.fullscreen;
+  core::ui::Dialog* parent = ui_.top_dialog();
+  if (parent != nullptr && !parent->visible()) parent = nullptr;
+  const auto dismiss = [this, parent] {
+    close_menu();
+    if (ui_.index_of(parent) < ui_.dialog_count()) parent->show(true);
+  };
   core::ui::Dialog* dialog = open_menu(
-      "menuini/gameoptions.ini", [this, edited](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+      "menuini/gameoptions.ini", [this, edited, dismiss](const core::ui::DialogEvent& event,
+                                                        core::ui::Dialog& menu) {
         using Kind = core::ui::DialogEvent::Kind;
         if (event.kind == Kind::kChange) {
           const int value = event.index;
           if (event.widget == "MVScroll") edited->music_volume = value;
           else if (event.widget == "SndScroll") edited->sound_volume = value;
           else if (event.widget == "SpScroll") edited->speech_volume = value;
-          // The position itself, as the volumes are. **Inferred**: the
-          // slider's range was not read; 0..100 spans 700..3001 per mille,
-          // `SlowSpeed` to CONST.INI's `Speed5` 3000 within a unit, which a
-          // range picked to reach the fastest preset would.
+          // The final position keeps the same turn length conversion and
+          // also releases the local simulation from its real-time pacing.
           else if (event.widget == "GScroll") edited->game_speed = value;
           else if (event.widget == "GSScroll") edited->scroll_speed = value;
           else if (event.widget == "ResolutionCombo") edited->resolution = value;
+          else if (event.widget == "ReforgedFullscreenMode") edited->fullscreen = value == 1;
+          else if (event.widget == "ReforgedTextLanguage") {
+            edited->text_language = value == 1 ? "English" : "Spanish";
+          }
           else if (event.widget == "DifficultyCombo") edited->difficulty = value;
           return;
         }
@@ -3342,22 +3906,102 @@ void Application::open_options_menu() {
           case 0x101B: edited->reverse_speakers = checked("RSCheck"); break;
           case 0x1007: edited->no_object_animations = checked("TurnOffObjCheck"); break;
           case 0x1008: edited->no_water_animation = checked("TurnOffWaterCheck"); break;
-          case 0x1002:
+          case 0x1002: {
             // 0x006e7ff0: OK during a match sends the position's speed as a
             // `CVXCmdSetSpeed`, **moved or not** -- which is how a player who
             // never touched the slider ends up at 999. Through the local
             // command path, so a networked match agrees it on one turn.
             if (play_mode_ && session_ != nullptr) post_speed_option(edited->game_speed);
+            const bool text_language_changed =
+                fold_name(settings_.text_language) != fold_name(edited->text_language);
             settings_ = *edited;
+            if (text_language_changed) apply_text_language();
+            args_.fullscreen = settings_.fullscreen;
             apply_settings();
             if (!save_settings()) std::printf("options: %s could not be written\n", settings_file().string().c_str());
-            close_menu();
+            dismiss();
             break;
-          case 0x1003: close_menu(); break;
+          }
+          case 0x1003: dismiss(); break;
           default: break;
         }
       });
   if (dialog == nullptr) return;
+  if (parent != nullptr) parent->show(false);
+
+  // Imperivm II puts both groups on one screen with a shared pair of buttons.
+  // Its headings and checkbox captions are authored in 40-pixel text boxes.
+  if (dialog->screen().find("Ok2") != nullptr && dialog->screen().find("MusicFrame") != nullptr) {
+    dialog->set_hidden("Ok2", true);
+    dialog->set_hidden("Cancel2", true);
+    const auto label_above = [dialog](const char* label, const char* control) {
+      auto text = dialog->widget_rect(label);
+      text.height = 20;
+      text.y = dialog->widget_rect(control).y - text.height - 3;
+      dialog->set_widget_rect(label, text);
+    };
+    label_above("MusicSoundText", "MusicFrame");
+    label_above("GraphicsText", "GraphicsFrame");
+    label_above("ResolutionText", "ResolutionCombo");
+    if (dialog->screen().find("ReforgedDisplayModeText") != nullptr) {
+      label_above("ReforgedDisplayModeText", "ReforgedFullscreenMode");
+    }
+    if (dialog->screen().find("ReforgedTextLanguageText") != nullptr) {
+      label_above("ReforgedTextLanguageText", "ReforgedTextLanguage");
+    }
+    label_above("GameSpeedText", "GBack");
+    label_above("GSText", "GSBack");
+
+    if (dialog->screen().find("ReforgedTextLanguage") != nullptr) {
+      for (const char* name : {"TurnOffObjCheck", "TurnOffWaterCheck"}) {
+        core::ui::Rect rect = dialog->widget_rect(name);
+        rect.y += 50;
+        dialog->set_widget_rect(name, rect);
+      }
+    }
+
+    const auto align_caption = [dialog](const char* label, const char* check, int top_inset = 0) {
+      auto box = dialog->widget_rect(check);
+      box.width = box.height = 18;
+      dialog->set_widget_rect(check, box);
+      auto text = dialog->widget_rect(label);
+      text.x = box.right() + 3;
+      text.y = box.y + top_inset;
+      text.height = box.height;
+      dialog->set_widget_rect(label, text);
+    };
+    align_caption("PlayMusicText", "PlayMusicCheck");
+    align_caption("SndText", "SndCheck");
+    align_caption("NSndText", "NSndCheck");
+    align_caption("USText", "USCheck");
+    align_caption("CnvText", "CnvCheck");
+    align_caption("RSText", "RSCheck");
+    align_caption("TurnOffObjText", "TurnOffObjCheck", 3);
+    align_caption("TurnOffWaterText", "TurnOffWaterCheck", 3);
+
+    const auto place_note = [dialog](const char* note, const char* label) {
+      auto text = dialog->widget_rect(note);
+      const auto caption = dialog->widget_rect(label);
+      text.x = caption.x;
+      text.y = caption.bottom() + 4;
+      text.height = 22;
+      dialog->set_widget_rect(note, text);
+    };
+    place_note("SavProTime1Text", "TurnOffObjText");
+    place_note("SavProTime2Text", "TurnOffWaterText");
+
+    // The fourth component of these RectWH expressions is the track's bottom
+    // coordinate. Limit the hit area to the track and thumb.
+    const auto fit_slider = [dialog](const char* name, const char* track) {
+      auto thumb = dialog->widget_rect(name);
+      thumb.height = dialog->widget_rect(track).bottom() - thumb.y;
+      dialog->set_widget_rect(name, thumb);
+    };
+    fit_slider("MVScroll", "MVBack");
+    fit_slider("SndScroll", "SndBack");
+    fit_slider("SpScroll", "SpBack");
+    fit_slider("GScroll", "GBack");
+  }
   dialog->set_row("PlayMusicCheck", settings_.music ? 1 : 0);
   dialog->set_row("SndCheck", settings_.sound_fx ? 1 : 0);
   dialog->set_row("NSndCheck", settings_.nature_sounds ? 1 : 0);
@@ -3369,14 +4013,34 @@ void Application::open_options_menu() {
   dialog->set_value("MVScroll", settings_.music_volume);
   dialog->set_value("SndScroll", settings_.sound_volume);
   dialog->set_value("SpScroll", settings_.speech_volume);
-  dialog->set_value("GScroll", std::clamp(settings_.game_speed, 0, 100));
+  dialog->set_value("GScroll", std::clamp(settings_.game_speed, 0, kMaxSpeedOption));
   dialog->set_value("GSScroll", settings_.scroll_speed);
+  if (dialog->screen().find("ReforgedDisplayModeText") != nullptr) {
+    const bool spanish = !english_text();
+    const std::int32_t mode_width = dialog->widget_rect("ReforgedFullscreenMode").width;
+    dialog->set_text("ReforgedDisplayModeText", spanish ? "Modo" : "Mode");
+    const std::vector<std::string> display_modes = spanish
+        ? std::vector<std::string>{"Ventana", mode_width < 85 ? "Compl." : "Completa"}
+        : mode_width < 85 ? std::vector<std::string>{"Window", "Full"}
+                          : std::vector<std::string>{"Windowed", "Fullscreen"};
+    dialog->set_items("ReforgedFullscreenMode", display_modes);
+    dialog->select("ReforgedFullscreenMode", edited->fullscreen ? 1 : 0);
+  }
+  if (dialog->screen().find("ReforgedTextLanguageText") != nullptr) {
+    dialog->set_text("ReforgedTextLanguageText", english_text() ? "Language" : "Idioma");
+    dialog->set_items("ReforgedTextLanguage", english_text()
+        ? std::vector<std::string>{"Spanish", "English"}
+        : std::vector<std::string>{core::ui::cp1252_from_utf8("Español"),
+                                   core::ui::cp1252_from_utf8("Inglés")});
+    dialog->select("ReforgedTextLanguage", english_text() ? 1 : 0);
+  }
   std::vector<std::string> resolutions;
-  for (const auto& size : kResolutions) {
+  for (const auto& size : platform::kWindowResolutions) {
     resolutions.push_back(std::to_string(size.width) + " x " + std::to_string(size.height));
   }
   dialog->set_items("ResolutionCombo", std::move(resolutions));
-  dialog->select("ResolutionCombo", std::clamp<int>(settings_.resolution, 0, static_cast<int>(std::size(kResolutions)) - 1));
+  dialog->select("ResolutionCombo", std::clamp<int>(settings_.resolution, 0,
+                                                      static_cast<int>(platform::kWindowResolutions.size()) - 1));
   dialog->set_items("DifficultyCombo", {item_label("Easy", "Adventure difficulty level"),
                                         item_label("Normal", "Adventure difficulty level"),
                                         item_label("Hard", "Adventure difficulty level")});
@@ -3393,7 +4057,7 @@ void Application::open_help() {
   dismiss_paused();
   if (ui_.dialog_count() > 0 && !front_mode_) return;
   if (help_ == nullptr) {
-    const platform::ByteSpan bytes = vfs_.read("CurrentLang\\HELP.XML");
+    const platform::ByteSpan bytes = text_resource("CurrentLang\\HELP.XML");
     if (bytes.empty()) {
       std::printf("help: no CurrentLang/HELP.XML in the language pack\n");
       return;
@@ -3509,6 +4173,7 @@ void Application::open_zoom_map() {
   }
   if (zoom_ground_.empty() || divisor != zoom_divisor_) {
     zoom_divisor_ = divisor;
+    zoom_detailed_ground_ = {};
     const platform::MapRenderer::ZoomStats drawn = map_.compose_zoom(zoom_divisor_, zoom_ground_);
     std::printf("zoom map:   %ux%u at 1/%u, %u tiles, %u masks, %u pixels of road\n", zoom_ground_.width,
                 zoom_ground_.height, zoom_divisor_, drawn.tiles, drawn.masks, drawn.road_pixels);
@@ -3538,11 +4203,31 @@ void Application::open_zoom_map() {
       "commonini/zoommap.ini", [](const core::ui::DialogEvent&, core::ui::Dialog&) {});
   if (dialog == nullptr) return;
   zoom_open_ = true;
-  zoom_dragging_ = false;
-  dialog->resize(static_cast<std::int32_t>(zoom_ground_.width), static_cast<std::int32_t>(zoom_ground_.height));
-  ui_.place_dialog(dialog, (1024 - static_cast<std::int32_t>(zoom_ground_.width)) / 2,
-                   (768 - static_cast<std::int32_t>(zoom_ground_.height)) / 2);
+  zoom_hovered_portal_ = core::kNoObject;
+  place_zoom_map(*dialog, std::max(1, window_.pixel_width()), std::max(1, window_.pixel_height()));
   refresh_zoom_map(*dialog);
+}
+
+bool Application::place_zoom_map(core::ui::Dialog& dialog, std::uint32_t width, std::uint32_t height) {
+  const auto upper = ui_.bar_rect(platform::Bar::kUpper);
+  const auto lower = ui_.bar_rect(platform::Bar::kLower);
+  const auto display_height = static_cast<std::int32_t>(height);
+  const auto top = std::clamp(upper.bottom(), 0, display_height - 1);
+  const auto bottom = lower.height > 0 ? std::clamp(lower.y, top + 1, display_height) : display_height;
+  const core::ui::Rect field{0, top, static_cast<std::int32_t>(width), bottom - top};
+  const auto art_width = static_cast<std::int64_t>(zoom_ground_.width);
+  const auto art_height = static_cast<std::int64_t>(zoom_ground_.height);
+  const auto fit_width = static_cast<std::int32_t>(
+      std::max<std::int64_t>(1, std::min<std::int64_t>(field.width, field.height * art_width / art_height)));
+  const auto fit_height = static_cast<std::int32_t>(
+      std::max<std::int64_t>(1, std::min<std::int64_t>(field.height, field.width * art_height / art_width)));
+  const core::ui::Rect content{(field.width - fit_width) / 2, (field.height - fit_height) / 2, fit_width, fit_height};
+  if (dialog.rect() == field && zoom_content_ == content) return false;
+  zoom_content_ = content;
+  dialog.resize(field.width, field.height);
+  const auto design_canvas = ui_.canvas_rect();
+  ui_.place_dialog(&dialog, field.x - design_canvas.x, field.y - design_canvas.y);
+  return true;
 }
 
 core::ui::Dialog* Application::zoom_dialog() noexcept {
@@ -3561,8 +4246,11 @@ void Application::close_zoom_map() {
   if (!zoom_open_) return;
   close_all_menus();
   zoom_open_ = false;
-  zoom_dragging_ = false;
   zoom_press_ticks_ = 0;
+  zoom_settlements_.clear();
+  zoom_portals_.clear();
+  zoom_hovered_portal_ = core::kNoObject;
+  ui_.set_tooltip({}, 0, 0);
 }
 
 void Application::zoom_key(const SDL_Event& event) {
@@ -3585,57 +4273,404 @@ void Application::zoom_key(const SDL_Event& event) {
 
 void Application::zoom_look(std::int32_t local_x, std::int32_t local_y) {
   const auto divisor = static_cast<std::int32_t>(zoom_divisor_);
-  look_x_ = local_x * divisor;
-  look_y_ = core::screen_to_world_y(local_y * divisor);
-  look_pending_ = true;
+  request_player_camera_look(local_x * divisor, core::screen_to_world_y(local_y * divisor));
   // The frame follows the camera on the next frame rather than the tick.
   zoom_refresh_ticks_ = 0;
 }
 
+template <typename Marker>
+static const Marker* zoom_marker_at(const std::vector<Marker>& markers, core::sim::Point pixel) {
+  const Marker* hit = nullptr;
+  std::int64_t best = std::numeric_limits<std::int64_t>::max();
+  for (const auto& marker : markers) {
+    const std::int64_t dx = std::int64_t{marker.pixel.x} - pixel.x;
+    const std::int64_t dy = std::int64_t{marker.pixel.y} - pixel.y;
+    const auto radius = marker.radius + 3;
+    if (std::abs(dx) > radius || std::abs(dy) > radius) continue;
+    const std::int64_t distance = dx * dx + dy * dy;
+    if (distance >= best || distance > radius * radius) continue;
+    best = distance;
+    hit = &marker;
+  }
+  return hit;
+}
+
+const Application::ZoomSettlement* Application::zoom_settlement_at(core::sim::Point pixel) const {
+  return zoom_marker_at(zoom_settlements_, pixel);
+}
+
+std::string Application::zoom_settlement_name(const core::sim::Settlement& settlement) const {
+  const char* kind = settlement.is_stronghold() ? "Stronghold" :
+                     settlement.is_village() ? "Village" : "Outpost";
+  const std::string label = item_label(kind, "");
+  return settlement.name.empty() ? label : label + " " + item_label(settlement.name, "");
+}
+
 bool Application::zoom_mouse(const SDL_Event& event, core::ui::Dialog& dialog) {
   const core::ui::Rect rect = dialog.rect();
-  const auto inside = [&rect](std::int32_t x, std::int32_t y) {
-    return x >= rect.x && y >= rect.y && x < rect.right() && y < rect.bottom();
+  core::ui::Rect content = zoom_content_;
+  content.x += rect.x;
+  content.y += rect.y;
+  const auto inside = [](const core::ui::Rect& area, std::int32_t x, std::int32_t y) {
+    return x >= area.x && y >= area.y && x < area.right() && y < area.bottom();
+  };
+  const auto map_pixel = [&](std::int32_t x, std::int32_t y) -> core::sim::Point {
+    const std::int64_t dx = std::clamp(x, content.x, content.right() - 1) - content.x;
+    const std::int64_t dy = std::clamp(y, content.y, content.bottom() - 1) - content.y;
+    return {static_cast<std::int32_t>(dx * zoom_ground_.width / content.width),
+            static_cast<std::int32_t>(dy * zoom_ground_.height / content.height)};
+  };
+  core::sim::World& world = session_->world();
+  const core::sim::EconomySystem* economy = core::sim::economy_of(world);
+  const auto settlement_at = [&](std::int32_t x, std::int32_t y) -> const core::sim::Settlement* {
+    if (economy == nullptr || !inside(content, x, y)) return nullptr;
+    const ZoomSettlement* marker = zoom_settlement_at(map_pixel(x, y));
+    return marker == nullptr ? nullptr : economy->settlements().find(marker->id);
+  };
+  const auto portal_at = [&](std::int32_t x, std::int32_t y) -> const core::sim::WorldObject* {
+    if (!inside(content, x, y)) return nullptr;
+    const auto* marker = zoom_marker_at(zoom_portals_, map_pixel(x, y));
+    const auto* portal = marker != nullptr ? world.find(marker->id) : nullptr;
+    if (portal == nullptr || portal->state.health <= 0 || portal->state.flags.unspawned ||
+        portal->state.teleport_destination == core::kNoObject) return nullptr;
+    return portal;
+  };
+  const auto objective_at = [&](int x, int y) -> const OverviewObjective* {
+    if (!inside(content, x, y)) return nullptr;
+    for (auto it = overview_objectives_.rbegin(); it != overview_objectives_.rend(); ++it) {
+      if (inside(it->bounds, x - rect.x, y - rect.y)) return &*it;
+    }
+    return nullptr;
   };
   if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
     const auto x = static_cast<std::int32_t>(event.button.x);
     const auto y = static_cast<std::int32_t>(event.button.y);
-    if (!inside(x, y)) return true;
+    // The empty-selection toolbar uses INI widgets, separate from unit commands.
+    if (event.button.button == SDL_BUTTON_LEFT && !inside(rect, x, y)) {
+      const auto* widget = ui_.widget_at(x, y);
+      if (widget && widget->has_id && widget->id >= 0x1001 && widget->id <= 0x1009 &&
+          widget->kind == core::ui::WidgetType::kButton && ui_.button_at(x, y) < 0) {
+        const bool map = widget->id == 0x1007;
+        close_zoom_map();
+        if (!map) handle_play_mouse(event);
+        return true;
+      }
+    }
+    if (!inside(content, x, y)) {
+      if (event.button.button == SDL_BUTTON_LEFT && ui_.button_at(x, y) >= 0) {
+        handle_play_mouse(event);
+      }
+      return true;
+    }
+    if (event.button.button == SDL_BUTTON_LEFT) {
+      if (const auto* objective = objective_at(x, y); objective != nullptr) {
+        pending_command_.clear();
+        request_player_camera_look(objective->position.x, objective->position.y);
+        close_zoom_map();
+        return true;
+      }
+    }
+    const auto pixel = map_pixel(x, y);
+    const auto* destination = settlement_at(x, y);
+    const auto* anchor = destination == nullptr ? nullptr : world.find(destination->anchor);
+    if (anchor != nullptr && (anchor->state.health <= 0 || anchor->state.flags.unspawned ||
+                              anchor->state.is_held())) {
+      anchor = nullptr;
+    }
+    core::sim::OrderTarget target{
+        {pixel.x * static_cast<std::int32_t>(zoom_divisor_),
+         core::screen_to_world_y(pixel.y * static_cast<std::int32_t>(zoom_divisor_))},
+        core::kNoObject};
+    if (const auto* portal = portal_at(x, y); portal != nullptr) {
+      target = {portal->state.position, portal->id};
+    } else if (anchor != nullptr) {
+      target = {anchor->state.position, anchor->id};
+    }
+    const auto mods = SDL_GetModState();
+    const core::sim::CommandBar::Keys keys{(mods & SDL_KMOD_SHIFT) != 0, (mods & SDL_KMOD_CTRL) != 0};
     if (event.button.button == SDL_BUTTON_RIGHT) {
+      if (!pending_command_.empty()) {
+        pending_command_.clear();
+        bars_dirty_ = true;
+        return true;
+      }
+      const auto selected = session_->selections().player(local_player_).ids();
+      const bool can_order = std::any_of(selected.begin(), selected.end(), [&](core::ObjectId id) {
+        const auto* object = world.find(id);
+        if (object == nullptr ||
+            (object->state.owner != local_player_ &&
+             !world.players().has(object->state.owner, local_player_, core::sim::Relation::share_control))) {
+          return false;
+        }
+        if (object->state.flags.is_unit && object->state.health > 0 &&
+            !object->state.flags.unspawned && !object->state.is_held()) return true;
+        if (anchor == nullptr || target.object != anchor->id || economy == nullptr) return false;
+        const auto* source = economy->settlements().for_object(id);
+        return source != nullptr && source->anchor == id &&
+               (source->is_village() || source->is_outpost() || source->is_shipyard());
+      });
+      if (can_order) {
+        issue_default_order_at(target, keys);
+        zoom_refresh_ticks_ = 0;
+        return true;
+      }
       // Go there and close.
-      zoom_look(x - rect.x, y - rect.y);
+      zoom_look(pixel.x, pixel.y);
       close_zoom_map();
       return true;
     }
     if (event.button.button == SDL_BUTTON_LEFT) {
-      zoom_dragging_ = true;
-      zoom_look(x - rect.x, y - rect.y);
+      if (event.button.clicks >= 2) {
+        pending_command_.clear();
+        zoom_look(pixel.x, pixel.y);
+        close_zoom_map();
+        return true;
+      }
+      if (!pending_command_.empty()) {
+        aim_pending_command(target, keys);
+        zoom_refresh_ticks_ = 0;
+        return true;
+      }
+      if (anchor != nullptr && core::sim::is_selectable(world, anchor->id)) {
+        core::sim::Selection& selection = session_->selections().player(local_player_);
+        selection.clear();
+        (void)selection.add(anchor->id);
+        session_->selections().note_selection_changed(local_player_, session_->scheduler().now());
+        bars_dirty_ = true;
+        request_player_camera_look(anchor->state.position.x, anchor->state.position.y);
+        zoom_refresh_ticks_ = 0;
+        return true;
+      }
+      zoom_look(pixel.x, pixel.y);
+      close_zoom_map();
       return true;
     }
     return true;
   }
   if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-    if (event.button.button == SDL_BUTTON_LEFT) zoom_dragging_ = false;
+    if (!pressed_button_.empty()) handle_play_mouse(event);
     return true;
   }
-  if (event.type == SDL_EVENT_MOUSE_MOTION && zoom_dragging_) {
+  if (event.type == SDL_EVENT_MOUSE_MOTION) {
     const auto x = static_cast<std::int32_t>(event.motion.x);
     const auto y = static_cast<std::int32_t>(event.motion.y);
-    zoom_look(std::clamp(x - rect.x, 0, rect.width - 1), std::clamp(y - rect.y, 0, rect.height - 1));
+    const auto* objective = objective_at(x, y);
+    const auto* portal = objective == nullptr ? portal_at(x, y) : nullptr;
+    const auto hovered_id = portal != nullptr ? portal->id : core::kNoObject;
+    if (std::exchange(zoom_hovered_portal_, hovered_id) != hovered_id) zoom_refresh_ticks_ = 0;
+    if (!inside(rect, x, y)) {
+      update_hover(x, y);
+      return true;
+    }
+    if (objective != nullptr) {
+      if (cursor_) SDL_SetCursor(cursor_.get());
+      ui_.set_tooltip({objective->text}, x + 12, y + 16);
+      return true;
+    }
+    std::vector<std::string> lines;
+    if (portal != nullptr) {
+      update_order_cursor({portal->state.position, portal->id});
+      ui_.set_tooltip({item_label("Cave", "Teleport class")}, x + 12, y + 16);
+      return true;
+    }
+    const auto* hovered = settlement_at(x, y);
+    if (hovered != nullptr) {
+      const auto* settlement = hovered;
+      lines.push_back(zoom_settlement_name(*settlement));
+      std::string owner = item_label("Neutral", "");
+      if (!settlement->independent() && core::sim::PlayerTable::is_valid(settlement->owner)) {
+        owner = world.players().setup(settlement->owner).name;
+        if (owner.empty()) owner = item_label("Player", "") + " " + std::to_string(settlement->owner + 1);
+      }
+      lines.push_back(std::move(owner));
+      if (settlement->owner == local_player_) {
+        lines.push_back(item_label("Food", "") + " " + std::to_string(settlement->food()) +
+                        "   " + item_label("Gold", "") + " " + std::to_string(settlement->gold()));
+      }
+      if (world.players().in_side_mask(local_player_, settlement->owner) &&
+          settlement->supplied != settlement->id &&
+          std::any_of(zoom_settlements_.begin(), zoom_settlements_.end(),
+                      [settlement](const ZoomSettlement& marker) { return marker.id == settlement->supplied; })) {
+        if (const auto* target = economy->settlements().find(settlement->supplied); target != nullptr) {
+          lines.push_back("Supplies " + zoom_settlement_name(*target));
+        }
+      }
+    }
+    if (hovered != nullptr) update_order_cursor({world.resolve_position(hovered->anchor), hovered->anchor});
+    else if (inside(content, x, y)) update_order_cursor({});
+    else if (cursor_) SDL_SetCursor(cursor_.get());
+    ui_.set_tooltip(std::move(lines), x + 12, y + 16);
     return true;
   }
   return false;
 }
 
+static std::vector<core::ui::Image> decode_overview_frames(std::span<const std::byte> bytes) {
+  const auto image = core::RleImage::parse(bytes, /*inline_pixels=*/true);
+  if (!image.ok()) return {};
+  std::vector<core::ui::Image> frames;
+  std::uint32_t width = 0, height = 0;
+  image->canvas_size(width, height);
+  for (const auto& frame : image->frames()) {
+    core::ui::Canvas canvas(width, height);
+    canvas.clear({0, 0, 0, 0});
+    if (!frame.empty) {
+      core::ui::Image pixels{frame.width, frame.height,
+                             std::vector<std::uint8_t>(static_cast<std::size_t>(frame.width) * frame.height * 4)};
+      const auto payload = core::rle_frame_payload(frame, bytes);
+      if (payload.ok() && core::rle_decode_rgba(*image, frame, *payload,
+                                               std::as_writable_bytes(std::span(pixels.rgba))).ok()) {
+        canvas.blit(pixels, frame.left, frame.top, {0, 0, static_cast<int>(width), static_cast<int>(height)});
+      }
+    }
+    frames.push_back({width, height, {canvas.pixels().begin(), canvas.pixels().end()}});
+  }
+  return frames;
+}
+
+void Application::load_overview_animations() {
+  const auto document = core::XmlDocument::parse(platform::as_core_bytes(vfs_.read("Data/VXNotifications.xml")));
+  if (!document.ok()) return;
+  for (auto node = document->child(document->root(), "notification"); node != core::kNoNode;
+       node = document->next(node, "notification")) {
+    OverviewAnimation animation;
+    animation.duration = std::max(1, document->attribute_int(node, "activetime", 5000));
+    animation.frame_time = std::max(1, document->attribute_int(node, "framechangetime", 100));
+    animation.radius = std::max(0, document->attribute_int(node, "suspendradius"));
+    animation.sound = document->attribute(node, "sound");
+    animation.frames = decode_overview_frames(
+        platform::as_core_bytes(vfs_.read(document->attribute(node, "anim"))));
+    if (!animation.frames.empty()) {
+      overview_animations_.emplace(document->attribute(node, "id"), std::move(animation));
+    }
+  }
+}
+
+void Application::push_overview_notice(std::string_view key, core::sim::Point at,
+                                       core::ObjectId follow, bool tracks_hunger) {
+  const auto found = overview_animations_.find(std::string(key));
+  if (found == overview_animations_.end()) return;
+  const auto& animation = found->second;
+  const bool battle = key == "unit attacked" || key == "building attacked";
+  const bool silent_capture = key == "settlement captured";
+  if (battle && !animation.sound.empty()) {
+    const int radius = animation.radius > 0 ? animation.radius : 1000;
+    if (battle_alerts_.record(at, session_->world().time(), radius)) {
+      pending_battle_sounds_.push_back(animation.sound);
+    }
+  }
+  const bool already_marked = std::any_of(overview_notices_.begin(), overview_notices_.end(),
+                                          [&](const OverviewNotice& notice) {
+    if (notice.animation != &animation || notice.tracks_hunger != tracks_hunger) return false;
+    auto position = notice.position;
+    if (tracks_hunger) {
+      if (notice.follow == follow) return true;
+      if (const auto* unit = session_->world().find(notice.follow)) {
+        position = unit->state.position;
+      }
+    }
+    const std::int64_t dx = static_cast<std::int64_t>(at.x) - position.x;
+    const std::int64_t dy = static_cast<std::int64_t>(at.y) - position.y;
+    return dx * dx + dy * dy <= static_cast<std::int64_t>(animation.radius) * animation.radius;
+  });
+  if (!battle && !silent_capture && !already_marked && !animation.sound.empty()) {
+    (void)play_sound_value(animation.sound, imperivm::sound::kPriorityUI,
+                           imperivm::sound::SoundType::ui, nullptr);
+  }
+  if (already_marked) return;
+  overview_notices_.push_back({&animation, at, SDL_GetTicks(), follow, tracks_hunger});
+  zoom_refresh_ticks_ = 0;
+  if (std::getenv("IMPERIVM_OVERVIEW_NOTICES") != nullptr) {
+    std::printf("overview notice: %.*s at %d,%d\n", static_cast<int>(key.size()), key.data(), at.x, at.y);
+  }
+}
+
+void Application::play_pending_battle_alert() {
+  if (pending_battle_sounds_.empty()) return;
+  constexpr auto type = imperivm::sound::SoundType::ui;
+  constexpr auto pool = static_cast<std::size_t>(type);
+  if (!sound_config_.sound || !sound_type_on(type) || sound_config_.channels[pool] <= 0) {
+    pending_battle_sounds_.clear();
+    return;
+  }
+  // A new fight can start while another alert occupies the UI channel.
+  if (audio_.full(pool)) return;
+  (void)play_sound_value(pending_battle_sounds_.front(), imperivm::sound::kPriorityUI, type, nullptr);
+  pending_battle_sounds_.pop_front();
+}
+
+void Application::update_overview_notices() {
+  auto& world = session_->world();
+  const auto* feeder = core::sim::feeder_of(world);
+  const auto starving_unit = [&](core::ObjectId id) -> const core::sim::WorldObject* {
+    const auto* unit = world.find(id);
+    const auto* food = feeder == nullptr ? nullptr : feeder->find(id);
+    if (unit == nullptr || unit->state.owner != local_player_ || unit->state.is_held() ||
+        unit->state.health <= 0 || food == nullptr || !food->feeds || food->food > 0) return nullptr;
+    return unit;
+  };
+  const auto now = SDL_GetTicks();
+  if (std::erase_if(overview_notices_, [&](const OverviewNotice& notice) {
+        if (notice.tracks_hunger) return starving_unit(notice.follow) == nullptr;
+        return now - notice.started >= notice.animation->duration;
+      }) > 0) zoom_refresh_ticks_ = 0;
+
+  for (const auto& notice : view_state_.notifications) push_overview_notice(notice.key, notice.position);
+  view_state_.notifications.clear();
+
+  if (world.turns() == overview_sample_turn_) return;
+  if (overview_sample_turn_ == ~0ull) overview_sample_time_ = world.time();
+  overview_sample_turn_ = world.turns();
+  if (const auto* economy = core::sim::economy_of(world)) {
+    for (const auto& settlement : economy->settlements().all()) {
+      auto [owner, first_sample] = overview_owners_.try_emplace(settlement.id, settlement.owner);
+      const auto previous = std::exchange(owner->second, settlement.owner);
+      if (first_sample || previous != local_player_ || previous == settlement.owner) continue;
+      if (const auto* anchor = world.find(settlement.anchor)) {
+        push_overview_notice("settlement captured", anchor->state.position);
+      }
+    }
+  }
+  if (const auto* fight = core::sim::combat_system_of(world)) {
+    const auto* graph = world.class_graph();
+    for (const auto& attacker : fight->combatants()) {
+      if (graph == nullptr || attacker.class_index == core::kNoClass ||
+          attacker.last_strike_time <= overview_sample_time_) continue;
+      for (const auto& sound : graph->resolved_sounds(attacker.class_index)) {
+        if (sound.key != "attack") continue;
+        (void)play_sound_value(sound.value, imperivm::sound::kPriorityUnitFight,
+                               imperivm::sound::SoundType::unit_fight, &attacker.position);
+        break;
+      }
+    }
+    for (const auto& event : fight->events()) {
+      if (event.kind != core::sim::CombatEvent::Kind::strike || event.damage <= 0) continue;
+      const auto* attacker = world.find(event.attacker);
+      const auto* target = world.find(event.defender);
+      if (attacker == nullptr || target == nullptr || target->state.owner != local_player_ ||
+          target->state.is_held() || !world.players().is_enemy(local_player_, attacker->state.owner)) continue;
+      if (target->state.flags.is_building) {
+        push_overview_notice("building attacked", target->state.position);
+      } else if (target->state.flags.is_unit) {
+        push_overview_notice("unit attacked", target->state.position, target->id);
+      }
+    }
+  }
+  overview_sample_time_ = world.time();
+  if (feeder != nullptr) {
+    for (const auto id : feeder->hungry()) {
+      if (const auto* unit = starving_unit(id)) {
+        push_overview_notice("army starving", unit->state.position, id, /*tracks_hunger=*/true);
+      }
+    }
+  }
+}
+
 void Application::refresh_zoom_map(core::ui::Dialog& menu) {
   const auto kDivisor = static_cast<std::int32_t>(zoom_divisor_);
   zoom_refresh_ticks_ = SDL_GetTicks();
-  zoom_view_ = zoom_ground_;
-  const core::sim::World& world = session_->world();
-  const core::ui::Rect all{0, 0, static_cast<std::int32_t>(zoom_view_.width), static_cast<std::int32_t>(zoom_view_.height)};
-  core::ui::Canvas canvas(zoom_view_.width, zoom_view_.height);
-  canvas.clear(core::ui::Color{0, 0, 0, 0});
-  canvas.blit(zoom_view_, 0, 0, all);
+  core::sim::World& world = session_->world();
+  const core::ui::Rect all{0, 0, static_cast<int>(zoom_ground_.width), static_cast<int>(zoom_ground_.height)};
   // The zoom map reads the exploration map and never the light grid: every
   // caller of the light sampler is inside the fog module. So an object is
   // shown wherever the ground is *explored*, seen or not (0x0060fd70: alive,
@@ -3651,41 +4686,162 @@ void Application::refresh_zoom_map(core::ui::Dialog& menu) {
   const auto explored = [&](core::sim::Point at) {
     return explored_map == nullptr || explored_map->explored(at, slot);
   };
-  // Buildings and map objects as their zoom pictures, units as dots.
+  const auto point_on_map = [kDivisor](core::sim::Point point) -> core::sim::Point {
+    return {point.x / kDivisor, core::world_to_screen_y(point.y) / kDivisor};
+  };
+  const auto owner_colour = [&world](core::PlayerId owner) -> core::ui::Color {
+    if (!core::sim::PlayerTable::is_valid(owner) || owner >= core::sim::kNeutralWildlife) {
+      return {210, 210, 210, 255};
+    }
+    const auto rgb = core::expand_x1r5g5b5(world.players().setup(owner).colour);
+    return {rgb.red, rgb.green, rgb.blue, 255};
+  };
+  const auto sprite_stem = [](std::string_view path) {
+    std::string name;
+    for (const char c : path.substr(0, path.find('.'))) {
+      name.push_back(c == '/' || c == '\\' ? '-' :
+                     static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+    return name;
+  };
+  const auto zoom_level = std::to_string(zoom_divisor_);
+  zoom_settlements_.clear();
+  const core::sim::EconomySystem* economy = core::sim::economy_of(session_->world());
+  if (economy != nullptr) {
+    for (const core::sim::Settlement& settlement : economy->settlements().all()) {
+      if (!settlement.is_stronghold() && !settlement.is_village() && !settlement.is_outpost() &&
+          !settlement.is_shipyard() && !settlement.is_teuton_tent()) continue;
+      const auto* anchor = world.find(settlement.anchor);
+      if (anchor == nullptr || anchor->state.health <= 0 || anchor->state.flags.unspawned ||
+          anchor->state.is_held()) continue;
+      const bool seen = explored(anchor->state.position) ||
+          (settlement.is_village() && std::any_of(settlement.buildings.begin(), settlement.buildings.end(),
+              [&](const core::sim::SettlementBuilding& building) {
+                const auto* member = world.find(building.object);
+                return member != nullptr && !member->state.flags.unspawned && explored(member->state.position);
+              }));
+      if (!seen) continue;
+      const auto point = point_on_map(anchor->state.position);
+      if (point.x < 0 || point.x >= all.width || point.y < 0 || point.y >= all.height) continue;
+      const int radius = settlement.is_stronghold() ? 15 : settlement.is_village() ? 10 : 11;
+      zoom_settlements_.push_back({settlement.id, point, radius});
+    }
+  }
+  // Keep the overview's established coordinate space for fog, picking, and
+  // object outlines. Render its terrain separately when the display can use
+  // more than the standard 1024 terrain samples across the map.
+  const auto width = static_cast<std::uint32_t>(zoom_content_.width);
+  const auto height = static_cast<std::uint32_t>(zoom_content_.height);
+  if (width > zoom_ground_.width && (zoom_detailed_ground_.width != width ||
+                                    zoom_detailed_ground_.height != height)) {
+    auto divisor = zoom_divisor_;
+    auto samples = zoom_ground_.width;
+    while (samples < width && divisor > 4) {
+      divisor /= 2;
+      samples *= 2;
+    }
+    core::ui::Image detailed;
+    if (map_.compose_zoom(divisor, detailed, true).tiles != 0) {
+      core::ui::Canvas backdrop(width, height);
+      const core::ui::Rect bounds{0, 0, zoom_content_.width, zoom_content_.height};
+      backdrop.blit_scaled_opaque(detailed, bounds, bounds);
+      zoom_detailed_ground_ = {width, height, {backdrop.pixels().begin(), backdrop.pixels().end()}};
+      std::printf("overview terrain: %ux%u at 1/%u for %ux%u\n",
+                  detailed.width, detailed.height, divisor, width, height);
+    }
+  }
+  const bool detailed = width > zoom_ground_.width && zoom_detailed_ground_.width == width &&
+                        zoom_detailed_ground_.height == height;
+  core::ui::Canvas canvas(zoom_ground_.width, zoom_ground_.height);
+  if (!detailed) canvas.blit(zoom_ground_, 0, 0, all);
+  const std::string outline_prefix = "OUTLINES/ZOOM" + zoom_level + "/";
+  const auto draw_outline = [&](const std::string& name, core::sim::Point at,
+                                std::string_view layer, core::Rgb888 tint) {
+    const std::string prefix = outline_prefix + std::string(layer);
+    auto bytes = vfs_.read(prefix + name + ".BMP");
+    if (bytes.empty()) {
+      for (const std::string_view suffix : {"_AS", "_W", " AS", " W"}) {
+        if (!name.ends_with(suffix)) continue;
+        bytes = vfs_.read(prefix + name.substr(0, name.size() - suffix.size()) + ".BMP");
+        break;
+      }
+    }
+    if (bytes.empty()) return;
+    const auto mask = core::ui::decode_bmp_coverage(platform::as_core_bytes(bytes), tint);
+    if (!mask.ok()) return;
+    canvas.blit(*mask, at.x - static_cast<std::int32_t>(mask->width) / 2,
+                at.y - static_cast<std::int32_t>(mask->height) / 2, all);
+  };
+  // Save the unit dots for the overlay pass so later artwork cannot cover them.
+  struct ZoomUnit {
+    core::sim::Point point;
+    core::PlayerId owner;
+    bool selected;
+    bool attached;
+  };
+  const auto& selection = session_->selections().player(local_player_);
+  const auto* heroes = core::sim::hero_system_of(world);
+  std::vector<ZoomUnit> zoom_units;
+  const auto zoom_class = [&world](std::string_view name) {
+    const auto* graph = world.class_graph();
+    return graph ? graph->find(name) : core::kNoClass;
+  };
+  const auto sentry = zoom_class("Sentry");
+  const auto peaceful = zoom_class("Peaceful");
+  const auto peasant = zoom_class("Peasant");
+  const auto wagon = zoom_class("Wagon");
+  const auto ambient = zoom_class("PeasantAmbient");
+  zoom_portals_.clear();
   core::ui::ResourceCache pictures([this](std::string_view path) { return platform::as_core_bytes(vfs_.read(path)); });
   for (const core::sim::WorldObject& object : world.objects()) {
     if (object.object == nullptr || object.class_index == core::kNoClass) continue;
     if (object.state.flags.unspawned || object.state.is_held()) continue;
     if (!explored(object.state.position)) continue;
-    if (object.state.flags.is_unit) {
-      if (object.state.health <= 0) continue;
+    const auto belongs = [&](core::ClassIndex cls) {
+      return cls != core::kNoClass && world.class_is_a(object.id, cls);
+    };
+    const bool carrier = object.object->is_a(core::NativeClass::wagon) || belongs(wagon);
+    if (object.state.flags.is_unit || carrier) {
+      if (object.state.health <= 0 || belongs(sentry) || belongs(ambient)) continue;
+      // Dispatched villagers and supply mules also inherit Peaceful.
+      // Keep the separate ambient village population off the overview.
+      if (!carrier && belongs(peaceful) && !belongs(peasant)) continue;
       if (object.state.flags.hidden && object.state.owner != local_player_ &&
           !world.players().has(object.state.owner, local_player_, core::sim::Relation::share_view)) {
         continue;
       }
+      const auto hero = heroes != nullptr ? heroes->hero_of(object.id) : core::kNoObject;
+      const bool attached = hero != core::kNoObject && world.find(hero) != nullptr;
+      zoom_units.push_back({object.state.position, object.state.owner,
+                            selection.contains(object.id) || (attached && selection.contains(hero)), attached});
+      continue;
     }
     const std::int32_t x = object.state.position.x / kDivisor;
     const std::int32_t y = core::world_to_screen_y(object.state.position.y) / kDivisor;
     const core::Entity* entity = object.object->entity;
-    bool drawn = false;
     if (entity != nullptr) {
+      const auto name = sprite_stem(entity->path());
       // `Buildings/BBarracks/BBarracks.ent.xml` -> `BUILDINGS-BBARRACKS-BBARRACKS`.
-      std::string name;
-      for (const char c : entity->path()) name.push_back(c == '/' || c == '\\' ? '-' : static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-      const std::size_t dot = name.find('.');
-      if (dot != std::string::npos) name.erase(dot);
       core::ui::ImageRef ref;
-      ref.path = "MINIMAP/ZOOM" + std::to_string(zoom_divisor_) + "/ENTITIES/" + name + ".BMP";
+      ref.path = "MINIMAP/ZOOM" + zoom_level + "/ENTITIES/" + name + ".BMP";
       if (const core::ui::Image* picture = pictures.image(ref); picture != nullptr && !picture->empty()) {
         canvas.blit(*picture, x - static_cast<std::int32_t>(picture->width) / 2,
                     y - static_cast<std::int32_t>(picture->height) / 2, all);
-        drawn = true;
+      }
+      if (object.object->is_a(core::NativeClass::teleport) && object.state.health > 0) {
+        int selection_radius = 210;
+        if (const auto* graph = world.class_graph()) {
+          int authored_radius = 0;
+          if (core::parse_int(graph->property(object.class_index, "selection_radius"), authored_radius) &&
+              authored_radius > 0) selection_radius = authored_radius;
+        }
+        zoom_portals_.push_back({object.id, {x, y}, std::max(4, selection_radius / kDivisor), name});
       }
     }
-    if (!drawn) {
-      const core::Rgb888 rgb = core::expand_x1r5g5b5(world.players().setup(object.state.owner).colour);
-      canvas.fill_rect(core::ui::Rect{x - 1, y - 1, 2, 2}, core::ui::Color{rgb.red, rgb.green, rgb.blue, 255});
-    }
+  }
+  // Cave portals have a black outline in the original packs and no owner marker.
+  for (const auto& portal : zoom_portals_) {
+    draw_outline(portal.outline, portal.pixel, "BLACK_", {0, 0, 0});
   }
   // The fog over it, from the exploration map alone (0x006154a0 through the
   // column scan 0x00613b40): a never-seen 1024-cell is painted the empty
@@ -3701,8 +4857,8 @@ void Application::refresh_zoom_map(core::ui::Dialog& menu) {
     constexpr std::int32_t kSide = core::sim::ExplorationMap::kFineSide;
     const core::Rgb888 rgb = core::expand_x1r5g5b5(zoom_empty_colour_);
     const core::ui::Color empty{rgb.red, rgb.green, rgb.blue, 255};
-    const auto width = static_cast<std::int32_t>(zoom_view_.width);
-    const auto height = static_cast<std::int32_t>(zoom_view_.height);
+    const auto width = all.width;
+    const auto height = all.height;
     for (std::int32_t ey = 0; ey < explored_map->cells(); ++ey) {
       const std::int32_t py0 = std::clamp(core::world_to_screen_y(ey * kBig) / kDivisor, 0, height);
       const std::int32_t py1 = std::clamp(core::world_to_screen_y((ey + 1) * kBig) / kDivisor, 0, height);
@@ -3733,16 +4889,279 @@ void Application::refresh_zoom_map(core::ui::Dialog& menu) {
       }
     }
   }
-  // The camera's frame.
-  const core::ui::Color frame{255, 255, 255, 255};
-  const core::ui::Rect view{camera_.x / kDivisor, camera_.y / kDivisor, camera_.width / kDivisor, camera_.height / kDivisor};
-  canvas.fill_rect(core::ui::Rect{view.x, view.y, view.width, 1}, frame);
-  canvas.fill_rect(core::ui::Rect{view.x, view.bottom() - 1, view.width, 1}, frame);
-  canvas.fill_rect(core::ui::Rect{view.x, view.y, 1, view.height}, frame);
-  canvas.fill_rect(core::ui::Rect{view.right() - 1, view.y, 1, view.height}, frame);
-  zoom_view_.rgba.assign(canvas.pixels().begin(), canvas.pixels().end());
+  // Supply orders are private to the source owner's side, even without fog.
+  // The two endpoints also have to be known.
+  if (economy != nullptr) {
+    constexpr core::ui::Color route_ink{20, 18, 14, 255};
+    for (const ZoomSettlement& from : zoom_settlements_) {
+      const auto* source = economy->settlements().find(from.id);
+      if (source == nullptr || !world.players().in_side_mask(local_player_, source->owner) ||
+          source->supplied == core::sim::kNoSettlement || source->supplied == source->id) continue;
+      const auto to = std::find_if(zoom_settlements_.begin(), zoom_settlements_.end(),
+                                   [source](const ZoomSettlement& marker) { return marker.id == source->supplied; });
+      if (to == zoom_settlements_.end()) continue;
+      const auto dx = to->pixel.x - from.pixel.x;
+      const auto dy = to->pixel.y - from.pixel.y;
+      const auto span = std::max(std::abs(dx), std::abs(dy));
+      if (span <= from.radius + to->radius + 8) continue;
+      const core::sim::Point start{from.pixel.x + dx * from.radius / span,
+                                   from.pixel.y + dy * from.radius / span};
+      const core::sim::Point tip{to->pixel.x - dx * to->radius / span,
+                                 to->pixel.y - dy * to->radius / span};
+      int step = 0;
+      trace_line(start, tip, [&](int x, int y) {
+        if (step++ % 7 != 0) return;
+        canvas.fill_rect({x - 1, y - 2, 3, 5}, route_ink);
+        canvas.fill_rect({x - 2, y - 1, 5, 3}, route_ink);
+      });
+      // Keep the arrowhead legible when the overview is scaled down.
+      const int scale = std::max(1, std::min(zoom_content_.width * 100 / all.width,
+                                             zoom_content_.height * 100 / all.height));
+      const int arrow_length = std::clamp(800 / scale, 7, 24);
+      const int arrow_width = std::max(4, arrow_length * 2 / 3);
+      const int thickness = std::clamp(200 / scale, 2, 6);
+      const core::sim::Point arrow_tip{tip.x - dx * 3 / span, tip.y - dy * 3 / span};
+      const core::sim::Point arrow_base{arrow_tip.x - dx * arrow_length / span,
+                                       arrow_tip.y - dy * arrow_length / span};
+      for (int side : {-1, 1}) {
+        const core::sim::Point wing{arrow_base.x + side * dy * arrow_width / span,
+                                    arrow_base.y - side * dx * arrow_width / span};
+        trace_line(wing, arrow_tip, [&](int x, int y) {
+          canvas.fill_rect({x - thickness / 2, y - thickness / 2, thickness, thickness}, route_ink);
+        });
+      }
+    }
+  }
+  for (const ZoomSettlement& marker : zoom_settlements_) {
+    const auto* settlement = economy->settlements().find(marker.id);
+    const auto colour = owner_colour(settlement->owner);
+    const auto* anchor = world.find(settlement->anchor);
+    if (anchor == nullptr || anchor->object == nullptr || anchor->object->entity == nullptr) continue;
+    std::string name = sprite_stem(anchor->object->entity->path());
+    if (settlement->is_teuton_tent()) name = "BUILDINGS-TEUTON_CAMP-TEUTON_CAMP";
+    draw_outline(name, marker.pixel, "COLOR_", {colour.red, colour.green, colour.blue});
+    draw_outline(name, marker.pixel, "BLACK_", {0, 0, 0});
+  }
+  if (const auto* hovered = world.find(zoom_hovered_portal_); hovered != nullptr &&
+      std::any_of(zoom_portals_.begin(), zoom_portals_.end(),
+                  [&](const ZoomPortal& portal) { return portal.id == hovered->id; })) {
+    bool discovered = false;
+    for (core::PlayerId player = 0; player < core::sim::kPlayerCount; ++player) {
+      if ((hovered->state.traversed_by & (1u << player)) != 0 &&
+          world.players().in_side_mask(local_player_, player)) {
+        discovered = true;
+        break;
+      }
+    }
+    if (discovered) {
+      for (const auto& portal : zoom_portals_) {
+        if (portal.id == hovered->id || portal.id == hovered->state.teleport_destination) {
+          draw_outline(portal.outline, portal.pixel, "BLACK_", {255, 255, 255});
+        }
+      }
+    }
+  }
+  core::ui::Image map_picture{zoom_ground_.width, zoom_ground_.height,
+                                   {canvas.pixels().begin(), canvas.pixels().end()}};
+  const auto field = menu.rect();
+  core::ui::Canvas overview(field.width, field.height);
+  const auto fog_colour = core::expand_x1r5g5b5(zoom_empty_colour_);
+  overview.clear({fog_colour.red, fog_colour.green, fog_colour.blue, 255});
+  const core::ui::Rect field_clip{0, 0, field.width, field.height};
+  if (detailed) {
+    overview.blit(zoom_detailed_ground_, zoom_content_.x, zoom_content_.y, field_clip);
+    // The canvas stores RGB over transparent black. Convert the partially
+    // covered edges back to straight alpha for the overlay blit.
+    for (std::size_t i = 0; i < map_picture.rgba.size(); i += 4) {
+      const int alpha = map_picture.rgba[i + 3];
+      if (alpha == 0 || alpha == 255) continue;
+      for (int c = 0; c < 3; ++c) {
+        map_picture.rgba[i + c] = static_cast<std::uint8_t>(
+            std::min(255, (map_picture.rgba[i + c] * 255 + alpha / 2) / alpha));
+      }
+    }
+    overview.blit_scaled(map_picture, zoom_content_, field_clip);
+  } else if (zoom_content_.width > all.width || zoom_content_.height > all.height) {
+    overview.blit_scaled_opaque(map_picture, zoom_content_, field_clip);
+  } else {
+    overview.blit_scaled(map_picture, zoom_content_, field_clip);
+  }
+
+  // Project live overlays directly to display pixels, keeping the camera
+  // border thin and the dots round when the underlying map is enlarged.
+  const auto project = [&](int x, int y) -> core::sim::Point {
+    return {
+        zoom_content_.x + static_cast<int>(std::int64_t{x} * zoom_content_.width / (all.width * kDivisor)),
+        zoom_content_.y + static_cast<int>(std::int64_t{y} * zoom_content_.height / (all.height * kDivisor)),
+    };
+  };
+  const int radius = zoom_content_.width >= 2 * all.width ? 3 : 2;
+  constexpr core::ui::Color white{255, 255, 255, 255};
+  constexpr core::ui::Color yellow{255, 255, 0, 255};
+  for (const bool marked : {false, true}) {
+    for (const ZoomUnit& unit : zoom_units) {
+      if (unit.selected != marked) continue;
+      const auto [x, y] = project(unit.point.x, core::world_to_screen_y(unit.point.y));
+      if (marked) overview.fill_circle(x, y, radius + 1, unit.attached ? yellow : white, zoom_content_);
+      overview.fill_circle(x, y, radius, owner_colour(unit.owner), zoom_content_);
+    }
+  }
+  const auto [left, top] = project(camera_.x, camera_.y);
+  const auto [right, bottom] = project(camera_.x + camera_.width, camera_.y + camera_.height);
+  const auto border = [&](core::ui::Rect edge) {
+    const int x = std::max(edge.x, zoom_content_.x);
+    const int y = std::max(edge.y, zoom_content_.y);
+    overview.fill_rect({x, y, std::min(edge.right(), zoom_content_.right()) - x,
+                         std::min(edge.bottom(), zoom_content_.bottom()) - y}, white);
+  };
+  if (right > left && bottom > top) {
+    border({left, top, right - left, 1});
+    border({left, bottom - 1, right - left, 1});
+    border({left, top, 1, bottom - top});
+    border({right - 1, top, 1, bottom - top});
+  }
+  // Markers use their authored pixel size, independently of the map scale.
+  for (const auto& notice : overview_notices_) {
+    auto position = notice.position;
+    if (notice.follow != core::kNoObject) {
+      const auto* unit = world.find(notice.follow);
+      if (unit != nullptr && !unit->state.is_held() && unit->state.health > 0) {
+        position = unit->state.position;
+      }
+    }
+    if (!explored(position)) continue;
+    const auto [x, y] = project(position.x, core::world_to_screen_y(position.y));
+    const auto& animation = *notice.animation;
+    const auto& icon = animation.frames[((zoom_refresh_ticks_ - notice.started) / animation.frame_time) %
+                                        animation.frames.size()];
+    overview.blit(icon, x - static_cast<int>(icon.width) / 2, y - static_cast<int>(icon.height),
+                  zoom_content_);
+  }
+  overview_objectives_.clear();
+  if (const auto* campaign = core::sim::campaign_system_of(session_->world());
+      campaign != nullptr && match != nullptr) {
+    for (const auto& id : campaign->note_board().active_notes()) {
+      const auto* note = campaign->notes().find(id);
+      if (note == nullptr || !note->show_on_minimap || !note->on_map(match->rules().map_name)) {
+        continue;
+      }
+      const auto point = point_on_map(note->location);
+      if (point.x < 0 || point.y < 0 || point.x >= all.width || point.y >= all.height) continue;
+      // The original loads the authored pin art. Use the shipped note glyph
+      // for located objectives without art so they still have a click target.
+      const std::string path = note->icon.empty() ? "UI/Icons/Notifications/Note.rle" : note->icon;
+      auto [entry, inserted] = objective_icons_.try_emplace(path);
+      if (inserted) {
+        auto frames = decode_overview_frames(platform::as_core_bytes(vfs_.read(path)));
+        if (frames.empty()) {
+          auto bitmap = core::ui::decode_bmp(platform::as_core_bytes(vfs_.read(path)));
+          if (bitmap.ok() && !bitmap->empty()) {
+            core::ui::apply_color_key(*bitmap, 0, 0);
+            frames.push_back(std::move(bitmap.value()));
+          }
+        }
+        entry->second = std::move(frames);
+      }
+      const auto& frames = entry->second;
+      if (frames.empty()) continue;
+      const auto& icon = frames[(zoom_refresh_ticks_ / 100) % frames.size()];
+      const auto w = static_cast<int>(icon.width);
+      const auto h = static_cast<int>(icon.height);
+      const auto [x, y] = project(note->location.x, core::world_to_screen_y(note->location.y));
+      const core::ui::Rect bounds{x - w / 2, y - h, w, h};
+      overview.blit(icon, bounds.x, bounds.y, zoom_content_);
+      const auto& label = !note->title.empty() ? note->title :
+                          !note->text.empty() ? note->text : note->id;
+      overview_objectives_.push_back({bounds, note->location, item_label(label, "")});
+    }
+  }
+  zoom_view_.width = static_cast<std::uint32_t>(field.width);
+  zoom_view_.height = static_cast<std::uint32_t>(field.height);
+  zoom_view_.rgba.assign(overview.pixels().begin(), overview.pixels().end());
   menu.content().backdrop = &zoom_view_;
   menu.touch();
+}
+
+void Application::control_group(int slot, bool assign) {
+  auto& selection = session_->selections().player(local_player_);
+  auto& world = session_->world();
+  if (assign) {
+    groups_.assign(local_player_, slot, selection.ids());
+    last_group_ = -1;
+  } else {
+    bool found = false;
+    for (auto id : groups_.group(local_player_, slot)) {
+      if (!core::sim::is_selectable(world, id)) continue;
+      if (!found) selection.clear();
+      selection.add(id);
+      found = true;
+    }
+    if (!found) return;
+    const auto now = SDL_GetTicks();
+    if (last_group_ == slot && now - group_time_ <= 400) {
+      const auto pos = world.find(selection.ids().front())->state.position;
+      request_player_camera_look(pos.x, pos.y);
+    }
+    last_group_ = slot;
+    group_time_ = now;
+    pending_command_.clear();
+    holder_marks_.clear();
+    session_->selections().note_selection_changed(local_player_, session_->scheduler().now());
+    play_select_sounds({});
+  }
+  bars_dirty_ = true;
+  std::printf("group %d: %zu %s\n", slot, selection.size(), assign ? "assigned" : "selected");
+}
+
+void Application::refresh_groups() {
+  auto& world = session_->world();
+  const auto* graph = world.class_graph();
+  const auto* heroes = core::sim::hero_system_of(world);
+  std::vector<platform::UiRenderer::GroupIcon> icons;
+  for (int i = 1; i <= 10; ++i) {
+    const int slot = i % 10;
+    const auto ids = groups_.group(local_player_, slot);
+    if (ids.empty()) continue;
+    std::vector<core::ObjectId> live;
+    const core::sim::WorldObject* head = nullptr;
+    for (auto id : ids) {
+      const auto* obj = world.find(id);
+      if (!obj || (obj->state.health <= 0 && !obj->state.flags.is_building)) continue;
+      live.push_back(id);
+      if (!head || obj->state.flags.is_hero) head = obj;
+    }
+    if (live.size() != ids.size()) groups_.assign(local_player_, slot, live);
+    if (!head) continue;
+    std::string path;
+    if (graph && head->class_index != core::kNoClass) path = graph->property(head->class_index, "icon");
+    // A group can explicitly contain both a hero and members of its army.
+    std::vector<core::ObjectId> soldiers;
+    for (const auto id : live) {
+      const auto& state = world.find(id)->state;
+      if (state.flags.is_hero) {
+        const auto* hero = heroes ? heroes->hero(id) : nullptr;
+        if (!hero) continue;
+        for (const auto member : hero->army) {
+          const auto* troop = world.find(member);
+          if (troop && troop->state.health > 0) soldiers.push_back(member);
+        }
+      } else if (state.flags.is_unit) {
+        soldiers.push_back(id);
+      }
+    }
+    std::sort(soldiers.begin(), soldiers.end());
+    soldiers.erase(std::unique(soldiers.begin(), soldiers.end()), soldiers.end());
+    icons.push_back({slot, std::move(path), false, soldiers.size()});
+  }
+  if (!editor_.active) {
+    for (int i = 1; i <= 10; ++i) {
+      const int slot = i % 10;
+      if (!groups_.group(local_player_, slot).empty()) continue;
+      icons.push_back({slot, {}, true});
+      break;
+    }
+  }
+  ui_.set_groups(std::move(icons));
 }
 
 void Application::select_party() {
@@ -3755,7 +5174,21 @@ void Application::select_party() {
     if (!core::sim::is_selectable(world, object.id)) continue;
     party.push_back(object.id);
   }
+  // Skirmishes have no scripted adventure party. Select the field army.
+  if (party.empty() && !from_campaign_ && fold_name(args_.map).starts_with("scenarios/")) {
+    const auto* graph = world.class_graph();
+    const auto military = graph ? graph->find("Military") : core::kNoClass;
+    for (const auto& object : world.objects()) {
+      const auto& state = object.state;
+      if (state.owner != local_player_ || !state.flags.is_unit || state.flags.unspawned ||
+          state.holder != core::kNoObject || state.health <= 0 ||
+          !core::sim::is_selectable(world, object.id)) continue;
+      if (state.flags.is_hero || (military != core::kNoClass && world.class_is_a(object.id, military)))
+        party.push_back(object.id);
+    }
+  }
   if (party.empty()) {
+    toolbar_notice("No party available");
     std::printf("party: none\n");
     return;
   }
@@ -3800,6 +5233,19 @@ void Application::select_party() {
 /// with Ctrl, 3 with Shift, 4 with Alt, and a double click 8, all of which
 /// take this path).
 ///
+core::ObjectId Application::selected_legacy_garrison() const {
+  if (session_ == nullptr || vfs_.contains("menuini/selectmap.ini")) return core::kNoObject;
+  auto& world = session_->world();
+  const auto ids = session_->selections().player(local_player_).ids();
+  if (ids.size() != 1) return core::kNoObject;
+  const auto* building = world.find(ids.front());
+  if (building == nullptr || !building->state.flags.is_building) return core::kNoObject;
+  const auto* economy = core::sim::economy_of(world);
+  const auto* settlement =
+      economy == nullptr ? nullptr : economy->settlements().for_object(building->id);
+  return settlement == nullptr ? core::kNoObject : settlement->holder.object;
+}
+
 /// The strip is a garrison, a lone hero's army, or a multiple selection's
 /// members and their heroes' armies, folded into one portrait per hero, per
 /// class and owner, and for every sentry: `sim/infobar.hpp` has the rule.
@@ -3822,8 +5268,8 @@ void Application::select_party() {
 /// **Not modelled, labelled:** 0x006d3250 walks the list in list order and
 /// takes each marked cell's units as it meets them; this takes them cell by
 /// cell, which gives the same head and differs only in the order of a
-/// selection gathered from several cells. A right click (code 7) opens the
-/// unit's help, and with Shift posts an `attach` command; neither is here.
+/// selection gathered from several cells. Imperivm II's garrison keeps troop marks for
+/// assigning units to a hero in the same holder.
 void Application::holder_click(std::size_t index, bool shift, bool ctrl) {
   if (session_ == nullptr || index >= holder_cells_.size()) return;
   core::sim::World& world = session_->world();
@@ -3836,10 +5282,15 @@ void Application::holder_click(std::size_t index, bool shift, bool ctrl) {
     return;
   }
   constexpr std::size_t kAll = 0x10000;
-  const std::uint64_t key = holder_cells_[index].key;
+  const auto& cell = holder_cells_[index];
+  const std::uint64_t key = cell.key;
+  const bool legacy_garrison = selected_legacy_garrison() != core::kNoObject;
+  const auto* first = cell.objects.empty() ? nullptr : world.find(cell.objects.front());
+  const bool hero = first != nullptr && first->state.flags.is_hero;
+  if (legacy_garrison && hero && !shift && !ctrl) holder_marks_.clear();
   const auto marked = std::find_if(holder_marks_.begin(), holder_marks_.end(),
                                    [key](const auto& mark) { return mark.first == key; });
-  if (ctrl) {
+  if (ctrl && !legacy_garrison) {
     if (marked == holder_marks_.end()) {
       holder_marks_.emplace_back(key, 1);
     } else {
@@ -3851,7 +5302,44 @@ void Application::holder_click(std::size_t index, bool shift, bool ctrl) {
     holder_marks_.erase(marked);
   }
   bars_dirty_ = true;
-  if (!shift) apply_holder_marks();
+  if (!shift && (!legacy_garrison || hero)) apply_holder_marks();
+}
+
+void Application::holder_attach(std::size_t index) {
+  const auto holder = selected_legacy_garrison();
+  if (holder == core::kNoObject || index >= holder_cells_.size() || holder_marks_.empty()) return;
+  const auto& cell = holder_cells_[index];
+  if (cell.objects.empty()) return;
+  auto& world = session_->world();
+  const auto* hero = world.find(cell.objects.front());
+  if (hero == nullptr || !hero->state.flags.is_hero || hero->state.holder != holder ||
+      !core::sim::is_commandable(world, hero->id, local_player_)) return;
+  const auto* heroes = core::sim::hero_system_of(world);
+  if (heroes == nullptr) return;
+  // Recruitment can put the hero in the holder before it has a roster. The
+  // order creates that roster when the first unit attaches on the sim turn.
+  const auto vacancies = heroes->max_army(world, hero->id) - heroes->army_size(hero->id);
+  if (vacancies <= 0) return;
+  auto* outbox = session_->host_context().outbox;
+  if (outbox == nullptr) return;
+
+  core::sim::NetOrder order;
+  order.issuer = local_player_;
+  order.actors = marked_holder_units();
+  std::erase_if(order.actors, [&](core::ObjectId id) {
+    const auto* unit = world.find(id);
+    return unit == nullptr || unit->state.flags.is_hero || unit->state.holder != holder ||
+           !core::sim::is_commandable(world, id, local_player_) ||
+           heroes->hero_of(id) == hero->id ||
+           world.players().is_enemy(unit->state.owner, hero->state.owner) ||
+           world.players().is_enemy(hero->state.owner, unit->state.owner);
+  });
+  if (order.actors.empty()) return;
+  if (order.actors.size() > static_cast<std::size_t>(vacancies)) order.actors.resize(vacancies);
+  order.target = {world.resolve_position(hero->id), hero->id};
+  outbox->post(std::move(order));
+  holder_marks_.clear();
+  bars_dirty_ = true;
 }
 
 /// **The gate** (0x006bfc20, before anything is posted): a first selected
@@ -3900,45 +5388,35 @@ void Application::queue_click(std::size_t index, bool ctrl) {
   bars_dirty_ = true;
 }
 
-void Application::apply_holder_marks() {
-  if (session_ == nullptr) return;
-  std::vector<std::pair<std::uint64_t, std::size_t>> marks;
-  marks.swap(holder_marks_);
-  bars_dirty_ = true;
-  if (marks.empty()) return;
-  core::sim::World& world = session_->world();
-  core::sim::Selection& selection = session_->selections().player(local_player_);
-  // The selection is cleared at the first unit a marked cell gives, so a
-  // mark on a cell that has none left changes nothing (0x006d3446).
-  bool cleared = false;
-  std::size_t added = 0;
-  std::size_t offered = 0;
+std::vector<core::ObjectId> Application::marked_holder_units() const {
+  std::vector<core::ObjectId> units;
+  const auto& world = session_->world();
   for (const HolderCell& cell : holder_cells_) {
-    const auto mark = std::find_if(marks.begin(), marks.end(),
+    const auto mark = std::find_if(holder_marks_.begin(), holder_marks_.end(),
                                    [&cell](const auto& m) { return m.first == cell.key; });
-    if (mark == marks.end()) continue;
-    std::size_t left = mark->second;
-    for (const core::ObjectId id : cell.objects) {
-      if (left == 0) break;
-      --left;
-      ++offered;
-      if (!cleared) {
-        selection.clear();
-        cleared = true;
-      }
-      // The insert's own gates, as `Select` has them: alive, not `noselect`.
+    if (mark == holder_marks_.end()) continue;
+    for (const auto id : std::span(cell.objects).first(std::min(mark->second, cell.objects.size()))) {
       const core::sim::WorldObject* unit = world.find(id);
-      if (unit == nullptr || unit->state.health <= 0 || unit->state.flags.noselect) continue;
-      selection.add(id);
-      ++added;
+      if (unit != nullptr && unit->state.health > 0 && !unit->state.flags.noselect) units.push_back(id);
     }
   }
-  if (!cleared) return;
+  return units;
+}
+
+void Application::apply_holder_marks() {
+  if (session_ == nullptr || holder_marks_.empty()) return;
+  const auto units = marked_holder_units();
+  holder_marks_.clear();
+  bars_dirty_ = true;
+  if (units.empty()) return;
+  auto& selection = session_->selections().player(local_player_);
+  selection.clear();
+  for (const auto id : units) selection.add(id);
   session_->selections().note_selection_changed(local_player_, session_->scheduler().now());
   // Each goes in through the same insert as a click's (0x006d3469 calls
   // 0x005e7d80), so with its select sound.
   play_select_sounds({});
-  std::printf("holder: %zu of %zu selected in place:", added, offered);
+  std::printf("holder: %zu selected in place:", units.size());
   for (const core::ObjectId id : selection.ids()) std::printf(" %u", static_cast<unsigned>(id));
   std::printf("\n");
   std::fflush(stdout);
@@ -4255,7 +5733,7 @@ void Application::open_endgame_menu(bool won) {
   close_zoom_map();
   close_all_menus();
   core::ui::Dialog* dialog = open_menu(
-      "menuini/endgamemenu.ini", [this](const core::ui::DialogEvent& event, core::ui::Dialog&) {
+      "menuini/endgamemenu.ini", [this, won](const core::ui::DialogEvent& event, core::ui::Dialog&) {
         if (event.kind != core::ui::DialogEvent::Kind::kCommand) return;
         switch (event.id) {
           case 0x1001: open_load_menu(); break;
@@ -4279,7 +5757,9 @@ void Application::open_endgame_menu(bool won) {
             }
             break;
           case 0x1007:
-          case 0x100B: close_menu(); break;
+          case 0x100B:
+            if (won || game_.game_type == 0 || networked()) close_menu();
+            break;
           default: break;
         }
       });
@@ -4292,11 +5772,13 @@ void Application::open_endgame_menu(bool won) {
         text, core::ui::translation_context("menuini/winlosedlg.ini", widget, "Text")));
   };
   dialog->set_text("Heading", won ? word("You Win!", "WinText") : word("You lose", "LoseText"));
-  dialog->set_text("Reason", "");
+  const auto* match = core::sim::match_system_of(session_->world());
+  dialog->set_text("Reason", match == nullptr ? "" : std::string(match->end_message()));
   dialog->set_row("WinLose", won ? 0 : 2);
   dialog->set_enabled("SaveDemo", false);
   // `Quit2` (Continue) shares Quit's rectangle; Close is the way to play on.
   for (const char* name : {"RatingText", "LevelText", "Quit2"}) dialog->set_hidden(name, true);
+  if (!won && game_.game_type != 0 && !networked()) dialog->set_hidden("Close", true);
 }
 
 /// `NOTES.INI`: the active notes in `NotesList` (`0x1002`), each its icon
@@ -4307,11 +5789,11 @@ void Application::open_notes_menu() {
   dismiss_paused();
   if (session_ == nullptr) return;
   const core::sim::CampaignSystem* campaign = core::sim::campaign_system_of(session_->world());
-  if (campaign == nullptr) return;
   std::vector<core::sim::Point> pins;
+  std::vector<std::string> descriptions;
   std::vector<std::string> items;
   std::vector<std::string> icons;
-  for (const std::string& id : campaign->note_board().active_notes()) {
+  if (campaign) for (const std::string& id : campaign->note_board().active_notes()) {
     const core::sim::NoteDefinition* note = campaign->notes().find(id);
     if (note == nullptr) continue;
     const core::game::TranslationTable* table = session_->host_context().translations;
@@ -4319,21 +5801,27 @@ void Application::open_notes_menu() {
       return table == nullptr ? key : std::string(table->translate(key));
     };
     std::string item = translate(note->title.empty() ? note->id : note->title);
-    if (!note->text.empty()) {
-      item += '\n';
-      item += translate(note->text);
-    }
+    std::string body = translate(note->text);
+    for (auto at = body.find("\\n"); at != std::string::npos; at = body.find("\\n", at + 1))
+      body.replace(at, 2, 1, '\n');
+    descriptions.push_back(std::move(body));
     items.push_back(std::move(item));
     // 75 of the 82 shipped declarations carry no icon and the other seven
     // name `noteicons/triangle.bmp`, which no pack holds; the editor's own
     // table lists seven others. So the shipped notes show no icon, and the
     // list keeps the `TextOffs` column for one all the same.
     icons.push_back(note->icon);
-    pins.push_back(note->location);
+    pins.push_back(note->on_map(world_.geometry().name) ? note->location : core::sim::Point{-1, -1});
   }
+  const auto show = [pins, descriptions](core::ui::Dialog& menu) {
+    const auto i = static_cast<std::size_t>(menu.selected("NotesList"));
+    menu.set_text("NoteText", i < descriptions.size() ? descriptions[i] : "");
+    menu.set_enabled("View", i < pins.size() && pins[i].x >= 0 && pins[i].y >= 0);
+  };
   core::ui::Dialog* dialog = open_menu(
       "menuini/notes.ini",
-      [this, pins](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+      [this, pins, show](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+        if (event.kind == core::ui::DialogEvent::Kind::kSelect) show(menu);
         if (event.kind != core::ui::DialogEvent::Kind::kCommand) return;
         if (event.id == 0x1001) {
           close_menu();
@@ -4342,9 +5830,7 @@ void Application::open_notes_menu() {
           if (index < 0 || static_cast<std::size_t>(index) >= pins.size()) return;
           const core::sim::Point pin = pins[static_cast<std::size_t>(index)];
           if (pin.x < 0 || pin.y < 0) return;
-          look_x_ = pin.x;
-          look_y_ = pin.y;
-          look_pending_ = true;
+          request_player_camera_look(pin.x, pin.y);
           close_menu();
         }
       });
@@ -4353,6 +5839,7 @@ void Application::open_notes_menu() {
   dialog->set_items("NotesList", std::move(items));
   dialog->content().state("NotesList").icons = std::move(icons);
   if (!pins.empty()) dialog->select("NotesList", 0);
+  show(*dialog);
 }
 
 
@@ -4369,7 +5856,7 @@ void Application::mount_language() {
   if (language.empty()) {
     language = "English";
     std::vector<std::byte> settings;
-    if (std::ifstream file(vfs_.root() / "Settings.ini", std::ios::binary); file) {
+    if (std::ifstream file(vfs_.installation_path("Settings.ini"), std::ios::binary); file) {
       std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
       settings.resize(text.size());
       std::memcpy(settings.data(), text.data(), text.size());
@@ -4386,42 +5873,167 @@ void Application::mount_language() {
       }
     }
   }
-  if (language == "none") return;
   language_ = language;
-  auto pack = std::make_unique<platform::Pack>();
-  std::filesystem::path pack_path = vfs_.root() / "local" / (language + ".pak");
-  if (!std::filesystem::exists(pack_path)) {
-    // Case-blind on a case-sensitive filesystem: `Italian` names `italian.pak`.
-    std::error_code ignored;
-    for (const auto& entry : std::filesystem::directory_iterator(vfs_.root() / "local", ignored)) {
-      std::string name = entry.path().filename().string();
-      std::string wanted = language + ".pak";
-      for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      for (char& c : wanted) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      if (name == wanted) pack_path = entry.path();
+  const auto load_text_pack = [this](std::string_view name, std::unique_ptr<platform::Pack>& into) {
+    const auto path = vfs_.installation_path(std::string("Local/") + std::string(name) + ".pak");
+    if (path.empty()) return;
+    auto pack = std::make_unique<platform::Pack>();
+    if (pack->open(path)) into = std::move(pack);
+  };
+  load_text_pack("English", english_text_pack_);
+  load_text_pack("Spanish", spanish_text_pack_);
+  if (language == "none") return;
+  // Some installations keep localized unit speech in a companion archive.
+  // Mount it independently so a missing text pack cannot hide available voices.
+  const auto voices_path = vfs_.installation_path("Local/" + language + "_Voices.pak");
+  if (!voices_path.empty()) {
+    auto voices = std::make_unique<platform::Pack>();
+    std::string error;
+    if (voices->open(voices_path, &error)) {
+      vfs_.mount_pack("", std::move(voices), platform::Vfs::MountPriority::kOverlay);
+    } else {
+      std::fprintf(stderr, "language voices: %s\n", error.c_str());
     }
   }
-  std::string error;
-  if (!pack->open(pack_path, &error)) {
-    std::printf("language:     %s -- no pack at %s\n", language.c_str(), pack_path.string().c_str());
+  auto pack = std::make_unique<platform::Pack>();
+  const std::string pack_name = "local/" + language + ".pak";
+  const auto pack_path = vfs_.installation_path(pack_name);
+  std::string pack_error;
+  if (pack_path.empty() || !pack->open(pack_path, &pack_error)) {
+    const auto path = pack_path.empty() ? vfs_.root() / pack_name : pack_path;
+    const std::string path_prefix = path.string() + ": ";
+    const std::string reason = pack_path.empty()
+                                   ? "not found"
+                                   : pack_error.starts_with(path_prefix)
+                                         ? pack_error.substr(path_prefix.size())
+                                         : pack_error;
+    std::printf("language:     %s -- cannot mount %s: %s\n", language.c_str(),
+                path.string().c_str(), reason.c_str());
     return;
   }
-  vfs_.mount_pack("", std::move(pack));
-  const platform::ByteSpan table = vfs_.read("CurrentLang\\TRANSLATION.LOC.XML");
-  if (!table.empty()) {
-    const std::span<const std::byte> core_bytes = platform::as_core_bytes(table);
-    translation_bytes_.assign(core_bytes.begin(), core_bytes.end());
+  // Earlier language packs also ship localized versions of base menu files.
+  vfs_.mount_pack("", std::move(pack), platform::Vfs::MountPriority::kOverlay);
+  for (const char* name : {"CurrentLang\\TRANSLATION.LOC.XML", "CurrentLang\\GAME.LOC.XML"}) {
+    const auto bytes = platform::as_core_bytes(vfs_.read(name));
+    if (bytes.empty()) continue;
+    translation_bytes_.assign(bytes.begin(), bytes.end());
     if (auto parsed = core::game::TranslationTable::parse(translation_bytes_); parsed.ok()) {
       translations_ = std::make_unique<core::game::TranslationTable>(std::move(parsed.value()));
+      break;
     }
   }
   std::printf("language:     %s (%s), %zu translations\n", language.c_str(),
               pack_path.string().c_str(), translations_ != nullptr ? translations_->size() : 0u);
 }
 
+bool Application::english_text() const { return fold_name(text_language_) == "english"; }
+
+platform::ByteSpan Application::text_resource(std::string_view path) const {
+  const std::string name = platform::Vfs::normalise(path);
+  if (name == "CURRENTLANG\\HELP.XML" || name == "CURRENTLANG\\TIPS.XML" ||
+      name == "CURRENTLANG\\CREDITS.TXT") {
+    const platform::Pack* pack = english_text() ? english_text_pack_.get()
+                                                : fold_name(text_language_) == "spanish"
+                                                      ? spanish_text_pack_.get()
+                                                      : nullptr;
+    if (pack != nullptr) {
+      const platform::ByteSpan bytes = pack->read(path);
+      if (!bytes.empty()) return bytes;
+    }
+    if (english_text()) return {};
+  }
+  return vfs_.read(path);
+}
+
+void Application::apply_text_language() {
+  if (settings_.text_language.empty()) {
+    settings_.text_language = language_.empty() ? "English" : language_;
+  }
+  if (fold_name(settings_.text_language) == "english") settings_.text_language = "English";
+  else if (fold_name(settings_.text_language) == "spanish") settings_.text_language = "Spanish";
+  text_language_ = settings_.text_language;
+
+  translation_bytes_.clear();
+  translations_.reset();
+  const platform::Pack* pack = english_text() ? english_text_pack_.get()
+                                              : fold_name(text_language_) == "spanish"
+                                                    ? spanish_text_pack_.get()
+                                                    : nullptr;
+  for (const char* name : {"CurrentLang\\TRANSLATION.LOC.XML", "CurrentLang\\GAME.LOC.XML"}) {
+    platform::ByteSpan bytes = pack != nullptr ? pack->read(name) : platform::ByteSpan{};
+    if (bytes.empty() && fold_name(text_language_) == fold_name(language_)) bytes = vfs_.read(name);
+    if (bytes.empty()) continue;
+    if (auto parsed = core::game::TranslationTable::parse(platform::as_core_bytes(bytes)); parsed.ok()) {
+      translation_bytes_.resize(bytes.size());
+      std::memcpy(translation_bytes_.data(), bytes.data(), bytes.size());
+      translations_ = std::make_unique<core::game::TranslationTable>(std::move(parsed.value()));
+      break;
+    }
+  }
+  help_.reset();
+  tips_.clear();
+  tips_loaded_ = false;
+  refresh_session_translations();
+  for (std::size_t i = 0; i < ui_.dialog_count(); ++i) {
+    if (core::ui::Dialog* dialog = ui_.dialog(i); dialog != nullptr) set_menu_translator(*dialog);
+    if (core::ui::Dialog* dialog = ui_.dialog(i); dialog != nullptr &&
+        fold_name(dialog->screen().path).find("mainmenu.ini") != std::string::npos) {
+      load_tips();
+      const bool has_tips = !tips_.empty();
+      for (const char* name : {"TipsBackFrame", "TipsText", "NextTipButton", "MoreInfoButton"}) {
+        dialog->set_hidden(name, !has_tips);
+      }
+      if (has_tips) {
+        tips_last_ = std::clamp(tips_last_, 0, static_cast<int>(tips_.size()) - 1);
+        show_tip(*dialog);
+      }
+    }
+  }
+  std::printf("text language: %s (%zu translations)\n", text_language_.c_str(),
+              translations_ != nullptr ? translations_->size() : 0u);
+}
+
+void Application::refresh_session_translations() {
+  session_translations_ = translations_ != nullptr ? *translations_ : core::game::TranslationTable{};
+  if (session_ != nullptr) {
+    for (const std::vector<std::byte>& document : gamedata::read_localisation(container_, text_language_)) {
+      if (auto parsed = core::game::TranslationTable::parse(document); parsed.ok()) {
+        (void)session_translations_.merge(parsed.value());
+      }
+    }
+  }
+  if (session_ != nullptr) session_->host_context().translations = &session_translations_;
+}
+
+void Application::set_menu_translator(core::ui::Dialog& dialog) {
+  dialog.content().translate = translator();
+  dialog.content().translate_widget = {};
+  if (translations_ == nullptr) return;
+  const core::game::TranslationTable* table = translations_.get();
+  const core::ui::Screen* screen = &dialog.screen();
+  const std::string screen_path = dialog.screen().path;
+  dialog.content().translate_widget = [table, screen, screen_path](std::string_view text,
+                                                                   std::string_view widget,
+                                                                   std::string_view attribute) {
+    return table->translate_in_context(
+        text, core::ui::translation_context(screen_path, widget, attribute),
+        screen->legacy_translation_context(widget, attribute));
+  };
+}
+
+void Application::load_tips() {
+  if (tips_loaded_) return;
+  tips_loaded_ = true;
+  if (const platform::ByteSpan bytes = text_resource("CurrentLang\\TIPS.XML"); !bytes.empty()) {
+    if (auto parsed = core::game::parse_tips(platform::as_core_bytes(bytes)); parsed.ok()) {
+      tips_ = std::move(parsed.value());
+    }
+  }
+}
+
 core::game::TranslationTable Application::container_table(const gamedata::MapContainer& container) const {
   core::game::TranslationTable table;
-  for (const std::vector<std::byte>& document : gamedata::read_localisation(container, language_)) {
+  for (const std::vector<std::byte>& document : gamedata::read_localisation(container, text_language_)) {
     if (auto parsed = core::game::TranslationTable::parse(document); parsed.ok()) {
       (void)table.merge(parsed.value());
     }
@@ -4514,11 +6126,25 @@ void Application::open_main_menu() {
           case 0x1060:
             open_container_menu("menuini/conquestmenu.ini", vfs_.root() / "Conquests", "List");
             break;
-          case 0x1010: open_scenario_menu(false); break;
-          // The editor: the scenario list, and the chosen one opens placed
-          // rather than played. The original's `PreAdventureMenu.ini` front
-          // is not reproduced; the list is the same screen.
-          case 0x1008: open_scenario_menu(true); break;
+          case 0x1010: {
+            if (!vfs_.contains("menuini/selectmap.ini")) {
+              const auto maps = scan_containers(vfs_.root() / "Scenarios");
+              if (!maps.empty()) {
+                open_setup_menu(maps.front().path);
+                break;
+              }
+            }
+            open_scenario_menu(false);
+            break;
+          }
+          case 0x1008:
+            if (!vfs_.contains("menuini/selectmap.ini")) {
+              args_.edit = true;
+              (void)play_from_front("Packs/newmap.BFHP", -1);
+            } else {
+              open_scenario_menu(true);
+            }
+            break;
           case 0x1004: open_front_load_menu(); break;
           case 0x1005: open_options_menu(); break;
           case 0x1006: open_credits_menu(); break;
@@ -4559,12 +6185,7 @@ void Application::open_main_menu() {
   // The Tips frame: `CurrentLang\TIPS.XML`'s tips, one shown, as the
   // original's main menu shows them (0x006d8050). Without the document
   // the frame stays down.
-  if (!tips_loaded_) {
-    tips_loaded_ = true;
-    if (const platform::ByteSpan bytes = vfs_.read("CurrentLang\\TIPS.XML"); !bytes.empty()) {
-      if (auto parsed = core::game::parse_tips(platform::as_core_bytes(bytes)); parsed.ok()) tips_ = std::move(parsed.value());
-    }
-  }
+  load_tips();
   const bool tips = !tips_.empty();
   for (const char* name : {"TipsBackFrame", "TipsText", "NextTipButton", "MoreInfoButton"}) menu->set_hidden(name, !tips);
   if (tips) show_next_tip(*menu);
@@ -4607,7 +6228,7 @@ void Application::show_tip(core::ui::Dialog& menu) const {
 /// than stopping, and the `[IMG_...]` image cues the file's comments
 /// describe, none of which the shipped file uses, are not drawn.
 void Application::open_credits_menu() {
-  const platform::ByteSpan text_bytes = vfs_.read("CurrentLang/credits.txt");
+  const platform::ByteSpan text_bytes = text_resource("CurrentLang/credits.txt");
   if (text_bytes.empty()) {
     std::printf("credits: no CurrentLang/credits.txt in the language pack\n");
     return;
@@ -4753,6 +6374,13 @@ std::vector<Application::ProfileRow> Application::scan_profiles() const {
   scan(vfs_.root() / "Profiles", false);
   scan(profiles_directory(), true);
   return rows;
+}
+
+std::string Application::selected_profile_name() const {
+  for (const ProfileRow& row : scan_profiles()) {
+    if (fold_name(row.directory) == fold_name(profile_)) return row.profile.name;
+  }
+  return profile_;
 }
 
 /// A profile renamed: the directory it lives in moves, and nothing inside
@@ -4923,11 +6551,21 @@ void Application::open_profile_menu() {
           menu.set_hidden("RenameBack", true);
           menu.set_hidden("RenameEdit", true);
         };
-        const auto start_editing = [editing, &menu](Editing what, const std::string& text) {
+        const auto start_editing = [editing, rows, &menu](Editing what, const std::string& text) {
           *editing = what;
+          const core::ui::Rect list = menu.widget_rect("ProfileList");
+          const auto row = what == Editing::kRename ? menu.selected("ProfileList")
+              : static_cast<std::int32_t>(rows->size()) - 1;
+          const auto item = menu.item_rect("ProfileList", row);
+          const auto y = rows->empty() ? list.y :
+              item.height == 0 ? list.bottom() - 20 :
+              std::min(what == Editing::kRename ? item.y : item.bottom(), list.bottom() - 20);
+          menu.set_widget_rect("RenameBack", {list.x + 2, y, list.width - 22, 20});
+          menu.set_widget_rect("RenameEdit", {list.x + 4, y + 1, list.width - 26, 18});
           menu.set_text("RenameEdit", text);
           menu.set_hidden("RenameBack", false);
           menu.set_hidden("RenameEdit", false);
+          menu.set_enabled("SelBtn", true);
           menu.focus("RenameEdit");
         };
         if (event.kind == Kind::kSelect && event.widget == "ProfileList") {
@@ -4979,7 +6617,7 @@ void Application::open_profile_menu() {
 
         switch (event.id) {
           case 0x1001:  // New: the same edit, on a default name
-            start_editing(Editing::kNew, item_label("noname", {}));
+            start_editing(Editing::kNew, {});
             break;
           case 0x1002:  // Rename
             if (have && (*rows)[static_cast<std::size_t>(index)].writable) {
@@ -5053,6 +6691,9 @@ std::vector<Application::ContainerRow> Application::scan_containers(const std::f
           const core::game::TranslationTable table = container_table(container);
           if (!game->name.empty()) row.name = localised(table, game->name);
           row.description = localised(table, game->description);
+          const auto map = container.read("Maps/" + std::to_string(game->start_map) + "/map.xml");
+          if (auto geometry = core::MapGeometry::parse(map); geometry.ok()) row.size = geometry->size_x;
+          if (row.name == "New Map" || row.name == "Map") row.name = localised(table, row.path.stem().string());
         }
       }
     }
@@ -5080,6 +6721,10 @@ std::vector<Application::ContainerRow> Application::scan_containers(const std::f
 /// labelled:** the difficulty chosen is the game's difficulty
 /// (`GetDifficulty`), kept with the settings.
 void Application::open_great_battles_menu() {
+  if (!vfs_.contains("menuini/preadventuremenu.ini")) {
+    open_container_menu("menuini/adventuremenu.ini", vfs_.root() / "Adventures", "List");
+    return;
+  }
   std::vector<ContainerRow> battles = scan_containers(vfs_.root() / "Adventures" / "GreatBattles");
   std::vector<ContainerRow> challenges = scan_containers(vfs_.root() / "Adventures" / "GreatChallenges");
   listed_containers_.clear();
@@ -5125,7 +6770,9 @@ void Application::open_great_battles_menu() {
         const auto start = [&]() {
           const std::int32_t index = chosen(menu);
           if (index < 0 || static_cast<std::size_t>(index) >= listed_containers_.size()) return;
-          settings_.difficulty = std::clamp(menu.selected("AdvDifficultyType"), 0, 2);
+          const std::int32_t selected_difficulty = std::clamp(menu.selected("AdvDifficultyType"), 0, 5);
+          settings_.difficulty = selected_difficulty % 3;
+          settings_.reforged_ai = selected_difficulty >= 3;
           (void)save_settings();
           (void)play_from_front(gamedata::container_relative(vfs_.root(), listed_containers_[static_cast<std::size_t>(index)]), -1);
         };
@@ -5156,8 +6803,12 @@ void Application::open_great_battles_menu() {
   dialog->set_items("ListLoses", std::move(challenge_names));
   dialog->set_items("AdvDifficultyType", {item_label("Easy", "Adventure difficulty level"),
                                            item_label("Normal", "Adventure difficulty level"),
-                                           item_label("Hard", "Adventure difficulty level")});
-  dialog->select("AdvDifficultyType", std::clamp(settings_.difficulty, 0, 2));
+                                           item_label("Hard", "Adventure difficulty level"),
+                                           item_label("Easy (Reforged AI)", "Adventure difficulty level"),
+                                           item_label("Normal (Reforged AI)", "Adventure difficulty level"),
+                                           item_label("Hard (Reforged AI)", "Adventure difficulty level")});
+  dialog->select("AdvDifficultyType", std::clamp(settings_.difficulty, 0, 2) +
+                                          (settings_.reforged_ai ? 3 : 0));
   if (!listed_containers_.empty()) dialog->select("ListBattles", 0);
   show(*dialog);
 }
@@ -5223,43 +6874,31 @@ void Application::open_container_menu(std::string_view screen,
 /// `SELECTMAP.INI` over `Scenarios/`: the map's name from its `game.xml`,
 /// its description below, Select `0xA001` plays it as player 0.
 void Application::open_scenario_menu(bool to_edit) {
+  const bool has_map_picker = vfs_.contains("menuini/selectmap.ini");
+  const char* screen = has_map_picker ? "menuini/selectmap.ini" : "menuini/adventuremenu.ini";
+  const char* description_widget = has_map_picker ? "DescriptionText" : "AdvDescriptionText";
+  const int select_id = has_map_picker ? 0xA001 : 0x1005;
+  const int cancel_id = has_map_picker ? 0xA002 : 0x1006;
   listed_containers_.clear();
   std::vector<std::string> names;
   std::vector<std::string> descriptions;
-  std::error_code ignored;
-  std::vector<std::filesystem::path> files;
-  for (const auto& entry : std::filesystem::directory_iterator(vfs_.root() / "Scenarios", ignored)) {
-    if (!entry.is_regular_file(ignored)) continue;
-    std::string extension = entry.path().extension().string();
-    for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (extension == ".bfhp") files.push_back(entry.path());
-  }
-  std::sort(files.begin(), files.end());
-  for (const std::filesystem::path& file : files) {
-    std::string name = file.stem().string();
-    std::string description;
-    gamedata::MapContainer container;
-    if (container.open(file, nullptr)) {
-      if (const auto bytes = container.read("game.xml"); !bytes.empty()) {
-        if (auto game = core::GameProperties::parse(bytes); game.ok()) {
-          const core::game::TranslationTable table = container_table(container);
-          if (!game->name.empty()) name = localised(table, game->name);
-          description = localised(table, game->description);
-        }
-      }
+  for (ContainerRow& row : scan_containers(vfs_.root() / "Scenarios")) {
+    if (!has_map_picker) {
+      // Older scenario containers reuse the same placeholder title.
+      row.name = row.path.stem().string();
     }
-    listed_containers_.push_back(file);
-    names.push_back(std::move(name));
-    descriptions.push_back(std::move(description));
+    listed_containers_.push_back(std::move(row.path));
+    names.push_back(std::move(row.name));
+    descriptions.push_back(std::move(row.description));
   }
   close_to_background();
-  const auto show = [descriptions](core::ui::Dialog& menu) {
+  const auto show = [descriptions, description_widget](core::ui::Dialog& menu) {
     const std::int32_t index = menu.selected("List");
     const std::size_t at = static_cast<std::size_t>(std::max(0, index));
-    menu.set_text("DescriptionText", index >= 0 && at < descriptions.size() ? descriptions[at] : "");
+    menu.set_text(description_widget, index >= 0 && at < descriptions.size() ? descriptions[at] : "");
   };
   core::ui::Dialog* dialog = open_menu(
-      "menuini/selectmap.ini", [this, show, to_edit](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+      screen, [this, show, to_edit, select_id, cancel_id](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
         using Kind = core::ui::DialogEvent::Kind;
         const auto start = [&]() {
           const std::int32_t index = menu.selected("List");
@@ -5279,8 +6918,8 @@ void Application::open_scenario_menu(bool to_edit) {
         if (event.kind == Kind::kSelect && event.widget == "List") show(menu);
         if (event.kind == Kind::kActivate && event.widget == "List") start();
         if (event.kind != Kind::kCommand) return;
-        if (event.id == 0xA001) start();
-        if (event.id == 0xA002) {
+        if (event.id == select_id) start();
+        if (event.id == cancel_id) {
 #if IMPERIVM_HAVE_NET
           if (scenario_for_host_) {
             open_mp_menu();
@@ -5293,6 +6932,12 @@ void Application::open_scenario_menu(bool to_edit) {
   if (dialog == nullptr) {
     open_main_menu();
     return;
+  }
+  if (!has_map_picker) {
+    dialog->set_text("AdvBackFrame", item_label("Scenarios", ""));
+    dialog->set_text("DescriptionBack", item_label("Scenario Description", ""));
+    dialog->set_hidden("AdvDifficultyType", true);
+    dialog->set_hidden("AdvDifficultyTypeText", true);
   }
   dialog->set_items("List", std::move(names));
   if (!listed_containers_.empty()) dialog->select("List", 0);
@@ -5313,6 +6958,7 @@ void Application::open_scenario_menu(bool to_edit) {
 /// `0x9007`.
 void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMode mode) {
   setup_mode_ = mode;
+  setup_scenario_ = scenario;
   setup_players_.clear();
   gamedata::MapContainer container;
   std::string error;
@@ -5324,7 +6970,21 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
   if (const auto bytes = container.read("game.xml"); !bytes.empty()) {
     if (auto parsed = core::GameProperties::parse(bytes); parsed.ok()) game = parsed.value();
   }
-  for (std::size_t i = 0; i < core::kPlayerSlots && setup_players_.size() < 8; ++i) {
+  const auto translations = container_table(container);
+  setup_map_name_ = localised(translations, game.name);
+  if (setup_map_name_.empty() || game.name == "New Map" || game.name == "Map") {
+    setup_map_name_ = localised(translations, scenario.stem().string());
+  }
+  setup_map_description_ = localised(translations, game.description);
+  setup_map_season_ = game.season;
+  const auto map = container.read("Maps/" + std::to_string(game.start_map) + "/map.xml");
+  const auto geometry = core::MapGeometry::parse(map);
+  setup_map_size_ = geometry.ok() ? geometry->size_x : 0;
+  const auto game_xml = container.read("game.xml");
+  setup_map_victory_ = core::xml_get_attribute(
+      std::string_view(reinterpret_cast<const char*>(game_xml.data()), game_xml.size()),
+      "game/properties", "victory_condition");
+  for (std::size_t i = 0; i < 8; ++i) {
     const auto document = container.read("player" + std::to_string(i) + ".xml");
     if (document.empty()) continue;
     auto slot = core::PlayerSlot::parse(document);
@@ -5336,6 +6996,15 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
     row.name = slot->name.empty() ? "Player " + std::to_string(i + 1) : slot->name;
     row.type = static_cast<std::int32_t>(i) == game.start_player ? 0 : 1;
     row.race = core::sim::race_from_name(slot->race);
+    row.fixed_race = row.race >= 0 && row.race < core::sim::kRaceCount;
+    int difficulty = 2;
+    const auto xml = std::string_view(reinterpret_cast<const char*>(document.data()), document.size());
+    (void)core::parse_int(core::xml_get_attribute(xml, "playerdata", "difficulty"), difficulty);
+    const auto profile = core::xml_get_attribute(xml, "playerdata", "AI");
+    row.neural_ai = core::sim::is_neural_ai_profile(profile);
+    row.reforged_ai = core::sim::is_reforged_ai_profile(profile) && !row.neural_ai;
+    if (row.reforged_ai) row.difficulty = std::clamp(difficulty, 0, 2);
+    else if (difficulty > 0) row.difficulty = std::clamp(difficulty - 1, 0, 2);
     row.colour = slot->color;
     setup_players_.push_back(std::move(row));
   }
@@ -5350,7 +7019,14 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
   if (mode == SetupMode::host) {
     for (SetupPlayer& row : setup_players_) {
       if (row.type != 0) row.type = 3;
-      if (row.type == 0 && !profile_.empty()) row.name = profile_;
+      if (row.type == 0) row.name = selected_profile_name();
+    }
+  } else if (mode == SetupMode::local) {
+    for (SetupPlayer& row : setup_players_) {
+      if (row.type == 0) {
+        row.name = selected_profile_name();
+        break;
+      }
     }
   }
   close_to_background();
@@ -5372,10 +7048,25 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
           for (std::size_t i = 0; i < setup_players_.size(); ++i) {
             const std::string suffix = "_P" + std::to_string(i + 1);
             if (locked(i)) continue;
-            if (event.widget == "PlayerAIRace" + suffix) {
+            if (event.widget == "PlayerAIRace" + suffix && !setup_players_[i].fixed_race) {
               setup_players_[i].race = event.index <= 0 ? core::sim::kNoRace : event.index - 1;
-            } else if (event.widget == "PlayerName" + suffix && setup_players_[i].type != 0) {
-              setup_players_[i].difficulty = std::clamp(event.index, 0, 2);
+            } else if (event.widget == "Bonus" + suffix) {
+              setup_players_[i].bonus = std::max(0, event.index);
+            } else if (event.widget == "TeamCombo" + suffix) {
+              setup_players_[i].team = std::max(0, event.index);
+            } else if (event.widget == "PlayerName" + suffix && event.index >= 0) {
+              auto& seat = setup_players_[i];
+              if (seat.type == 0 || seat.type == 4) continue;
+              if (event.index == 0) {
+                seat.type = setup_mode_ == SetupMode::host ? 3 : 2;
+              } else {
+                const int strength = event.index - 1;
+                seat.type = 1;
+                seat.neural_ai = strength == core::sim::kNeuralLobbyDifficulty;
+                seat.reforged_ai = strength >= 3 && !seat.neural_ai;
+                seat.difficulty = strength % 3;
+              }
+              refresh_setup_menu(menu);
             }
           }
 #if IMPERIVM_HAVE_NET
@@ -5385,6 +7076,8 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
               if (row.type != 0) continue;
               core::sim::Choice choice = net_front_.join->choice();
               choice.race = row.race;
+              choice.team = static_cast<std::uint8_t>(row.team);
+              choice.bonus = static_cast<std::uint8_t>(std::min(row.bonus, 3));
               net_front_.join->set_choice(choice);
             }
           }
@@ -5392,6 +7085,10 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
           return;
         }
         if (event.kind != Kind::kCommand) return;
+        if (event.id == 0x9005 && event.widget == "Settings") {
+          open_setup_rules(&menu);
+          return;
+        }
 #if IMPERIVM_HAVE_NET
         if (setup_mode_ != SetupMode::local) {
           if (event.id == 0x9007) {
@@ -5411,14 +7108,26 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
             }
             return;
           }
-          if (event.id == 0x9008 && net_front_.join != nullptr) {  // I'm ready
+          if ((event.id == 0x9008 || event.id == 0x9001) && net_front_.join != nullptr) {
             core::sim::Choice choice = net_front_.join->choice();
+            for (const SetupPlayer& player : setup_players_) {
+              if (player.type != 0) continue;
+              choice.race = player.race;
+              choice.colour = setup_colour(player.colour);
+            }
             choice.ready = !choice.ready;
             net_front_.join->set_choice(choice);
             return;
           }
           if (event.id == 0x9006 && net_front_.host != nullptr) {
-            if (!net_front_.startable) return;
+            if (!net_front_.startable) {
+              const bool joined = std::any_of(setup_players_.begin(), setup_players_.end(),
+                                               [](const SetupPlayer& player) { return player.type == 4; });
+              open_multi_box(joined ? "Wait for every joining player to mark themselves ready."
+                                    : "At least one other player must join before you can start.",
+                             [this] { close_menu(); });
+              return;
+            }
             // The rules the settings screen holds, as they stand.
             push_host_rows();
             imperivm::net::Lobby lobby = net_front_.host->finish(imperivm::net::now_ms() | 1u);
@@ -5431,7 +7140,8 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
         }
 #endif
         if (event.id == 0x9007) {
-          open_scenario_menu();
+          if (setup_mode_ == SetupMode::local && !vfs_.contains("menuini/selectmap.ini")) open_main_menu();
+          else open_scenario_menu();
           return;
         }
         if (event.id == 0x9006) {
@@ -5445,6 +7155,13 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
         const int kind = event.id & 0xFFF;
         if (row < 0 || static_cast<std::size_t>(row) >= setup_players_.size()) return;
         SetupPlayer& player = setup_players_[static_cast<std::size_t>(row)];
+        if (kind == 0 && event.widget.starts_with("Color_P") && !locked(row) &&
+            player.type != 2 && player.type != 3) {
+          const auto& palette = kPlayerColours;
+          const auto found = std::find(palette.begin(), palette.end(), setup_colour(player.colour));
+          const std::size_t next = found == palette.end() ? 0 : (found - palette.begin() + 1) % palette.size();
+          player.colour = core::expand_x1r5g5b5(palette[next]);
+        }
         if (setup_mode_ == SetupMode::join) {
           // A joiner edits its own row's team and bonus, and nothing else.
           if (player.type != 0) return;
@@ -5454,6 +7171,7 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
           if (net_front_.join != nullptr) {
             core::sim::Choice choice = net_front_.join->choice();
             choice.race = player.race;
+            choice.colour = setup_colour(player.colour);
             choice.team = static_cast<std::uint8_t>(player.team);
             choice.bonus = static_cast<std::uint8_t>(player.bonus);
             net_front_.join->set_choice(choice);
@@ -5463,11 +7181,9 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
           return;
         }
         if (setup_mode_ == SetupMode::host && kind == 0x012) {
-          // The host's own row stays its; another row cycles computer, closed,
-          // open; a joiner's row reopens, which the lobby tells the joiner.
-          if (player.type == 1) player.type = 2;
-          else if (player.type == 2) player.type = 3;
-          else if (player.type == 3 || player.type == 4) player.type = player.type == 3 ? 1 : 3;
+          // Vacant seats are open unless the host marks the square with an X.
+          if (player.type == 3 || player.type == 1) player.type = 2;
+          else if (player.type == 2 || player.type == 4) player.type = 3;
 #if IMPERIVM_HAVE_NET
           push_host_rows();
 #endif
@@ -5478,6 +7194,7 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
           // Human -> computer -> closed -> human; one human at a time.
           player.type = (player.type + 1) % 3;
           if (player.type == 0) {
+            player.name = selected_profile_name();
             for (std::size_t i = 0; i < setup_players_.size(); ++i) {
               if (static_cast<int>(i) != row && setup_players_[i].type == 0) setup_players_[i].type = 1;
             }
@@ -5503,129 +7220,72 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
   // The multiplayer widgets: the host's address and its clip in a host's
   // lobby, "I'm ready" in a joiner's, and every row's ready mark in both.
   const bool networked_setup = mode != SetupMode::local;
-  for (const char* name : {"IamReadyText", "IamReady"}) dialog->set_hidden(name, true);
+  for (const char* name : {"IamReadyText", "IamReady"}) {
+    dialog->set_hidden(name, mode != SetupMode::join || dialog->screen().find("ImReadyBig") != nullptr);
+  }
   for (const char* name : {"HostIPText", "HostIPName", "Clip"}) {
     dialog->set_hidden(name, mode != SetupMode::host);
   }
   dialog->set_hidden("ImReadyBig", mode != SetupMode::join);
   dialog->set_hidden("Start", mode == SetupMode::join);
+  const bool separate_settings = dialog->screen().find("Settings") != nullptr;
+  (void)ensure_installation();
+  std::vector<std::string> bonuses{item_label("None", "")};
+  if (install_ != nullptr) {
+    for (const std::string& script : install_->bonus_scripts()) {
+      const auto separator = script.find(' ');
+      if (separator == std::string::npos) continue;
+      const int number = std::atoi(script.c_str());
+      if (number <= 0 || number > 99) continue;
+      if (bonuses.size() <= static_cast<std::size_t>(number)) bonuses.resize(number + 1);
+      std::string name = std::filesystem::path(script.substr(separator + 1)).stem().string();
+      for (std::size_t i = 1; i < name.size(); ++i)
+        name[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(name[i])));
+      bonuses[number] = item_label(name, "");
+    }
+  }
   for (std::size_t i = 0; i < 8; ++i) {
     const std::string suffix = "_P" + std::to_string(i + 1);
     const bool used = i < setup_players_.size();
-    for (const char* prefix : {"Color", "PlayerType", "PlayerName", "PlayerAIRace", "Bonus", "Team", "PlayerReady"}) {
+    for (const char* prefix : {"Color", "PlayerType", "PlayerName", "PlayerAIRace", "Bonus", "Team", "TeamCombo", "PlayerReady"}) {
       dialog->set_hidden(std::string(prefix) + suffix,
                          !used || (std::string_view(prefix) == "PlayerReady" && !networked_setup));
     }
     if (!used) continue;
     std::vector<std::string> nations{item_label("random", "race")};
-    for (std::int32_t race = 0; race < 8; ++race) nations.push_back(item_label(race_display_name(race), "race"));
+    for (std::int32_t race = 0; race < (separate_settings ? 4 : 8); ++race) {
+      nations.push_back(item_label(separate_settings && race == 1 ? "Roman" : race_display_name(race), "race"));
+    }
     dialog->set_items("PlayerAIRace" + suffix, std::move(nations));
+    if (dialog->screen().find("TeamCombo" + suffix) != nullptr) {
+      dialog->set_items("TeamCombo" + suffix, {item_label("No", ""), "1", "2", "3", "4"});
+      dialog->set_items("Bonus" + suffix, bonuses);
+    }
   }
   refresh_setup_menu(*dialog);
-  // The settings beside it, at the players' screen's `SettingsPos = 27, 27`,
-  // a right-top offset. Shown with the one map type and game type this
-  // engine plays; none of it is wired to a rule yet.
-  const std::int32_t offset_x = 27;
-  const std::int32_t offset_y = 27;
-  (void)ensure_installation();
-  core::ui::Dialog* settings = open_menu(
-      "menuini/settings.ini", [this](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
-        using Kind = core::ui::DialogEvent::Kind;
-        // The collector 0x006f4d40 reads every widget on Start; reading them
-        // as they change comes to the same record.
-        if (event.kind == Kind::kChange) {
-          const std::span<const std::string> scripts =
-              install_ != nullptr ? install_->game_scripts() : std::span<const std::string>{};
-          if (event.widget == "GameTypeCombo") {
-            rules_.victory = event.index <= 0 || static_cast<std::size_t>(event.index) > scripts.size()
-                                 ? std::string()
-                                 : scripts[static_cast<std::size_t>(event.index) - 1];
-            const std::vector<LimitRow> rows = limit_rows(rules_.victory);
-            rules_.threshold = rows.empty() ? std::string() : rows.front().number;
-            refresh_setup_rules(menu);
-          } else if (event.widget == "LimitCombo") {
-            const std::vector<LimitRow> rows = limit_rows(rules_.victory);
-            if (event.index >= 0 && static_cast<std::size_t>(event.index) < rows.size()) {
-              rules_.threshold = rows[static_cast<std::size_t>(event.index)].number;
-            }
-          } else if (event.widget == "WorldPopCombo") {
-            const std::array<int, 3> levels = population_levels();
-            rules_.world_population = levels[static_cast<std::size_t>(std::clamp(event.index, 0, 2))];
-          } else if (event.widget == "StartingGoldCombo") {
-            static constexpr int kGold[] = {2500, 5000, 10000, -1};
-            rules_.starting_gold = kGold[std::clamp(event.index, 0, 3)];
-          }
-          return;
-        }
-        if (event.kind != Kind::kCommand) return;
-        const auto checked = [&](const char* name) {
-          const core::ui::WidgetState* state = menu.content().state_of(name);
-          return state != nullptr && state->row == 1;
-        };
-        switch (event.id) {
-          case 0x1007: rules_.no_fog = checked("NoFogCB"); break;
-          case 0x1008: rules_.no_exploration = checked("NoExplorationCB"); break;
-          case 0x1009: rules_.shared_support = checked("SharedSupportCB"); break;
-          case 0x100a: rules_.shared_control = checked("SharedControlCB"); break;
-          case 0x10a7: rules_.no_bonuses = checked("NoBonuses"); break;
-          default: break;
-        }
-      });
-  if (settings != nullptr) {
-    const core::ui::Rect design = settings->screen().design;
-    ui_.place_dialog(settings, 1024 - offset_x - design.width, offset_y);
-    settings->set_items("MapTypeCombo", {item_label("Custom map", "gametype")});
-    settings->select("MapTypeCombo", 0);
-    settings->set_text("RM.MapSize", "");
-    for (const char* name : {"RM.LabelMapSize", "RM.MapSize"}) settings->set_hidden(name, true);
-    // The game types: `Map Default` -- the original's unselected state,
-    // which hides the combo when restored from the profile (0x6f58a2) --
-    // then `data/GameScripts/` by file, the text after the leading number.
-    std::vector<std::string> types{item_label("Map Default", "")};
-    const std::span<const std::string> scripts =
-        install_ != nullptr ? install_->game_scripts() : std::span<const std::string>{};
-    for (const std::string& script : scripts) {
-      std::string_view text = script;
-      while (!text.empty() && ((text.front() >= '0' && text.front() <= '9') || text.front() == ' ')) text.remove_prefix(1);
-      types.push_back(item_label(text, ""));
-    }
-    settings->set_items("GameTypeCombo", std::move(types));
-    settings->set_items("WorldPopCombo", {item_label("Low", "population"), item_label("Normal", "population"),
-                                          item_label("High", "population")});
-    settings->set_items("StartingGoldCombo", {"2500", "5000", "10000", item_label("Default", "gold")});
-    refresh_setup_rules(*settings);
+  // The older setup has a Settings button and a full-screen rules sheet.
+  [[maybe_unused]] core::ui::Dialog* settings = separate_settings ? nullptr : open_setup_rules();
 #if IMPERIVM_HAVE_NET
-    // `MPCHAT.INI` below the players, where its own rectangle puts it: the
-    // lobby's chat. Enter in its edit says the line (see `menus_take`).
-    if (mode != SetupMode::local) {
-      lobby_chat_shown_ = 0;
-      core::ui::Dialog* chat = open_menu(
-          "menuini/mpchat.ini", [this](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
-            if (event.kind != core::ui::DialogEvent::Kind::kCommand || event.id != 0x9003) return;
-            const std::string text = menu.text("ChatEdit");
-            if (text.empty()) return;
-            if (net_front_.host != nullptr) net_front_.host->say(text);
-            if (net_front_.join != nullptr) net_front_.join->say(text);
-            menu.set_text("ChatEdit", "");
-          });
-      if (chat != nullptr) {
-        // `RectWH = 0, 424, ...`: the bottom-left, under the players.
-        const core::ui::Rect design = chat->screen().design;
-        ui_.place_dialog(chat, design.x, design.y);
-        chat->focus("ChatEdit");
-      }
-    }
-#endif
-    // A joiner reads the host's rules; it does not set them.
-    if (mode == SetupMode::join) {
-      for (const char* name : {"GameTypeCombo", "LimitCombo", "WorldPopCombo", "StartingGoldCombo",
-                               "MapTypeCombo", "NoFogCB", "NoExplorationCB", "SharedSupportCB",
-                               "SharedControlCB", "NoBonuses"}) {
-        settings->set_enabled(name, false);
-      }
+  // `MPCHAT.INI` below the players, where its own rectangle puts it: the
+  // lobby's chat. Enter in its edit says the line (see `menus_take`).
+  if (mode != SetupMode::local && (settings != nullptr || separate_settings)) {
+    lobby_chat_shown_ = 0;
+    core::ui::Dialog* chat = open_menu(
+        "menuini/mpchat.ini", [this](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+          if (event.kind != core::ui::DialogEvent::Kind::kCommand || event.id != 0x9003) return;
+          const std::string text = menu.text("ChatEdit");
+          if (text.empty()) return;
+          if (net_front_.host != nullptr) net_front_.host->say(text);
+          if (net_front_.join != nullptr) net_front_.join->say(text);
+          menu.set_text("ChatEdit", "");
+        });
+    if (chat != nullptr) {
+      // `RectWH = 0, 424, ...`: the bottom-left, under the players.
+      const core::ui::Rect design = chat->screen().design;
+      ui_.place_dialog(chat, design.x, design.y);
+      chat->focus("ChatEdit");
     }
   }
-#if IMPERIVM_HAVE_NET
   if (mode == SetupMode::host) {
     // The lobby opens with the screen: the default port if it is free, any
     // port if not, and the address the other players type.
@@ -5648,10 +7308,11 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
     base.map_hash = imperivm::app::hash_file(scenario);
     base.map_index = core::sim::kFirstMap;
     base.difficulty = static_cast<std::uint32_t>(std::clamp(settings_.difficulty, 0, 2));
+    const std::string player_name = selected_profile_name();
     net_front_.host = std::make_unique<imperivm::net::HostLobby>(
         *net_front_.socket, base, std::vector<core::PlayerId>{},
         imperivm::app::hash_file(vfs_.root() / "Packs" / "data.pak"),
-        profile_.empty() ? std::string("host") : profile_);
+        player_name.empty() ? std::string("host") : player_name);
     net_front_.address = imperivm::net::Endpoint{imperivm::net::local_address(),
                                                  net_front_.socket->port()}.str();
     // `HostIPName` is sized for an address alone -- its default text is
@@ -5666,6 +7327,168 @@ void Application::open_setup_menu(const std::filesystem::path& scenario, SetupMo
     std::fflush(stdout);
   }
 #endif
+}
+
+core::ui::Dialog* Application::open_setup_rules(core::ui::Dialog* players) {
+  const bool legacy_picker = players != nullptr && setup_mode_ == SetupMode::local &&
+                             !vfs_.contains("menuini/selectmap.ini");
+  std::vector<ContainerRow> maps;
+  if (legacy_picker) maps = scan_containers(vfs_.root() / "Scenarios");
+  const auto matches_size = [](const ContainerRow& map, int filter) {
+    return filter <= 0 || map.size == (8192 << (filter - 1));
+  };
+  const auto selected_map = [matches_size](const core::ui::Dialog& menu,
+                                           const std::vector<ContainerRow>& rows) -> const ContainerRow* {
+    int selected = menu.selected("CG.List");
+    if (selected < 0) return nullptr;
+    const int filter = menu.selected("CG.Filter");
+    for (const auto& row : rows) {
+      if (matches_size(row, filter) && selected-- == 0) return &row;
+    }
+    return nullptr;
+  };
+  const auto fill_maps = [this, matches_size, selected_map](core::ui::Dialog& menu,
+                                                            const std::vector<ContainerRow>& rows) {
+    const int filter = menu.selected("CG.Filter");
+    std::vector<std::string> names;
+    int selected = 0;
+    for (const auto& row : rows) {
+      if (!matches_size(row, filter)) continue;
+      if (row.path == setup_scenario_) selected = static_cast<int>(names.size());
+      names.push_back(row.name);
+    }
+    menu.set_items("CG.List", std::move(names));
+    menu.select("CG.List", selected);
+    const auto* map = selected_map(menu, rows);
+    menu.set_text("CG.Description", map != nullptr ? map->description : "");
+  };
+  core::ui::Dialog* settings = open_menu(
+      "menuini/settings.ini", [this, players, previous = rules_, maps, selected_map, fill_maps](const core::ui::DialogEvent& event,
+                                                               core::ui::Dialog& menu) {
+        using Kind = core::ui::DialogEvent::Kind;
+        // The collector 0x006f4d40 reads every widget on Start; reading them
+        // as they change comes to the same record.
+        if (event.kind == Kind::kSelect && event.widget == "CG.List") {
+          if (const auto* map = selected_map(menu, maps)) menu.set_text("CG.Description", map->description);
+          return;
+        }
+        if (event.kind == Kind::kChange) {
+          const std::span<const std::string> scripts =
+              install_ != nullptr ? install_->game_scripts() : std::span<const std::string>{};
+          if (event.widget == "CG.Filter") {
+            fill_maps(menu, maps);
+          } else if (event.widget == "GameTypeCombo") {
+            rules_.victory = event.index <= 0 || static_cast<std::size_t>(event.index) > scripts.size()
+                                 ? std::string()
+                                 : scripts[static_cast<std::size_t>(event.index) - 1];
+            const std::vector<LimitRow> rows = limit_rows(rules_.victory);
+            rules_.threshold = rows.empty() ? std::string() : rows.front().number;
+            refresh_setup_rules(menu);
+          } else if (event.widget == "LimitCombo") {
+            const std::vector<LimitRow> rows = limit_rows(rules_.victory);
+            if (event.index >= 0 && static_cast<std::size_t>(event.index) < rows.size()) {
+              rules_.threshold = rows[static_cast<std::size_t>(event.index)].number;
+            }
+          } else if (event.widget == "WorldPopCombo") {
+            const std::array<int, 3> levels = population_levels();
+            rules_.world_population = levels[static_cast<std::size_t>(std::clamp(event.index, 0, 2))];
+          } else if (event.widget == "StartingGoldCombo") {
+            static constexpr int kGold[] = {2500, 5000, 10000, -1};
+            rules_.starting_gold = kGold[std::clamp(event.index, 0, 3)];
+          }
+          return;
+        }
+        if (event.kind != Kind::kCommand) return;
+        if (players != nullptr && (event.id == 0x1100 || event.id == 0x1101)) {
+          if (event.id == 0x1101) rules_ = previous;
+          const auto* map = selected_map(menu, maps);
+          if (event.id == 0x1100 && map != nullptr && map->path != setup_scenario_) {
+            const auto chosen = map->path;
+            open_setup_menu(chosen, setup_mode_);
+            return;
+          }
+          players->show(true);
+          refresh_setup_menu(*players);
+          close_menu();
+          return;
+        }
+        const auto checked = [&](const char* name) {
+          const core::ui::WidgetState* state = menu.content().state_of(name);
+          return state != nullptr && state->row == 1;
+        };
+        switch (event.id) {
+          case 0x1007: rules_.no_fog = checked("NoFogCB"); break;
+          case 0x1008: rules_.no_exploration = checked("NoExplorationCB"); break;
+          case 0x1009: rules_.shared_support = checked("SharedSupportCB"); break;
+          case 0x100a: rules_.shared_control = checked("SharedControlCB"); break;
+          case 0x10a7: rules_.no_bonuses = checked("NoBonuses"); break;
+          default: break;
+        }
+      });
+  if (settings == nullptr) return nullptr;
+  if (players != nullptr) {
+    // The earlier full-screen rules sheet replaces the player list until it closes.
+    players->show(false);
+  } else {
+    const core::ui::Rect design = settings->screen().design;
+    ui_.place_dialog(settings, 1024 - 27 - design.width, 27);
+  }
+  settings->set_items("MapTypeCombo", {item_label("Custom map", "gametype")});
+  settings->select("MapTypeCombo", 0);
+  if (settings->screen().find("RM.Back2Caption") != nullptr) {
+    // The legacy file layers the random, saved and custom-map panels over
+    // one another. The current setup opened here already has a chosen map.
+    for (const auto& widget : settings->screen().widgets) {
+      if (widget.name.starts_with("RM.") || widget.name.starts_with("SG.") ||
+          (!legacy_picker && widget.name.starts_with("CG.")) ||
+          (!legacy_picker && widget.name == "Back2") || widget.name == "BackFrame2") {
+        settings->set_hidden(widget.name, true);
+      }
+    }
+    for (const char* name : {"GameSpeedCombo", "LabelGameSpeedCombo", "SeasonCombo", "LabelSeasonCombo"}) {
+      settings->set_hidden(name, true);
+    }
+  }
+  if (legacy_picker) {
+    for (const auto& widget : settings->screen().widgets) {
+      if (widget.name.starts_with("CG.")) settings->set_hidden(widget.name, false);
+    }
+    settings->set_hidden("CG.LabelList", true);
+    settings->set_hidden("CG.PlayersJoinedLabel", true);
+    settings->set_hidden("CG.PlayersJoined", true);
+    settings->set_text("CG.Players", std::to_string(setup_players_.size()));
+    settings->set_items("CG.Filter", {item_label("All", ""), item_label("Small", ""),
+                                     item_label("Medium", ""), item_label("Large", "")});
+    settings->select("CG.Filter", 0);
+    fill_maps(*settings, maps);
+  }
+  settings->set_text("RM.MapSize", "");
+  for (const char* name : {"RM.LabelMapSize", "RM.MapSize"}) settings->set_hidden(name, true);
+  // The game types: `Map Default` -- the original's unselected state,
+  // which hides the combo when restored from the profile (0x6f58a2) --
+  // then `data/GameScripts/` by file, the text after the leading number.
+  std::vector<std::string> types{item_label("Map Default", "")};
+  const std::span<const std::string> scripts =
+      install_ != nullptr ? install_->game_scripts() : std::span<const std::string>{};
+  for (const std::string& script : scripts) {
+    std::string_view text = script;
+    while (!text.empty() && ((text.front() >= '0' && text.front() <= '9') || text.front() == ' ')) text.remove_prefix(1);
+    types.push_back(item_label(text, ""));
+  }
+  settings->set_items("GameTypeCombo", std::move(types));
+  settings->set_items("WorldPopCombo", {item_label("Low", "population"), item_label("Normal", "population"),
+                                        item_label("High", "population")});
+  settings->set_items("StartingGoldCombo", {"2500", "5000", "10000", item_label("Default", "gold")});
+  refresh_setup_rules(*settings);
+  // A joiner reads the host's rules; it does not set them.
+  if (setup_mode_ == SetupMode::join) {
+    for (const char* name : {"GameTypeCombo", "LimitCombo", "WorldPopCombo", "StartingGoldCombo",
+                             "MapTypeCombo", "NoFogCB", "NoExplorationCB", "SharedSupportCB",
+                             "SharedControlCB", "NoBonuses"}) {
+      settings->set_enabled(name, false);
+    }
+  }
+  return settings;
 }
 
 std::vector<Application::LimitRow> Application::limit_rows(std::string_view victory) const {
@@ -5726,6 +7549,7 @@ void Application::refresh_setup_rules(core::ui::Dialog& settings) {
     if (rows[i].number == rules_.threshold) limit = static_cast<std::int32_t>(i);
   }
   settings.set_items("LimitCombo", std::move(labels));
+  settings.set_enabled("LimitCombo", !rows.empty() && setup_mode_ != SetupMode::join);
   if (!rows.empty()) {
     settings.select("LimitCombo", limit);
     rules_.threshold = rows[static_cast<std::size_t>(limit)].number;
@@ -5757,6 +7581,34 @@ void Application::refresh_setup_rules(core::ui::Dialog& settings) {
 }
 
 void Application::refresh_setup_menu(core::ui::Dialog& menu) {
+  if (menu.screen().find("GameDesc") != nullptr) {
+    const auto yes_no = [this](bool value) { return item_label(value ? "Yes" : "No", ""); };
+    const auto line = [this](std::string_view label, std::string_view value) {
+      return item_label(label, "") + " " + std::string(value) + "\n";
+    };
+    const auto levels = population_levels();
+    const auto population = rules_.world_population <= levels[0] ? "Low"
+                          : rules_.world_population <= levels[1] ? "Normal" : "High";
+    std::string victory = rules_.victory.empty() ? setup_map_victory_ : rules_.victory;
+    const auto first = victory.find_first_not_of("0123456789 ");
+    if (first != std::string::npos) victory.erase(0, first);
+    std::string summary = line("Map:", setup_map_name_);
+    if (setup_map_size_ > 0) {
+      summary += line("Map size:", item_label(setup_map_size_ <= 8192 ? "Small" :
+                            setup_map_size_ <= 16384 ? "Medium" : "Large", ""));
+    }
+    summary += line("Victory:", item_label(victory.empty() ? "Map Default" : victory, ""));
+    summary += "\n" + line("World population:", item_label(population, "population"));
+    summary += line("Starting gold:", rules_.starting_gold < 0 ? item_label("Default", "gold")
+                                                             : std::to_string(rules_.starting_gold));
+    summary += line("Season:", item_label(setup_map_season_, ""));
+    summary += line("Fog of war:", yes_no(!rules_.no_fog));
+    summary += line("Exploration:", yes_no(!rules_.no_exploration));
+    summary += line("Shared control:", yes_no(rules_.shared_control));
+    summary += line("Shared support:", yes_no(rules_.shared_support));
+    if (!setup_map_description_.empty()) summary += "\n" + setup_map_description_;
+    if (menu.text("GameDesc") != summary) menu.set_text("GameDesc", std::move(summary));
+  }
   for (std::size_t i = 0; i < setup_players_.size(); ++i) {
     const SetupPlayer& player = setup_players_[i];
     const std::string suffix = "_P" + std::to_string(i + 1);
@@ -5767,37 +7619,57 @@ void Application::refresh_setup_menu(core::ui::Dialog& menu) {
     // cross -- this machine's player, another peer, an open seat, the AI, a
     // closed slot.
     static constexpr std::int32_t kTypeRow[] = {0, 3, 4, 2, 1};
-    menu.set_row("PlayerType" + suffix, kTypeRow[std::clamp(player.type, 0, 4)]);
+    const bool empty = player.type == 2 || player.type == 3;
+    const bool blocked = player.type == 2 && setup_mode_ != SetupMode::local;
+    menu.set_row("PlayerType" + suffix, empty && !blocked ? 2 : kTypeRow[std::clamp(player.type, 0, 4)]);
     menu.set_row("PlayerReady" + suffix, player.ready || player.type == 0 ? 1 : 0);
     menu.set_enabled("PlayerReady" + suffix, false);
-    if (player.type == 0 || player.type == 3 || player.type == 4) {
+    const bool human = player.type == 0 || player.type == 4;
+    if (human) {
       menu.set_items("PlayerName" + suffix, {});
-      menu.set_text("PlayerName" + suffix, player.type == 3 ? std::string() : player.name);
+      menu.set_text("PlayerName" + suffix, player.name);
     } else {
-      core::ui::WidgetState& name = menu.content().state("PlayerName" + suffix);
-      name.has_text = false;
-      menu.set_items("PlayerName" + suffix,
-                     {item_label("easy", "ai"), item_label("medium", "ai"), item_label("hard", "ai")});
-      menu.select("PlayerName" + suffix, player.difficulty);
+      std::vector<std::string> choices{
+          item_label("Empty", ""), item_label("easy", "ai"), item_label("medium", "ai"),
+          item_label("hard", "ai"), item_label("easy (Reforged)", "ai"),
+          item_label("medium (Reforged)", "ai"), item_label("hard (Reforged)", "ai"),
+          item_label("Neural network", "ai")};
+      const int strength = player.neural_ai ? core::sim::kNeuralLobbyDifficulty :
+                           player.difficulty + (player.reforged_ai ? 3 : 0);
+      const int selected = empty ? 0 : strength + 1;
+      menu.set_items("PlayerName" + suffix, std::move(choices));
+      menu.select("PlayerName" + suffix, selected);
     }
+    for (const char* field : {"Color", "PlayerAIRace", "Bonus", "TeamCombo", "Team"})
+      menu.set_hidden(field + suffix, empty);
     menu.select("PlayerAIRace" + suffix, player.race < 0 ? 0 : player.race + 1);
-    menu.set_row("Team" + suffix, player.team);
-    menu.set_row("Bonus" + suffix, player.bonus);
+    if (menu.screen().find("TeamCombo" + suffix) != nullptr) {
+      menu.select("TeamCombo" + suffix, player.team);
+      menu.select("Bonus" + suffix, player.bonus);
+    } else {
+      menu.set_row("Team" + suffix, player.team);
+      menu.set_row("Bonus" + suffix, player.bonus);
+    }
     // Closed, open or somebody else's: shown, not edited here.
     const bool mine = setup_mode_ == SetupMode::join ? player.type == 0
                       : setup_mode_ == SetupMode::host ? player.type != 4
                                                        : true;
     const bool live = player.type != 2 && player.type != 3 && mine;
-    menu.set_enabled("PlayerName" + suffix, live);
-    menu.set_enabled("PlayerAIRace" + suffix, live);
+    menu.set_enabled("Color" + suffix, live);
+    menu.set_enabled("PlayerName" + suffix, mine && !human);
+    menu.set_enabled("PlayerAIRace" + suffix, live && !player.fixed_race);
     menu.set_enabled("Team" + suffix, live);
+    menu.set_enabled("TeamCombo" + suffix, live);
     menu.set_enabled("Bonus" + suffix, live);
     menu.set_enabled("PlayerType" + suffix, setup_mode_ == SetupMode::local ||
                                                 (setup_mode_ == SetupMode::host && player.type != 0));
   }
 #if IMPERIVM_HAVE_NET
-  menu.set_enabled("Start", setup_mode_ != SetupMode::host || net_front_.startable);
-  if (net_front_.join != nullptr) menu.set_row("ImReadyBig", net_front_.join->choice().ready ? 1 : 0);
+  if (net_front_.join != nullptr) {
+    const int ready = net_front_.join->choice().ready ? 1 : 0;
+    menu.set_row("ImReadyBig", ready);
+    menu.set_row("IamReady", ready);
+  }
 #endif
 }
 
@@ -5826,9 +7698,12 @@ void Application::open_front_load_menu() {
     open_main_menu();
     return;
   }
-  // The file declares both buttons `HIDDEN`; the game shows them.
-  dialog->set_hidden("LoadBtn", false);
-  dialog->set_hidden("CancelBtn", false);
+  // These buttons are initially hidden, behind the save list. Put them in
+  // front when shown so the overlapping list cannot consume their clicks.
+  for (const char* button : {"LoadBtn", "CancelBtn"}) {
+    dialog->set_hidden(button, false);
+    dialog->raise_widget(button);
+  }
   dialog->set_items("List", save_names());
   dialog->set_items("GameType", {"Saved games"});
   dialog->select("GameType", 0);
@@ -6362,6 +8237,291 @@ void Application::stop_sounds() {
   sound_view_placed_.reset();
 }
 
+void Application::clear_conversation_audio() {
+  conversation_audio_.clear();
+  conversation_prompt_.reset();
+  conversation_caption_until_ = 0;
+  active_phrase_ticket_ = 0;
+  active_phrase_waits_ = false;
+  dialogue_pressed_ticket_ = 0;
+  audio_.stop_pool(static_cast<std::size_t>(imperivm::sound::SoundType::conv_speech));
+  ui_.set_messages({}, true);
+}
+
+void Application::load_conversation_voices() {
+  clear_conversation_audio();
+  conversation_voices_.clear();
+  const std::string base = "Local/" + language_ + "/";
+  const std::string prefix = fold_name(base + map_directory_ + "/Conversations/");
+  for (const auto& path : container_.list()) {
+    const std::string folded = fold_name(path);
+    if (!folded.starts_with(prefix) || !folded.ends_with(".conv.xml")) continue;
+    const auto bytes = container_.read(path);
+    const auto parsed = core::XmlDocument::parse(bytes);
+    if (!parsed.ok()) continue;
+    const auto& doc = parsed.value();
+    for (auto node = doc.child(doc.root(), "translationtableentry"); node != core::kNoNode;
+         node = doc.next(node, "translationtableentry")) {
+      const auto name = doc.attribute(node, "convname");
+      const auto sound = doc.attribute(node, "sound");
+      const auto source = doc.attribute(node, "text");
+      if (!name.empty() && !source.empty()) {
+        auto& line = conversation_voices_[{std::string(name), std::string(source)}];
+        if (!sound.empty()) line.sound = base + "Maps/" + std::string(sound);
+        line.text = core::ui::cp1252_from_utf8(doc.attribute(node, "result"));
+      }
+    }
+  }
+}
+
+Application::ConversationVoice Application::conversation_line(
+    std::string_view conversation, std::string_view speaker, std::string_view text,
+    const core::sim::ConversationActor* actor) const {
+  const auto found = conversation_voices_.find({std::string(conversation), std::string(text)});
+  ConversationVoice line;
+  const auto* table = session_->host_context().translations;
+  const auto display = [&](std::string_view label) {
+    return table != nullptr ? localised(*table, label)
+                            : translations_ != nullptr && translations_->contains(label)
+                                ? std::string(translations_->translate(label))
+                                : core::ui::cp1252_from_utf8(label);
+  };
+  line.speaker = display(speaker);
+  if (session_ != nullptr && !speaker.empty()) {
+    const auto& world = session_->world();
+    const auto* object = actor != nullptr ? world.find(actor->object) : nullptr;
+    if (object == nullptr) object = world.find(world.named_object(speaker));
+    if (object == nullptr) {
+      const auto& groups = world.groups();
+      auto members = groups.members(groups.find(speaker));
+      if (members.empty()) members = groups.members(groups.find("T_" + std::string(speaker)));
+      for (const auto id : members) {
+        object = world.find(id);
+        if (object != nullptr) break;
+      }
+    }
+    const auto* graph = world.class_graph();
+    const bool spanish = !english_text();
+    const auto role = fold_name(std::string(speaker));
+    int seat = 0;
+    int ruler = 0;
+    const bool player_role = role.starts_with("player") && core::parse_int(role.substr(6), seat);
+    const bool ruler_role = role.starts_with("ruler") && core::parse_int(role.substr(5), ruler);
+    const bool internal_role = role == "shouter" || ruler_role || player_role;
+    const auto class_index = object != nullptr ? object->class_index
+        : graph != nullptr && actor != nullptr ? graph->find(actor->fallback_class) : core::kNoClass;
+    if (graph != nullptr && class_index != core::kNoClass) {
+      line.portrait = graph->property(class_index, "icon");
+      if (internal_role) {
+        const auto title = graph->property(class_index, "display_name");
+        if (!title.empty()) line.speaker = display(title);
+      }
+    }
+    if (player_role && seat >= 1 && static_cast<std::size_t>(seat) <= core::sim::kPlayerCount) {
+      const auto& name = world.players().setup(static_cast<core::PlayerId>(seat - 1)).name;
+      if (!name.empty() && fold_name(name) != role) {
+        line.speaker = display(name);
+      } else if (line.speaker == speaker) {
+        line.speaker = std::string(spanish ? "Jugador " : "Player ") + std::to_string(seat);
+      }
+    }
+    if (object != nullptr && !object->display_name.empty() &&
+        (!internal_role || fold_name(object->display_name) != role)) {
+      line.speaker = display(object->display_name);
+    } else if (role == "shouter" && world_.geometry().name == "Senate") {
+      line.speaker = display(speaker);
+      if (line.speaker == speaker) line.speaker = spanish ? "Senador Fabius" : "Senator Fabius";
+    } else if (world_.geometry().name == "Map1" && ruler_role &&
+               (conversation == "M1_Conv1" || conversation == "M1_Conv2")) {
+      if (role == "ruler1") line.speaker = spanish ? "Gobernante de Mesina" : "Ruler of Messina";
+      if (role == "ruler2") {
+        line.speaker = spanish ? core::ui::cp1252_from_utf8("Hierón de Siracusa") : "Hiero of Syracuse";
+      }
+    } else if (ruler_role && line.speaker == speaker) {
+      line.speaker = spanish ? "Gobernante" : "Ruler";
+    }
+  }
+  line.text = english_text()
+                  ? core::ui::cp1252_from_utf8(text)
+                  : found != conversation_voices_.end() && !found->second.text.empty()
+                        ? found->second.text
+                        : core::ui::cp1252_from_utf8(text);
+  if (found != conversation_voices_.end()) line.path = found->second.sound;
+  return line;
+}
+
+std::int32_t Application::queue_conversation_voice(std::string_view conversation, std::string_view speaker,
+                                                   std::string_view text,
+                                                   const core::sim::ConversationActor* actor) {
+  auto line = conversation_line(conversation, speaker, text, actor);
+  const auto asks_to_continue = [](std::string_view caption) {
+    const std::string folded = fold_name(std::string(caption));
+    return folded.find("(click to continue)") != std::string::npos ||
+           folded.find("(press to continue)") != std::string::npos ||
+           folded.find("(pulsa para continuar)") != std::string::npos;
+  };
+  line.waits_for_input = asks_to_continue(text) || asks_to_continue(line.text);
+  std::int64_t duration = 0;
+  if (!line.path.empty()) {
+    line.bytes = container_.read(line.path);
+    const platform::ByteSpan wave{reinterpret_cast<const std::uint8_t*>(line.bytes.data()), line.bytes.size()};
+    imperivm::sound::Clip decoded;
+    if (imperivm::sound::decode_wav(wave, &decoded) && decoded.rate != 0) {
+      duration = static_cast<std::int64_t>((decoded.frames() * 1000 + decoded.rate - 1) / decoded.rate);
+    }
+  }
+  if (duration == 0) {
+    if (line.text.empty()) return 0;
+    line.bytes.clear();
+    duration = std::clamp<std::int64_t>(static_cast<std::int64_t>(line.text.size()) * 45, 1800, 12000);
+  }
+  const auto now = session_->scheduler().now();
+  line.start = std::max(now, conversation_caption_until_);
+  if (!conversation_audio_.empty()) line.start = std::max(line.start, conversation_audio_.back().end);
+  line.end = line.start + duration;
+  line.ticket = ++next_phrase_ticket_;
+  conversation_audio_.push_back(std::move(line));
+  return next_phrase_ticket_;
+}
+
+std::optional<std::size_t> Application::choose_conversation_phrase(
+    core::script::ScriptId script, std::string_view name,
+    std::span<const core::sim::ConversationChoice> choices, const core::sim::ConversationPhrase* question,
+    const core::sim::ConversationActor* actor) {
+  if (conversation_prompt_) {
+    const auto& prompt = *conversation_prompt_;
+    if (prompt.script != script || prompt.name != name) return std::nullopt;
+    if (prompt.answer &&
+        std::any_of(choices.begin(), choices.end(), [&](const auto& choice) { return choice.phrase == *prompt.answer; })) {
+      const auto answer = prompt.answer;
+      conversation_prompt_.reset();
+      ui_.set_messages({}, true);
+      return answer;
+    }
+    if (std::ranges::equal(choices, prompt.replies, {}, &core::sim::ConversationChoice::phrase)) {
+      return std::nullopt;
+    }
+    conversation_prompt_.reset();
+    ui_.set_messages({}, true);
+  }
+  if (choices.empty() || active_phrase_ticket_ != 0 || !conversation_audio_.empty()) return std::nullopt;
+
+  auto& prompt = conversation_prompt_.emplace();
+  prompt.script = script;
+  prompt.name = name;
+  std::vector<std::string> labels;
+  for (const auto& choice : choices) {
+    prompt.replies.push_back(choice.phrase);
+    const auto found = conversation_voices_.find({std::string(name), std::string(choice.text)});
+    labels.push_back(found != conversation_voices_.end() && !found->second.text.empty()
+                         ? found->second.text : core::ui::cp1252_from_utf8(choice.text));
+  }
+  const auto caption = question != nullptr ? conversation_line(name, question->actor, question->text, actor)
+                                           : ConversationVoice{};
+  ui_.set_messages({caption.speaker, caption.text}, true, caption.portrait, labels);
+  return std::nullopt;
+}
+
+void Application::tick_conversation_audio() {
+  if (session_ == nullptr || front_mode_) return;
+  if (conversation_prompt_) {
+    if (session_->scheduler().alive(conversation_prompt_->script)) return;
+    conversation_prompt_.reset();
+    ui_.set_messages({}, true);
+  }
+  const auto now = session_->scheduler().now();
+  if (!active_phrase_waits_ && conversation_caption_until_ != 0 && now >= conversation_caption_until_) {
+    ui_.set_messages({}, true);
+    conversation_caption_until_ = 0;
+    active_phrase_ticket_ = 0;
+  }
+  const auto kind = imperivm::sound::SoundType::conv_speech;
+  if (active_phrase_ticket_ == 0 && !conversation_audio_.empty() &&
+      conversation_audio_.front().start <= now) {
+    const auto& voice = conversation_audio_.front();
+    active_phrase_ticket_ = voice.ticket;
+    active_phrase_waits_ = voice.waits_for_input;
+    conversation_caption_until_ = voice.end;
+    if (!voice.text.empty()) {
+      ui_.set_messages({voice.speaker, voice.text}, true, voice.portrait);
+    }
+    if (!voice.bytes.empty() && settings_.conversations && sound_config_.sound && sound_type_on(kind)) {
+      imperivm::sound::PlayParams params;
+      params.pool = static_cast<std::size_t>(kind);
+      params.volume = imperivm::sound::volume(0, 100, sound_type_volume(kind));
+      const platform::ByteSpan wave{reinterpret_cast<const std::uint8_t*>(voice.bytes.data()), voice.bytes.size()};
+      const bool played = audio_.play("campaign-voice/" + voice.path, wave, params);
+      if (sound_log_) std::printf("campaign voice: %s (%s)\n", voice.path.c_str(), played ? "playing" : "unavailable");
+    }
+    conversation_audio_.pop_front();
+  }
+}
+
+void Application::dismiss_conversation_phrase() {
+  const auto now = session_->scheduler().now();
+  // Vacate the remaining slot on a skip, or move the rest of the queue
+  // forward by the time this line spent waiting for acknowledgement.
+  if (!conversation_audio_.empty()) {
+    const auto shift = now - conversation_audio_.front().start;
+    for (auto& voice : conversation_audio_) {
+      voice.start += shift;
+      voice.end += shift;
+    }
+  }
+  audio_.stop_pool(static_cast<std::size_t>(imperivm::sound::SoundType::conv_speech));
+  conversation_caption_until_ = 0;
+  active_phrase_ticket_ = 0;
+  active_phrase_waits_ = false;
+  ui_.set_messages({}, true);
+  tick_conversation_audio();
+}
+
+bool Application::handle_dialogue_click(const SDL_Event& event) {
+  if (conversation_prompt_ && (ui_.dialog_count() == 0 || zoom_open_)) {
+    auto& prompt = *conversation_prompt_;
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        event.key.key >= SDLK_1 && event.key.key <= SDLK_9) {
+      const auto index = static_cast<std::size_t>(event.key.key - SDLK_1);
+      if (index < prompt.replies.size()) prompt.answer = prompt.replies[index];
+      return true;
+    }
+    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+      if (event.button.button == SDL_BUTTON_LEFT) {
+        const auto index = ui_.conversation_choice_at(event.button.x, event.button.y);
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+          prompt.pressed = index;
+        } else if (index && std::exchange(prompt.pressed, std::nullopt) == index &&
+                   *index < prompt.replies.size()) {
+          prompt.answer = prompt.replies[*index];
+        }
+      }
+      return true;
+    }
+  }
+  const bool dialogue_on_top = ui_.dialog_count() == 0 || zoom_open_;
+  if (dialogue_on_top && active_phrase_waits_ && event.type == SDL_EVENT_KEY_DOWN &&
+      !event.key.repeat && (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER)) {
+    dismiss_conversation_phrase();
+    return true;
+  }
+  if ((event.type != SDL_EVENT_MOUSE_BUTTON_DOWN && event.type != SDL_EVENT_MOUSE_BUTTON_UP) ||
+      event.button.button != SDL_BUTTON_LEFT) return false;
+  const auto bounds = ui_.conversation_rect();
+  const bool on_dialogue = event.button.x >= bounds.x && event.button.x < bounds.right() &&
+                           event.button.y >= bounds.y && event.button.y < bounds.bottom();
+  if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+    dialogue_pressed_ticket_ = dialogue_on_top && on_dialogue
+                                   ? active_phrase_ticket_ : 0;
+    return dialogue_pressed_ticket_ != 0;
+  }
+  const auto pressed = std::exchange(dialogue_pressed_ticket_, 0);
+  if (pressed == 0) return false;
+  if (active_phrase_ticket_ == pressed && on_dialogue) {
+    dismiss_conversation_phrase();
+  }
+  return true;
+}
+
 void Application::tick_music() {
   using imperivm::sound::SoundType;
   const std::size_t music = static_cast<std::size_t>(SoundType::music);
@@ -6504,8 +8664,6 @@ void Application::end_net_front() {
 }
 
 /// `MPMENU.INI`: the LAN's open games, an address to type, Join and Host.
-/// GameSpy is disabled, as the main menu's online buttons are; Lan and
-/// Refresh ask the LAN again.
 void Application::open_mp_menu() {
   end_net_front();
   scenario_for_host_ = false;
@@ -6579,7 +8737,8 @@ void Application::open_mp_menu() {
         }
         core::sim::Hello hello;
         hello.content = imperivm::app::hash_file(vfs_.root() / "Packs" / "data.pak");
-        hello.name = profile_.empty() ? std::string("player") : profile_;
+        hello.name = selected_profile_name();
+        if (hello.name.empty()) hello.name = "player";
         net_front_.browser.reset();
         net_front_.role = NetFront::Role::join;
         net_front_.join =
@@ -6594,9 +8753,8 @@ void Application::open_mp_menu() {
     open_main_menu();
     return;
   }
-  menu->set_enabled("GameSpy", false);
   for (const char* name : {"ListThinFrame2", "List2", "List2.ScrollUp", "List2.ScrollDown",
-                           "List2.VScrollBack", "List2.VScroll", "GameSpyBackground"}) {
+                           "List2.VScrollBack", "List2.VScroll", "GameSpy", "GameSpyBackground"}) {
     menu->set_hidden(name, true);
   }
   menu->set_items("List", {});
@@ -6618,9 +8776,13 @@ void Application::push_host_rows() {
                                                     : core::sim::SeatRow::Type::open;
     row.name = player.name;
     row.race = player.race;
-    row.difficulty = static_cast<std::uint8_t>(std::clamp(player.difficulty, 0, 2));
+    row.difficulty = player.neural_ai ? core::sim::kNeuralLobbyDifficulty :
+        static_cast<std::uint8_t>(std::clamp(player.difficulty, 0, 2) +
+                                               (player.reforged_ai ? 3 : 0));
     row.team = static_cast<std::uint8_t>(std::clamp(player.team, 0, 4));
     row.bonus = static_cast<std::uint8_t>(std::clamp(player.bonus, 0, 3));
+    row.colour = setup_colour(player.colour);
+    row.fixed_race = player.fixed_race;
     row.ready = player.type == 0 || player.ready;
     rows.push_back(std::move(row));
   }
@@ -6651,8 +8813,11 @@ void Application::pull_lobby_rows(const std::vector<core::sim::SeatRow>& rows, c
         player.race = row.race;
         player.team = row.team;
         player.bonus = row.bonus;
+        if (row.colour <= 0x7fff) player.colour = core::expand_x1r5g5b5(row.colour);
       }
-      player.difficulty = row.difficulty;
+      player.neural_ai = row.difficulty == core::sim::kNeuralLobbyDifficulty;
+      player.reforged_ai = row.difficulty >= 3 && !player.neural_ai;
+      player.difficulty = row.difficulty % 3;
       player.ready = row.ready;
     }
   }
@@ -6812,15 +8977,19 @@ void Application::play_net_lobby(std::unique_ptr<imperivm::net::UdpSocket> socke
 /// *Cancel* (0x1002). Chat is not an input (`sim/netchat.hpp`): nothing here
 /// touches the session.
 void Application::open_ingame_chat() {
-  if (net_ == nullptr || ui_.dialog_count() > 0) return;
+  if (session_ == nullptr || ui_.dialog_count() > 0) return;
   struct State {
     core::sim::ChatLine::To to = core::sim::ChatLine::To::all;
     std::vector<core::PlayerId> players;
     std::int32_t chosen = 0;
   };
   auto state = std::make_shared<State>();
-  for (const core::PlayerId seat : net_->start().config.peers) {
-    if (seat != net_->seat()) state->players.push_back(seat);
+  if (net_) {
+    for (const auto seat : net_->start().config.peers)
+      if (seat != net_->seat()) state->players.push_back(seat);
+  } else {
+    for (const auto seat : statistics_rows())
+      if (seat != local_player_) state->players.push_back(seat);
   }
   core::ui::Dialog* dialog = open_menu(
       "menuini/ingamechat.ini", [this, state](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
@@ -6849,6 +9018,18 @@ void Application::open_ingame_chat() {
             }
             close_menu();
             if (line.text.empty() && !line.located) return;
+            if (!net_) {
+              const auto& players = session_->world().players();
+              auto text = seat_name(local_player_, players.setup(local_player_));
+              if (line.to == core::sim::ChatLine::To::player)
+                text += " → " + seat_name(line.target, players.setup(line.target));
+              if (line.to == core::sim::ChatLine::To::allies) text += " (allies)";
+              if (!line.text.empty()) text += ": " + line.text;
+              if (line.located) text += " (" + std::to_string(line.location.x) + ", " +
+                                        std::to_string(line.location.y) + ")";
+              show_chat(std::move(text));
+              return;
+            }
             const core::sim::ChatLine said = net_->say(std::move(line));
             std::printf("chat      said %u: %s\n", said.seq, said.text.c_str());
             std::fflush(stdout);
@@ -6862,7 +9043,10 @@ void Application::open_ingame_chat() {
   if (dialog == nullptr) return;
   dialog->set_row("AllRadio", 1);
   std::vector<std::string> names;
-  for (const core::PlayerId seat : state->players) names.push_back(net_->display_name(seat));
+  for (const auto seat : state->players)
+    names.push_back(net_ ? net_->display_name(seat) : seat_name(seat, session_->world().players().setup(seat)));
+  dialog->set_enabled("FoesRadio", !names.empty());
+  dialog->set_enabled("PlayerCombo", !names.empty());
   dialog->set_items("PlayerCombo", std::move(names));
   if (!state->players.empty()) dialog->select("PlayerCombo", 0);
   dialog->focus("ChatEdit");
@@ -6919,6 +9103,114 @@ bool Application::play_from_front(const std::string& map, int map_index) {
   return true;
 }
 
+void Application::follow_adventure_map_change() {
+  if (view_state_.next_map.empty() || session_ == nullptr) return;
+  const std::string next = std::exchange(view_state_.next_map, {});
+  const std::string entry = std::exchange(view_state_.next_map_entry, {});
+  for (const auto& directory : container_.map_directories()) {
+    const auto geometry = core::MapGeometry::parse(container_.read(directory + "/map.xml"));
+    if (!geometry.ok() || fold_name(geometry->name) != fold_name(next)) continue;
+    const int number = SDL_atoi(gamedata::map_number(directory).c_str());
+    if (number <= 0) continue;
+    struct Traveller {
+      core::ObjectId original;
+      std::string class_name, display_name;
+      std::vector<std::string> names;
+      core::PlayerId owner;
+      int health, stamina, experience;
+      std::uint32_t unit_flags;
+    };
+    std::vector<Traveller> travellers;
+    auto& source = session_->world();
+    const auto* progression = core::sim::hero_system_of(source);
+    const auto* combat = core::sim::combat_system_of(source);
+    if (const auto* classes = source.class_graph()) {
+      for (const auto& object : source.objects()) {
+        if (!object.state.flags.in_party || !object.state.flags.is_unit ||
+            object.state.flags.unspawned || object.state.health <= 0 || object.class_index == core::kNoClass) continue;
+        const auto* unit = combat != nullptr ? combat->find(object.id) : nullptr;
+        Traveller member{object.id, std::string(classes->at(object.class_index).id), object.display_name, {},
+                         object.state.owner, object.state.health, object.state.stamina,
+                         progression != nullptr ? progression->experience(object.id) : 0,
+                         unit != nullptr ? unit->unit_flags : 0};
+        const auto& names = source.named_objects();
+        for (std::size_t i = 0; i < names.size(); ++i) {
+          const auto index = static_cast<std::int32_t>(i);
+          if (names.object(index) == object.id) member.names.emplace_back(names.name(index));
+        }
+        travellers.push_back(std::move(member));
+      }
+    }
+    auto paused = session_->save(identity_);
+    if (!paused.ok()) {
+      std::fprintf(stderr, "adventure: could not suspend %s\n", map_directory_.c_str());
+      return;
+    }
+    std::vector<core::ObjectId> departed;
+    for (const Traveller& member : travellers) departed.push_back(member.original);
+    suspended_adventure_maps_[map_directory_] = {std::move(paused.value()), view_state_, std::move(departed)};
+    std::optional<core::sim::ViewState> resumed_view;
+    std::vector<core::ObjectId> old_party;
+    if (auto saved = suspended_adventure_maps_.find(directory); saved != suspended_adventure_maps_.end()) {
+      pending_load_.emplace();
+      pending_load_->session = std::move(saved->second.session);
+      resumed_view = std::move(saved->second.view);
+      old_party = std::move(saved->second.departed_party);
+      suspended_adventure_maps_.erase(saved);
+    }
+    if (const auto* env = core::sim::env_of(session_->world())) {
+      for (const auto& value : env->env().entries()) {
+        if (value.scope.kind == core::sim::EnvScopeKind::root && !value.key.starts_with("/SequenceStatus/"))
+          adventure_carry_.push_back(value);
+      }
+    }
+    const auto resume_carry = resumed_view ? adventure_carry_ : std::vector<core::sim::EnvEntry>{};
+    const std::string map = args_.map;
+    std::printf("adventure: changing to %s (%s)\n", next.c_str(), directory.c_str());
+    if (play_from_front(map, number)) {
+      if (resumed_view) {
+        view_state_ = std::move(*resumed_view);
+        ++view_state_.map_activation;
+        if (auto* env = core::sim::env_of(session_->world())) {
+          for (const auto& value : resume_carry) env->env().write_string(value.scope, value.key, value.value);
+        }
+      }
+      auto& destination = session_->world();
+      const auto* area = core::sim::area_named(destination, entry);
+      const auto centre = area != nullptr ? area->centre() : core::sim::Point{look_x_, look_y_};
+      if (area != nullptr) {
+        look_x_ = centre.x;
+        look_y_ = centre.y;
+        look_pending_ = true;
+      }
+      for (const auto id : old_party) destination.despawn(id);
+      if (const auto* classes = destination.class_graph()) {
+        auto* heroes = core::sim::hero_system_of(destination);
+        auto* fight = core::sim::combat_system_of(destination);
+        for (std::size_t i = 0; i < travellers.size(); ++i) {
+          const auto& member = travellers[i];
+          const auto id = destination.spawn_of_class(classes->lookup(member.class_name));
+          auto* object = destination.find(id);
+          if (object == nullptr) continue;
+          object->display_name = member.display_name;
+          object->state.flags.in_party = true;
+          (void)destination.set_owner(id, member.owner);
+          (void)destination.set_position(id, {centre.x + 32 * static_cast<int>(i % 5),
+                                               centre.y + 32 * static_cast<int>(i / 5)});
+          if (heroes != nullptr) (void)heroes->set_experience(destination, id, member.experience);
+          (void)destination.set_health(id, member.health);
+          (void)destination.set_stamina(id, member.stamina);
+          if (auto* unit = fight != nullptr ? fight->find(id) : nullptr) unit->unit_flags = member.unit_flags;
+          for (const auto& name : member.names) destination.named_objects().rebind(name, id);
+        }
+      }
+    }
+    adventure_carry_.clear();
+    return;
+  }
+  std::fprintf(stderr, "adventure: no map named %s\n", next.c_str());
+}
+
 bool Application::load_from_front(const std::filesystem::path& file) {
   core::sim::SaveFileContents contents;
   std::string error;
@@ -6934,6 +9226,28 @@ bool Application::load_from_front(const std::filesystem::path& file) {
 }
 
 void Application::return_to_front() {
+  if (editor_playtest_) {
+    const auto test = *std::exchange(editor_playtest_, std::nullopt);
+    clear_conversation_audio();
+    close_zoom_map();
+    infobar_.reset();
+    cmdbar_.reset();
+    (void)local_orders_.take();
+    buttons_.clear();
+    pending_command_.clear();
+    fog_view_.reset();
+    world_view_.reset_glide();
+    zoom_ground_ = core::ui::Image{};
+    args_.edit = true;
+    if (play_from_front(test.map.string(), test.index)) {
+      editor_.origin_stem = test.origin;
+      look_x_ = test.camera.x;
+      look_y_ = test.camera.y;
+      look_pending_ = true;
+    }
+    return;
+  }
+  clear_conversation_audio();
 #if IMPERIVM_HAVE_NET
   // Going back to the front leaves a networked match, and says so.
   if (net_ != nullptr) {
@@ -6954,6 +9268,7 @@ void Application::return_to_front() {
   infobar_turn_ = ~0ull;
   fog_view_.reset();
   world_view_.reset_glide();
+  suspended_adventure_maps_.clear();
   pending_load_.reset();
   seed_ = args_.seed;
   zoom_ground_ = core::ui::Image{};
@@ -6970,6 +9285,7 @@ void Application::return_to_front() {
   editor_ = Editor{};
   paused_ = false;
   ui_.show_bars(false);
+  ui_.set_match_status({});
   ui_.set_tooltip({}, 0, 0);
   if (from_campaign_ && campaign_ != nullptr) {
     from_campaign_ = false;
@@ -7020,6 +9336,106 @@ bool Application::restart_play() {
   return start_play();
 }
 
+bool Application::camera_input_blocked() const noexcept {
+  return play_mode_ && !editor_.active && session_ != nullptr &&
+         !platform::camera_input_allowed(view_state_.locked, view_state_.input_blocked);
+}
+
+bool Application::request_player_camera_look(std::int32_t x, std::int32_t y) {
+  if (camera_input_blocked()) return false;
+  look_x_ = x;
+  look_y_ = y;
+  look_pending_ = true;
+  return true;
+}
+
+void Application::start_map_drag() {
+  dragging_ = !camera_input_blocked();
+  drag_fraction_x_ = 0.0;
+  drag_fraction_y_ = 0.0;
+}
+
+void Application::drag_map(float xrel, float yrel) {
+  if (camera_input_blocked()) {
+    dragging_ = false;
+    drag_fraction_x_ = 0.0;
+    drag_fraction_y_ = 0.0;
+    return;
+  }
+  // Keep fractional motion from high-resolution mice and touchpads. A
+  // direct drag still tracks the hand, including at the edge of the map.
+  drag_fraction_x_ -= xrel;
+  drag_fraction_y_ -= yrel;
+  const auto dx = static_cast<std::int32_t>(drag_fraction_x_);
+  const auto dy = static_cast<std::int32_t>(drag_fraction_y_);
+  drag_fraction_x_ -= dx;
+  drag_fraction_y_ -= dy;
+  map_.move_view(dx, dy);
+}
+
+void Application::update_camera_pan() {
+  SDL_Window* handle = window_.handle();
+  if (camera_input_blocked()) {
+    dragging_ = false;
+    drag_fraction_x_ = 0.0;
+    drag_fraction_y_ = 0.0;
+  }
+  if (!map_mode_ || editor_.active || camera_input_blocked() || dragging_ || paused_menu_ ||
+      ui_.dialog_count() > (zoom_open_ ? 1u : 0u) || handle == nullptr ||
+      (SDL_GetWindowFlags(handle) & SDL_WINDOW_INPUT_FOCUS) == 0) {
+    camera_pan_motion_.reset();
+    camera_pan_ticks_ns_ = 0;
+    return;
+  }
+
+  const std::uint64_t now = SDL_GetTicksNS();
+  const auto elapsed = camera_pan_ticks_ns_ != 0 ? now - camera_pan_ticks_ns_ : 0;
+  camera_pan_ticks_ns_ = now;
+  const int base_speed = 60 * (4 + std::clamp(settings_.scroll_speed, 0, 100) * 28 / 100);
+  int speed = base_speed;
+  platform::CameraEdgeInput input;
+  if (const bool* keys = SDL_GetKeyboardState(nullptr); keys != nullptr) {
+    input.x = static_cast<float>(keys[SDL_SCANCODE_RIGHT] - keys[SDL_SCANCODE_LEFT]);
+    input.y = static_cast<float>(keys[SDL_SCANCODE_DOWN] - keys[SDL_SCANCODE_UP]);
+    if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) speed *= 3;
+  }
+  if (input == platform::CameraEdgeInput{} && !zoom_open_) {
+    float x = 0.0F;
+    float y = 0.0F;
+    int width = 0;
+    int height = 0;
+    SDL_GetMouseState(&x, &y);
+    SDL_GetWindowSize(handle, &width, &height);
+    // The HUD hit tests are in drawable pixels; the mouse is in window points.
+    const int pixel_width = window_.pixel_width();
+    const int pixel_height = window_.pixel_height();
+    const auto hud_x = static_cast<std::int32_t>(
+        width > 0 && pixel_width > 0 ? x * static_cast<float>(pixel_width) / static_cast<float>(width) : x);
+    const auto hud_y = static_cast<std::int32_t>(
+        height > 0 && pixel_height > 0 ? y * static_cast<float>(pixel_height) / static_cast<float>(height) : y);
+    // A bar's backgrounds are `Button`s too, so a button is told by what it
+    // does: an ID to press, a tooltip, a tab switch, or a strip cell.
+    bool over_hud_button = ui_.button_at(hud_x, hud_y) >= 0;
+    if (!over_hud_button) {
+      const core::ui::StripCellHit cell = ui_.strip_cell_at(hud_x, hud_y);
+      over_hud_button = cell.strip != nullptr && cell.index >= 0;
+    }
+    if (!over_hud_button) {
+      if (const core::ui::Widget* widget = ui_.widget_at(hud_x, hud_y); widget != nullptr) {
+        over_hud_button = widget->has_id || !widget->help_text.empty() || !widget->rollover.empty() ||
+                          widget->kind == core::ui::WidgetType::kImageButton ||
+                          widget->kind == core::ui::WidgetType::kActiveButton ||
+                          widget->kind == core::ui::WidgetType::kSwitch;
+      }
+    }
+    input = platform::camera_edge_input(x, y, width, height, 48, SDL_GetMouseFocus() == handle,
+                                        true, over_hud_button);
+    speed = base_speed;
+  }
+  const auto pan = camera_pan_motion_.advance(input, elapsed, speed);
+  map_.move_view(pan.dx, pan.dy);
+}
+
 /// Left selects, right commands. Middle drags the map.
 ///
 /// The left button is a band select: press, drag, release. A press-and-release
@@ -7041,15 +9457,28 @@ void Application::handle_play_mouse(const SDL_Event& event) {
       const std::int32_t my = static_cast<std::int32_t>(event.button.y);
       const core::sim::Point at = camera_.unproject(mx, my);
       if (event.button.button == SDL_BUTTON_MIDDLE) {
-        dragging_ = true;
+        start_map_drag();
       } else if (event.button.button == SDL_BUTTON_LEFT) {
         switch (editor_.tool) {
           case EditorTool::kPlace:
-            editor_place(mx, my);
+            editor_.placement_start = platform::ScreenPoint{mx, my};
+            editor_.placement_end = *editor_.placement_start;
             break;
           case EditorTool::kEdit:
             editor_select(mx, my);
-            editor_.dragging = editor_.selected != core::kNoObject;
+            if (editor_.selected == core::kNoObject) {
+              editor_.selection_start = platform::ScreenPoint{mx, my};
+              editor_.selection_end = *editor_.selection_start;
+            } else {
+              editor_.drag_anchor = at;
+              editor_.drag_positions.clear();
+              for (const auto id : session_->selections().player(local_player_).ids()) {
+                if (const auto* object = world.find(id); object != nullptr) {
+                  editor_.drag_positions.emplace_back(id, object->state.position);
+                }
+              }
+              editor_.dragging = true;
+            }
             break;
           case EditorTool::kTerrain:
           case EditorTool::kHeight:
@@ -7092,18 +9521,54 @@ void Application::handle_play_mouse(const SDL_Event& event) {
                                           static_cast<std::int32_t>(event.motion.y));
       editor_.pointer_on_map = true;
       if (dragging_) {
-        map_.move_view(-static_cast<std::int32_t>(event.motion.xrel),
-                       -static_cast<std::int32_t>(event.motion.yrel));
+        drag_map(event.motion.xrel, event.motion.yrel);
+      } else if (editor_.selection_start) {
+        editor_.selection_end = {static_cast<int>(event.motion.x), static_cast<int>(event.motion.y)};
+      } else if (editor_.placement_start) {
+        editor_.placement_end = {static_cast<int>(event.motion.x), static_cast<int>(event.motion.y)};
       } else if (editor_.painting) {
         editor_paint(editor_.pointer, false);
       } else if (editor_.tool == EditorTool::kEditArea && editor_.area_handle != 0) {
         editor_area_drag(editor_.pointer);
-      } else if (editor_.dragging && editor_.selected != core::kNoObject) {
-        (void)world.set_position(editor_.selected, editor_.pointer);
+      } else if (editor_.dragging) {
+        auto dx = editor_.pointer.x - editor_.drag_anchor.x;
+        auto dy = editor_.pointer.y - editor_.drag_anchor.y;
+        int min_x = -world_.geometry().size_x, min_y = -world_.geometry().size_y;
+        int max_x = world_.geometry().size_x - 1, max_y = world_.geometry().size_y - 1;
+        for (const auto& [id, from] : editor_.drag_positions) {
+          min_x = std::max(min_x, -from.x);
+          min_y = std::max(min_y, -from.y);
+          max_x = std::min(max_x, world_.geometry().size_x - 1 - from.x);
+          max_y = std::min(max_y, world_.geometry().size_y - 1 - from.y);
+        }
+        // Coordinates can already be outside the map in authored data. Keep
+        // zero an option and preserve the relative offsets of the selection.
+        dx = std::clamp(dx, std::min(0, min_x), std::max(0, max_x));
+        dy = std::clamp(dy, std::min(0, min_y), std::max(0, max_y));
+        for (const auto& [id, from] : editor_.drag_positions) {
+          if (world.set_position(id, {from.x + dx, from.y + dy})) editor_.minimap_dirty = true;
+        }
       }
     } else if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
       if (event.button.button == SDL_BUTTON_MIDDLE) dragging_ = false;
       if (event.button.button == SDL_BUTTON_LEFT) {
+        if (editor_.selection_start) {
+          const auto start = *editor_.selection_start;
+          const auto x = static_cast<int>(event.button.x);
+          const auto y = static_cast<int>(event.button.y);
+          if (std::abs(x - start.x) >= 4 || std::abs(y - start.y) >= 4) {
+            world_view_.pick_in_rect(world, camera_,
+                                     {std::min(x, start.x), std::min(y, start.y),
+                                      std::abs(x - start.x) + 1, std::abs(y - start.y) + 1}, picked_);
+            auto& selection = session_->selections().player(local_player_);
+            selection.assign(picked_);
+            editor_.selected = selection.ids().empty() ? core::kNoObject : selection.ids().front();
+          }
+          editor_.selection_start.reset();
+        }
+        if (editor_.placement_start) {
+          editor_place_selection({static_cast<int>(event.button.x), static_cast<int>(event.button.y)});
+        }
         editor_drop();
         editor_.dragging = false;
         editor_.painting = false;
@@ -7126,16 +9591,21 @@ void Application::handle_play_mouse(const SDL_Event& event) {
       }
       return;
     }
-    // A garrison portrait: the units behind it become the selection.
-    if (event.button.button == SDL_BUTTON_LEFT) {
+    if (event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_RIGHT) {
       const core::ui::StripCellHit cell = ui_.strip_cell_at(mx, my);
       if (cell.strip != nullptr && cell.strip->kind == core::ui::WidgetType::kUIHolder && cell.index >= 0) {
-        holder_click(static_cast<std::size_t>(cell.index), shift, ctrl);
+        const auto index = static_cast<std::size_t>(cell.index);
+        if (event.button.button == SDL_BUTTON_LEFT) {
+          holder_click(index, shift, ctrl);
+        } else {
+          holder_attach(index);
+        }
         return;
       }
       // A training queue entry: acted on at the release, over the same cell
       // (0x006ee27a compares the cell it went down on).
-      if (cell.strip != nullptr && cell.strip->kind == core::ui::WidgetType::kBuildingQueue &&
+      if (event.button.button == SDL_BUTTON_LEFT && cell.strip != nullptr &&
+          cell.strip->kind == core::ui::WidgetType::kBuildingQueue &&
           cell.index >= 0) {
         pressed_queue_cell_ = cell.index;
         return;
@@ -7152,9 +9622,7 @@ void Application::handle_play_mouse(const SDL_Event& event) {
         if (widget->id == 0x1002) open_notes_menu();
         if (widget->id == 0x1005) open_diplomacy_menu();
 #if IMPERIVM_HAVE_NET
-        // 0x1006 is `Chat (Enter)`: the button did nothing while the key
-        // worked. Only in a networked match, as the key.
-        if (widget->id == 0x1006 && networked()) open_ingame_chat();
+        if (widget->id == 0x1006) open_ingame_chat();
 #endif
         if (widget->id == 0x1009) select_party();
         if (widget->id == 0x1007) open_zoom_map();
@@ -7180,44 +9648,7 @@ void Application::handle_play_mouse(const SDL_Event& event) {
       core::sim::OrderTarget target;
       target.object = world_view_.pick(world, camera_, mx, my);
       target.point = camera_.unproject(mx, my);
-#if IMPERIVM_HAVE_NET
-      if (net_ != nullptr) {
-        core::sim::NetOrder order;
-        const std::span<const core::ObjectId> selected =
-            session_->selections().player(local_player_).ids();
-        order.actors.assign(selected.begin(), selected.end());
-        order.kind = core::sim::NetOrderKind::command;
-        order.command = pending_command_;
-        order.aimed = true;
-        order.target = target;
-        // Shift is the append, Ctrl the `bModifier`: two flags, as the
-        // original's bar writes them (0x005e39f0) and its wire packs them;
-        // and Ctrl on a train row, its count, read here at the click.
-        const core::sim::CommandBar::Flags flags =
-            cmdbar_->flags(local_player_, pending_command_, core::sim::CommandBar::Keys{shift, ctrl});
-        order.mode = flags.append ? core::sim::OrderMode::append : core::sim::OrderMode::replace;
-        order.modifier = flags.modifier;
-        order.repeat = flags.repeat;
-        net_->queue(std::move(order));
-        acknowledge_order();
-        std::printf("command: %s queued at the target\n", pending_command_.c_str());
-        pending_command_.clear();
-        bars_dirty_ = true;
-        return;
-      }
-#endif
-      const bool aimed = cmdbar_->aim(local_player_, pending_command_, target,
-                                      core::sim::CommandBar::Keys{shift, ctrl});
-      std::printf("command: %s %s\n", pending_command_.c_str(),
-                  aimed ? "issued at the target" : "no longer offered");
-      if (aimed) acknowledge_order();
-      if (aimed) {
-        const std::span<const core::ObjectId> selected =
-            session_->selections().player(local_player_).ids();
-        if (!selected.empty()) print_queue(selected.front());
-      }
-      pending_command_.clear();
-      bars_dirty_ = true;
+      aim_pending_command(target, {shift, ctrl});
       return;
     }
     if (event.button.button == SDL_BUTTON_RIGHT && !pending_command_.empty()) {
@@ -7237,7 +9668,7 @@ void Application::handle_play_mouse(const SDL_Event& event) {
         band_base_.assign(held.begin(), held.end());
       }
     } else if (event.button.button == SDL_BUTTON_MIDDLE) {
-      dragging_ = true;
+      start_map_drag();
     } else if (event.button.button == SDL_BUTTON_RIGHT) {
       // One call decides the verb from what is under the cursor, the class
       // graph's own `<defaultcmd>` lists and their `verify=` scripts. The app
@@ -7249,56 +9680,8 @@ void Application::handle_play_mouse(const SDL_Event& event) {
       target.point = camera.unproject(static_cast<std::int32_t>(event.button.x),
                                       static_cast<std::int32_t>(event.button.y));
 
-#if IMPERIVM_HAVE_NET
-      if (net_ != nullptr) {
-        // An order, for the turn every peer agrees on, over what is selected
-        // now: the selection is this screen's and travels with the order.
-        core::sim::NetOrder order;
-        const std::span<const core::ObjectId> selected =
-            session_->selections().player(local_player_).ids();
-        order.actors.assign(selected.begin(), selected.end());
-        order.target = target;
-        order.mode = shift ? core::sim::OrderMode::append : core::sim::OrderMode::replace;
-        order.modifier = ctrl;
-        if (!order.actors.empty()) {
-          net_->queue(std::move(order));
-          // Acknowledged as it is given, on this screen only: the original
-          // speaks in its input layer, not when the turn runs.
-          acknowledge_order();
-        }
-        return;
-      }
-#endif
-      const core::sim::CommandTable* commands = core::sim::order_command_table(world);
-      if (commands == nullptr) return;
-      core::sim::ScriptOrderVerifier verifier(session_->scheduler(), session_->host_context());
-      const core::sim::OrderReport report = core::sim::issue_default_order(
-          world, *commands, session_->selections(), target,
-          shift ? core::sim::OrderMode::append : core::sim::OrderMode::replace, ctrl,
-          local_player_, &verifier);
-      std::printf("order: %zu issued, %zu unresolved, %zu blocked\n", report.issued,
-                  report.unresolved, report.blocked);
-      if (report.issued > 0) acknowledge_order();
-      if (report.issued > 0) {
-        const std::span<const core::ObjectId> selected =
-            session_->selections().player(local_player_).ids();
-        if (!selected.empty()) print_queue(selected.front());
-      }
-      // A blocked click does nothing on screen, so say what blocked it: the
-      // candidate whose `verify=` could not be answered.
-      if (report.blocked > 0) {
-        for (const core::ObjectId actor : session_->selections().player(local_player_).ids()) {
-          const core::sim::DefaultOrder why =
-              core::sim::resolve_default_order(world, *commands, actor, target, ctrl, &verifier);
-          if (why.status != core::sim::DefaultOrderStatus::blocked) continue;
-          std::printf("order: blocked by %.*s%s%s\n", static_cast<int>(why.blocked_by.size()),
-                      why.blocked_by.data(), verifier.last_trap().empty() ? "" : ", whose verifier trapped at ",
-                      verifier.last_trap().c_str());
-          if (verifier.missing() > 0) std::printf("order: %zu verify script(s) not in the library\n", verifier.missing());
-          break;
-        }
-      }
-      std::fflush(stdout);
+      if (!holder_marks_.empty()) apply_holder_marks();
+      issue_default_order_at(target, {shift, ctrl});
     }
   }
 
@@ -7316,8 +9699,7 @@ void Application::handle_play_mouse(const SDL_Event& event) {
         session_->selections().note_selection_changed(local_player_, session_->scheduler().now());
       }
     } else if (dragging_) {
-      map_.move_view(-static_cast<std::int32_t>(event.motion.xrel),
-                     -static_cast<std::int32_t>(event.motion.yrel));
+      drag_map(event.motion.xrel, event.motion.yrel);
     }
   }
 
@@ -7370,13 +9752,28 @@ void Application::handle_play_mouse(const SDL_Event& event) {
       // an item holder, or an animal or an enemy among the player's own.
       picked_.clear();
       const core::ObjectId hit = world_view_.pick(world, camera_, band_x0_, band_y0_);
-      if (hit != core::kNoObject) picked_.push_back(hit);
+      const core::sim::WorldObject* unit = world.find(hit);
+      const bool select_type = event.button.clicks >= 2 && unit != nullptr &&
+                               unit->state.flags.is_unit && unit->state.owner == local_player_ &&
+                               core::sim::is_selectable(world, hit);
+      if (select_type) {
+        world_view_.pick_in_rect(world, camera_, {0, 0, camera_.width, camera_.height}, picked_);
+        std::erase_if(picked_, [&](core::ObjectId id) {
+          const core::sim::WorldObject* candidate = world.find(id);
+          return candidate == nullptr || !candidate->state.flags.is_unit ||
+                 candidate->state.owner != local_player_ ||
+                 candidate->class_index != unit->class_index;
+        });
+        if (std::find(picked_.begin(), picked_.end(), hit) == picked_.end()) picked_.push_back(hit);
+      } else if (hit != core::kNoObject) {
+        picked_.push_back(hit);
+      }
       if (!shift) selection.clear();
       for (const core::ObjectId id : picked_) {
         // `is_selectable` is the class graph's answer -- towers and walls carry
         // `non_selectable="1"` -- not a guess made here.
         if (!core::sim::is_selectable(world, id)) continue;
-        if (shift) {
+        if (shift && !select_type) {
           selection.toggle(id);
         } else {
           selection.add(id);
@@ -7417,7 +9814,7 @@ std::size_t Application::rebuild_band() {
   return core::sim::apply_band(world, local_player_, picked_, selection);
 }
 
-void Application::tick_play(platform::Window::Frame& frame) {
+void Application::tick_play(platform::Window::Frame& frame, bool already_advanced) {
   if (!target_.ensure(window_.device(), frame.width, frame.height)) return;
 
   if (view_state_.x != view_seen_.x || view_state_.y != view_seen_.y) {
@@ -7462,50 +9859,93 @@ void Application::tick_play(platform::Window::Frame& frame) {
   map_.set_fog(fog_view_.empty() ? nullptr : &fog_view_.light(), fog_view_.generation());
   if (fog_view_.empty()) {
     world_view_.set_shade(nullptr);
+    world_view_.set_object_shade(nullptr);
   } else {
     world_view_.set_shade([this](core::sim::Point at) { return fog_view_.factor_at(at); });
+    auto& world = session_->world();
+    const auto* graph = world.class_graph();
+    const auto shipyard = graph == nullptr ? core::kNoClass : graph->find("BaseShipyard");
+    world_view_.set_object_shade([this, shipyard](
+                                     const core::sim::WorldObject& object, core::sim::Point at) {
+      auto& current = session_->world();
+      if (shipyard != core::kNoClass && object.state.flags.is_building &&
+          current.class_is_a(object.id, shipyard)) {
+        const auto* match = core::sim::match_system_of(current);
+        const auto* fog = core::sim::fog_system_of(current);
+        if (match == nullptr || !match->rules().exploration ||
+            (fog != nullptr && fog->map().explored(at, local_player_))) return 32;
+      }
+      return fog_view_.factor_at(at);
+    });
   }
 
-  map_.draw_terrain(frame.commands, target_.texture(), frame.width, frame.height);
-
-  // Staging happens outside `begin`/`render`: a palette row or an atlas region
-  // only reaches the GPU here.
-  std::string error;
-  world_view_.prepare(session_->world(), &error);
-
-  renderer_.begin(frame.width, frame.height);
-  // **The live world, not the map's static object list.** That list is where
-  // the objects started; this is where they are.
-  // The zoom map's 500 ms tick, and at once after a move made from it.
-  if (zoom_open_) {
-    const std::uint64_t ticks = SDL_GetTicks();
-    if (zoom_refresh_ticks_ == 0 || ticks - zoom_refresh_ticks_ >= 500) {
-      if (core::ui::Dialog* dialog = zoom_dialog(); dialog != nullptr) refresh_zoom_map(*dialog);
-    }
-  }
-  world_view_.draw(session_->world(), camera_, renderer_);
-  // Over the world and its bars, under the interface.
-  draw_band();
-  renderer_.render(frame.commands, target_.texture(), nullptr);
-
-  // Over the world, under nothing. The bars are opaque strips at the top and
-  // bottom; `bar_rect` is what the camera should be inset by once the view is
-  // meant to sit between them.
+  update_overview_notices();
+  play_pending_battle_alert();
   ui_.set_viewport(frame.width, frame.height);
+  if (core::ui::Dialog* dialog = zoom_dialog(); dialog != nullptr) {
+    // The overview fills the playfield. The normal HUD still renders below
+    // and above it, and the battlefield needs no render pass.
+    const bool resized = place_zoom_map(*dialog, frame.width, frame.height);
+    const std::uint64_t ticks = SDL_GetTicks();
+    const auto refresh_interval = overview_notices_.empty() && overview_objectives_.empty() ? 500u : 80u;
+    if (resized || zoom_refresh_ticks_ == 0 || ticks - zoom_refresh_ticks_ >= refresh_interval) {
+      refresh_zoom_map(*dialog);
+    }
+    const platform::Rgba black{0.0F, 0.0F, 0.0F, 1.0F};
+    renderer_.begin(frame.width, frame.height);
+    renderer_.render(frame.commands, target_.texture(), &black);
+  } else {
+    map_.draw_terrain(frame.commands, target_.texture(), frame.width, frame.height);
+    // Stage world sprites before beginning the render pass.
+    std::string error;
+    world_view_.prepare(session_->world(), &error);
+    const core::Entity* preview = nullptr;
+    std::vector<core::sim::Point> preview_positions;
+    if (editor_.placement_start && entities_ != nullptr) {
+      const auto* graph = session_->world().class_graph();
+      const auto index = graph == nullptr ? core::kNoClass : graph->find(editor_.placing);
+      if (index != core::kNoClass) {
+        preview = entities_->resolve(graph->entity_path(index, season_));
+        preview_positions = editor_placement_positions(index, editor_.placement_end);
+        world_view_.prepare_placement(preview, editor_.player);
+      }
+    }
+    renderer_.begin(frame.width, frame.height);
+    world_view_.draw(session_->world(), camera_, renderer_);
+    world_view_.draw_placement(preview, editor_.player, preview_positions, camera_);
+    draw_move_feedback();
+    draw_catapult_preview();
+    draw_band();
+    renderer_.render(frame.commands, target_.texture(), nullptr);
+  }
+  refresh_editor_minimap();
   refresh_editor_overlay(frame.width, frame.height);
+  refresh_elimination_status();
   refresh_infobar();
   if (args_.hover_x >= 0) update_hover(args_.hover_x, args_.hover_y);
+  if (!toolbar_notice_.empty()) {
+    if (SDL_GetTicks() < toolbar_until_ && ui_.dialog_count() == 0) {
+      ui_.set_tooltip({toolbar_notice_}, 16, static_cast<int>(frame.height) - 70);
+    } else {
+      toolbar_notice_.clear();
+      ui_.set_tooltip({}, 0, 0);
+    }
+  }
   std::string ui_error;
   ui_.render(frame.commands, target_.texture(), &ui_error);
 
   target_.blit_to(frame.commands, frame.swapchain, frame.width, frame.height);
+  // The spectator renders the completed turn. Its simulation runs in tick()
+  // even when there is no drawable frame.
+  if (!already_advanced) advance_play(/*unlimited=*/false);
+  draw_status();
+}
 
-  const std::uint64_t now = SDL_GetTicks();
-  const std::uint64_t elapsed = now - last_ticks_;
-  last_ticks_ = now;
+void Application::advance_play(bool unlimited) {
+  const std::uint64_t now = SDL_GetTicksNS();
+  const double elapsed_ms = static_cast<double>(now - last_ticks_ns_) / 1'000'000.0;
+  last_ticks_ns_ = now;
 
-  // The zoom map alone does not stop the clock: it is a live window.
-  const bool menus_hold = ui_.dialog_count() > (zoom_open_ ? 1u : 0u);
 #if IMPERIVM_HAVE_NET
   if (net_ != nullptr && session_ != nullptr) {
     // The agreed turns, at their agreed length. Menus do not hold this clock:
@@ -7514,11 +9954,11 @@ void Application::tick_play(platform::Window::Frame& frame) {
     if (net_->done(*session_)) quit_requested_ = true;
   } else
 #endif
-  if (!paused_ && session_ != nullptr && args_.turn_interval > 0 && !menus_hold) {
+  if (local_clock_running()) {
     // Owed time accumulates so that a slow frame catches up instead of
     // silently dropping game time -- which would make the simulation run at a
     // rate that depended on the frame rate, and two machines disagree.
-    owed_ms_ += static_cast<double>(elapsed);
+    owed_ms_ = unlimited ? 0.0 : owed_ms_ + elapsed_ms;
     const double interval = static_cast<double>(args_.turn_interval);
     // **The first turn is owed as the match opens**, not a turn's real time
     // later. `gbr.exe`'s match start (0x00526637) starts its clock
@@ -7539,11 +9979,12 @@ void Application::tick_play(platform::Window::Frame& frame) {
     // to click in, so every order lands after the first turn, as there.
     // Inferred: that nothing reaches the original's pump before its first
     // frame (the match's world has not yet been shown).
-    if (session_->world().turns() == 0) owed_ms_ = std::max(owed_ms_, interval);
+    if (!unlimited && session_->world().turns() == 0) owed_ms_ = std::max(owed_ms_, interval);
     // Capped: after a breakpoint or a drag of the window, do not try to
     // replay a minute of game time in one frame.
     int budget = 8;
-    while (owed_ms_ >= interval && budget-- > 0) {
+    const auto deadline = now + kFastSimulationSlice;
+    while (unlimited ? SDL_GetTicksNS() < deadline : owed_ms_ >= interval && budget-- > 0) {
       // A script waiting on `turn:N` gets exactly that turn: the frame stops
       // there, so the step after it -- a `shot:` or a `hash` -- sees turn N
       // and not whatever the frame's budget ran on to.
@@ -7552,18 +9993,24 @@ void Application::tick_play(platform::Window::Frame& frame) {
         glide_held_ = true;
         break;
       }
-      owed_ms_ -= interval;
+      if (!unlimited) owed_ms_ -= interval;
       run_local_turn();
       // The turn that decides the match is the last one: the end-game screen
       // opens on it and holds the clock. Without this a frame ran out its
       // budget first, and Crossroads ended at turn 2,376, seven turns past
       // the 2,369 `imrun` stops at, on a world whose hash it could not match.
-      if (!reported_outcome_ && session_->match_status().over) {
+      if ((!reported_outcome_ && session_->match_status().over) ||
+          unlimited != unlimited_local_speed() ||
+          (unlimited && (!view_state_.next_map.empty() || !view_state_.adventure_save.empty()))) {
         owed_ms_ = 0.0;
         break;
       }
     }
     if (owed_ms_ > interval * 8) owed_ms_ = 0.0;
+    if (unlimited) {
+      last_ticks_ns_ = SDL_GetTicksNS();
+      glide_held_ = true;
+    }
   } else {
     glide_held_ = true;
   }
@@ -7605,7 +10052,8 @@ void Application::tick_play(platform::Window::Frame& frame) {
   // `sim::match_status(world, viewer)`.
   const core::sim::MatchStatus match =
       networked() ? session_->match_status(local_player_) : session_->match_status();
-  if (match.over && !reported_outcome_) {
+  if (!editor_.active && (match.over || match.human_outcome == core::sim::MatchOutcome::lost) &&
+      !reported_outcome_) {
     reported_outcome_ = true;
     std::printf("\n*** match over: %s ***\n\n",
                 match.human_won ? "you win" : (match.human == core::kNoPlayer ? "decided"
@@ -7619,8 +10067,10 @@ void Application::tick_play(platform::Window::Frame& frame) {
     // leaves the file as it was, which is the shipped rule.
     if (match.human_won) write_campaign_carry();
     if (match.human != core::kNoPlayer) open_endgame_menu(match.human_won);
+  } else if (reported_outcome_ && game_.game_type != 0 && !networked() &&
+             match.human_outcome == core::sim::MatchOutcome::lost && ui_.dialog_count() == 0) {
+    open_endgame_menu(false);
   }
-  draw_status();
 }
 
 /// The fog, once a frame: the light grid fed the camera's rect and the clock,
@@ -7655,6 +10105,20 @@ void Application::refresh_fog() {
 
 /// The info bar, from the selection: recomposited when a turn has run or the
 /// selection has changed, and left alone otherwise.
+void Application::refresh_elimination_status() {
+  const auto seconds = editor_.active || ui_.dialog_count() > (zoom_open_ ? 1u : 0u)
+      ? 0 : core::sim::elimination_countdown(session_->world(), local_player_);
+  if (seconds <= 0) {
+    ui_.set_match_status({});
+    return;
+  }
+  const std::array<std::string, 2> time{std::to_string(seconds / 60),
+                                       std::to_string(seconds % 60)};
+  const auto format = item_label(seconds % 60 < 10
+      ? "You lose after %s1:0%s2 minutes" : "You lose after %s1:%s2 minutes", "");
+  ui_.set_match_status(core::game::substitute(format, time));
+}
+
 void Application::refresh_infobar() {
   if (session_ == nullptr || infobar_ == nullptr) return;
   const std::uint64_t turn = session_->world().turns();
@@ -7699,10 +10163,12 @@ void Application::refresh_infobar() {
       generation == infobar_generation_ && !bars_dirty_) {
     return;
   }
+  if (selection.size() != infobar_selection_ || generation != infobar_generation_) holder_marks_.clear();
   infobar_turn_ = turn;
   infobar_selection_ = selection.size();
   infobar_generation_ = generation;
   bars_dirty_ = false;
+  refresh_groups();
   refresh_cmdbar();
   // The tooltip under a resting pointer follows the buttons it describes.
   if (pointer_x_ >= 0 && ui_.dialog_count() == 0) update_hover(pointer_x_, pointer_y_);
@@ -7710,12 +10176,24 @@ void Application::refresh_infobar() {
   const core::sim::SelectionInfo info = infobar_->describe(local_player_);
   core::ui::BarContent content;
   content.tags = core::ui::SelectionTag::kNone;
-  for (const std::string& tag : info.tags) content.tags |= core::ui::selection_tag_from_name(tag);
+  for (const std::string& tag : info.tags) {
+    const auto selection_tag = core::ui::selection_tag_from_name(tag);
+    if (selection_tag == core::ui::SelectionTag::kArmyHealth) {
+      content.show_health_text = false;
+      if (info.army_health < 0) continue;
+    }
+    content.tags |= selection_tag;
+  }
+  if (!selection.empty() && !info.icon.empty()) content.tags |= core::ui::SelectionTag::kThumbnail;
+  if (!selection.empty() && info.health >= 0) content.tags |= core::ui::SelectionTag::kHealth;
   content.tab = infobar_tab_;
   content.blink = blink_on_;
   content.name = info.name;
   content.thumbnail_path = info.icon;
   content.health = info.health;
+  content.army_health = info.army_health;
+  content.current_health = info.current_health;
+  content.max_health = info.max_health;
   content.values.resize(info.values.size());
   for (std::size_t i = 0; i < info.values.size(); ++i) {
     content.values[i].text = info.values[i].text;
@@ -7762,9 +10240,24 @@ void Application::refresh_infobar() {
     shown.front().frame = core::sim::InfoCell::Frame::train;
   }
   content.queue = cells(shown);
+  if (!content.queue.empty() && !selection.empty()) {
+    const auto& world = session_->world();
+    if (const auto* building = world.find(selection.ids().front())) {
+      const auto rgb = core::expand_x1r5g5b5(world.players().setup(building->state.owner).colour);
+      for (auto& cell : content.queue) cell.owner_colour = core::ui::Color{rgb.red, rgb.green, rgb.blue, 255};
+    }
+  }
   content.holder = cells(info.holder);
   holder_cells_.clear();
   for (std::size_t i = 0; i < info.holder.size(); ++i) {
+    if (info.army_health >= 0) {
+      const auto& world = session_->world();
+      if (const auto* unit = world.find(info.holder[i].object);
+          unit != nullptr && core::sim::PlayerTable::is_valid(unit->state.owner)) {
+        const auto rgb = core::expand_x1r5g5b5(world.players().setup(unit->state.owner).colour);
+        content.holder[i].owner_colour = core::ui::Color{rgb.red, rgb.green, rgb.blue, 255};
+      }
+    }
     const std::uint64_t key = info.holder[i].key;
     holder_cells_.push_back(HolderCell{key, info.holder[i].objects});
     // A marked portrait takes `SelFrameImage` at once (0x006d3ad6).
@@ -7963,6 +10456,41 @@ std::vector<std::string> Application::widget_tooltip(const core::ui::Widget* wid
   return lines;
 }
 
+void Application::update_order_cursor(core::sim::OrderTarget target) {
+  if (!cursor_ || session_ == nullptr || editor_.active) return;
+  auto& world = session_->world();
+  const auto* commands = core::sim::order_command_table(world);
+  SDL_Cursor* shown = cursor_.get();
+  const auto choose = [&](std::string_view cursor) {
+    if (cursor == "move_in_fight" && move_fight_cursor_) return move_fight_cursor_.get();
+    if (cursor == "attack" || cursor == "move_in_fight") return attack_cursor_.get();
+    if (cursor == "do_something" || cursor == "select") return action_cursor_.get();
+    return target_cursor_.get();
+  };
+  if (commands != nullptr && !pending_command_.empty()) {
+    const auto* command = commands->find(pending_command_);
+    if (command != nullptr) shown = choose(command->cursor);
+  } else if (commands != nullptr && target.is_object()) {
+    core::sim::ScriptOrderVerifier verifier(session_->scheduler(), session_->host_context());
+    const bool modifier = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
+    for (const auto actor : session_->selections().player(local_player_).ids()) {
+      if (!core::sim::is_commandable(world, actor, local_player_)) continue;
+      const auto order = core::sim::resolve_default_order(world, *commands, actor, target, modifier, &verifier);
+      if (order.status != core::sim::DefaultOrderStatus::resolved || order.def == nullptr) continue;
+      if (!order.def->cursor.empty()) {
+        shown = choose(order.def->cursor);
+        break;
+      }
+      if (order.command == "tribute") {
+        shown = action_cursor_.get();
+        break;
+      }
+    }
+  }
+  if (shown == nullptr) shown = cursor_.get();
+  if (SDL_GetCursor() != shown) SDL_SetCursor(shown);
+}
+
 /// What the pointer at `(x, y)` is over: a highlighted button and a tooltip.
 void Application::update_hover(std::int32_t x, std::int32_t y) {
   pointer_x_ = x;
@@ -7974,6 +10502,13 @@ void Application::update_hover(std::int32_t x, std::int32_t y) {
   std::string over;
   if (index >= 0 && static_cast<std::size_t>(index) < buttons_.size()) {
     over = buttons_[static_cast<std::size_t>(index)].name;
+  }
+  if (ui_.dialog_count() == 0 && index < 0 && ui_.widget_at(x, y) == nullptr &&
+      x >= 0 && y >= 0 && x < camera_.width && y < camera_.height && !front_mode_) {
+    auto& world = session_->world();
+    update_order_cursor({camera_.unproject(x, y), world_view_.pick(world, camera_, x, y)});
+  } else if (cursor_) {
+    SDL_SetCursor(cursor_.get());
   }
   if (over != hovered_button_) {
     hovered_button_ = over;
@@ -8073,6 +10608,134 @@ void Application::press_button(std::int32_t index, core::sim::CommandBar::Keys k
       std::printf("command: %s is not offered\n", name.c_str());
       break;
   }
+  bars_dirty_ = true;
+}
+
+void Application::issue_default_order_at(core::sim::OrderTarget target,
+                                         core::sim::CommandBar::Keys keys) {
+  core::sim::World& world = session_->world();
+  if (keys.ctrl && !vfs_.contains("menuini/selectmap.ini")) {
+    const auto* heroes = core::sim::hero_system_of(world);
+    const auto selected = session_->selections().player(local_player_).ids();
+    if (heroes != nullptr && heroes->is_hero(target.object) && !selected.empty() &&
+        std::all_of(selected.begin(), selected.end(), [&world](core::ObjectId id) {
+          const auto* unit = world.find(id);
+          return unit != nullptr && unit->state.is_held();
+        })) {
+      keys.ctrl = false;
+    }
+  }
+#if IMPERIVM_HAVE_NET
+  if (net_ != nullptr) {
+    // An order, for the turn every peer agrees on, over what is selected
+    // now: the selection is this screen's and travels with the order.
+    core::sim::NetOrder order;
+    const std::span<const core::ObjectId> selected =
+        session_->selections().player(local_player_).ids();
+    order.actors.assign(selected.begin(), selected.end());
+    order.target = target;
+    order.mode = keys.shift ? core::sim::OrderMode::append : core::sim::OrderMode::replace;
+    order.modifier = keys.ctrl;
+    if (!order.actors.empty()) {
+      const auto* commands = core::sim::order_command_table(world);
+      const auto* queues = core::sim::command_system(world);
+      if (commands != nullptr && queues != nullptr) {
+        // Use the same local order preview as the cursor. The marker responds
+        // to the click while the order itself runs on the agreed turn.
+        core::sim::ScriptOrderVerifier verifier(session_->scheduler(), session_->host_context());
+        for (const auto actor : order.actors) {
+          if (!core::sim::is_commandable(world, actor, local_player_)) continue;
+          const auto resolved = core::sim::resolve_default_order(
+              world, *commands, actor, target, keys.ctrl, &verifier);
+          if (resolved.shows_move_feedback(world, target) &&
+              queues->command_enabled(world, actor, *resolved.def)) {
+            show_move_feedback(target.point);
+            break;
+          }
+        }
+      }
+      net_->queue(std::move(order));
+      // Acknowledged as it is given, on this screen only: the original
+      // speaks in its input layer, not when the turn runs.
+      acknowledge_order();
+    }
+    return;
+  }
+#endif
+  const core::sim::CommandTable* commands = core::sim::order_command_table(world);
+  if (commands == nullptr) return;
+  core::sim::ScriptOrderVerifier verifier(session_->scheduler(), session_->host_context());
+  const core::sim::OrderReport report = core::sim::issue_default_order(
+      world, *commands, session_->selections(), target,
+      keys.shift ? core::sim::OrderMode::append : core::sim::OrderMode::replace, keys.ctrl,
+      local_player_, &verifier);
+  std::printf("order: %zu issued, %zu unresolved, %zu blocked\n", report.issued,
+              report.unresolved, report.blocked);
+  if (report.ground_move) show_move_feedback(target.point);
+  if (report.issued > 0) acknowledge_order();
+  if (report.issued > 0) {
+    const std::span<const core::ObjectId> selected =
+        session_->selections().player(local_player_).ids();
+    if (!selected.empty()) print_queue(selected.front());
+  }
+  // A blocked click does nothing on screen, so say what blocked it: the
+  // candidate whose `verify=` could not be answered.
+  if (report.blocked > 0) {
+    for (const core::ObjectId actor : session_->selections().player(local_player_).ids()) {
+      const core::sim::DefaultOrder why =
+          core::sim::resolve_default_order(world, *commands, actor, target, keys.ctrl, &verifier);
+      if (why.status != core::sim::DefaultOrderStatus::blocked) continue;
+      std::printf("order: blocked by %.*s%s%s\n", static_cast<int>(why.blocked_by.size()),
+                  why.blocked_by.data(), verifier.last_trap().empty() ? "" : ", whose verifier trapped at ",
+                  verifier.last_trap().c_str());
+      if (verifier.missing() > 0) std::printf("order: %zu verify script(s) not in the library\n", verifier.missing());
+      break;
+    }
+  }
+  std::fflush(stdout);
+}
+
+void Application::aim_pending_command(core::sim::OrderTarget target,
+                                      core::sim::CommandBar::Keys keys) {
+#if IMPERIVM_HAVE_NET
+  if (net_ != nullptr) {
+    core::sim::NetOrder order;
+    const std::span<const core::ObjectId> selected =
+        session_->selections().player(local_player_).ids();
+    order.actors.assign(selected.begin(), selected.end());
+    order.kind = core::sim::NetOrderKind::command;
+    order.command = pending_command_;
+    order.aimed = true;
+    order.target = target;
+    // Shift is the append, Ctrl the `bModifier`: two flags, as the
+    // original's bar writes them (0x005e39f0) and its wire packs them;
+    // and Ctrl on a train row, its count, read here at the click.
+    const core::sim::CommandBar::Flags flags =
+        cmdbar_->flags(local_player_, pending_command_, keys);
+    order.mode = flags.append ? core::sim::OrderMode::append : core::sim::OrderMode::replace;
+    order.modifier = flags.modifier;
+    order.repeat = flags.repeat;
+    if (!order.actors.empty() && order.command == "move") show_move_feedback(target.point);
+    net_->queue(std::move(order));
+    acknowledge_order();
+    std::printf("command: %s queued at the target\n", pending_command_.c_str());
+    pending_command_.clear();
+    bars_dirty_ = true;
+    return;
+  }
+#endif
+  const bool aimed = cmdbar_->aim(local_player_, pending_command_, target,
+                                  keys);
+  std::printf("command: %s %s\n", pending_command_.c_str(),
+              aimed ? "issued at the target" : "no longer offered");
+  if (aimed) acknowledge_order();
+  if (aimed && pending_command_ == "move") show_move_feedback(target.point);
+  if (aimed) {
+    const std::span<const core::ObjectId> selected =
+        session_->selections().player(local_player_).ids();
+    if (!selected.empty()) print_queue(selected.front());
+  }
+  pending_command_.clear();
   bars_dirty_ = true;
 }
 
@@ -8255,6 +10918,7 @@ bool Application::start_map() {
 // --------------------------------------------------------------------------
 
 bool Application::is_editor_pane(const core::ui::Dialog& dialog) noexcept {
+  if (dialog.screen().name == "MiniMap") return true;
   // Every editor screen but the save dialog is a tool window over the map.
   const std::string& path = dialog.screen().path;
   std::string folded;
@@ -8338,6 +11002,20 @@ void Application::start_editor() {
   editor_ = Editor{};
   editor_.active = true;
   editor_.object_ids = session_->populated().object_ids;
+  if (fold_name(container_.path().filename().string()) == "newmap.bfhp") {
+    auto& game = editor_document_text("game.xml");
+    const core::XmlEdit start[] = {{"start_player", "0"}};
+    game = core::xml_set_attributes(game, "game/properties", start);
+    auto& players = session_->world().players();
+    for (std::size_t i = 0; i < kPlayerColours.size(); ++i) {
+      const auto colour = kPlayerColours[i];
+      players.setup(static_cast<core::PlayerId>(i)).colour = colour;
+      auto& xml = editor_document_text("player" + std::to_string(i) + ".xml");
+      const std::string value = std::to_string(colour);
+      const core::XmlEdit edit[] = {{"color", value}};
+      xml = core::xml_set_attributes(xml, "playerdata", edit);
+    }
+  }
   paused_ = true;
   ui_.show_bars(false);
   // The five blank templates store the terrain at four bits a cell, which
@@ -8377,26 +11055,10 @@ void Application::start_editor() {
       editor_.areas.push_back(std::move(entry));
     }
   }
-  // The palette, at the right as the original's floating dialog opens; the
-  // tool's pane docks where `SettingsPosCtl` stands (8, 253).
-  core::ui::Dialog* palette = open_menu(
-      "editorini/MapToolsDlg.ini", [this](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
-        using Kind = core::ui::DialogEvent::Kind;
-        if ((event.kind == Kind::kSelect || event.kind == Kind::kActivate) && event.widget == "Browser") {
-          if (event.index < 0 || static_cast<std::size_t>(event.index) >= editor_.rows.size()) return;
-          editor_choose(editor_.rows[static_cast<std::size_t>(event.index)]);
-          (void)menu;
-          return;
-        }
-        if (event.kind == Kind::kCommand && event.id == 0x5000) editor_toggle_collapse(&menu);
-        if (event.kind == Kind::kCommand && event.id == 0x100BB) return;
-      });
-  if (palette == nullptr) return;
-  editor_.palette = palette;
-  ui_.place_dialog(palette, 1024 - 8 - palette->screen().design.width, 8);
-  palette->set_text("Caption2", "");
-  // The Adventure Palette beside it, at the left.
-  open_explorer();
+  open_editor_bars();
+  open_editor_palette();
+  if (!vfs_.contains("menuini/selectmap.ini")) open_editor_minimap();
+  else open_explorer();
   // The builder ends on Edit objects (0x004a36e0).
   for (std::size_t i = 0; i < editor_.nodes.size(); ++i) {
     if (editor_.nodes[i].is_tool && editor_.nodes[i].tool == EditorTool::kEdit) {
@@ -8413,7 +11075,6 @@ void Application::start_editor() {
     if (selection.size() > 0) {
       editor_.selected = selection.ids().front();
       if (const core::sim::WorldObject* object = session_->world().find(editor_.selected)) {
-        editor_.drag_from = object->state.position;
         look_x_ = object->state.position.x;
         look_y_ = object->state.position.y;
         look_pending_ = true;
@@ -8423,6 +11084,223 @@ void Application::start_editor() {
   std::printf("editor:       %zu nodes in the palette, %zu objects on the map, %zu areas; %zu shortcuts\n",
               editor_.nodes.size(), session_->world().objects().size(), editor_.areas.size(),
               editor_.keys.size());
+}
+
+void Application::open_editor_file_picker(bool adventure) {
+  std::vector<std::filesystem::path> paths;
+  std::vector<std::string> names;
+  const auto list = [&](const std::filesystem::path& directory) {
+    for (const auto& row : scan_containers(directory)) {
+      paths.push_back(row.path);
+      names.push_back(row.path.stem().string());
+    }
+  };
+  list(vfs_.root() / (adventure ? "Adventures" : "Scenarios"));
+  if (!user_dir_is_installation_ && !adventure) list(editor_maps_directory());
+  auto* dialog = open_menu("editorini/OpenDlg.ini",
+      [this, paths = std::move(paths)](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+        using Kind = core::ui::DialogEvent::Kind;
+        if (event.kind == Kind::kEscape || (event.kind == Kind::kCommand && event.id == 0x1003)) {
+          close_menu(&menu);
+          return;
+        }
+        if (event.kind != Kind::kCommand || event.id != 0x1001) return;
+        const auto row = menu.selected("List");
+        if (row < 0 || static_cast<std::size_t>(row) >= paths.size()) return;
+        const std::string path = gamedata::container_relative(vfs_.root(), paths[row]);
+        args_.edit = true;
+        (void)play_from_front(path, -1);
+      });
+  if (dialog == nullptr) return;
+  dialog->set_text("Caption", item_label(adventure ? "Open adventure" : "Open map", ""));
+  dialog->set_items("List", std::move(names));
+}
+
+void Application::open_editor_palette() {
+  if (palette_dialog() != nullptr) return;
+  // The palette, at the right as the original's floating dialog opens; the
+  // tool's pane docks where `SettingsPosCtl` stands (8, 253).
+  core::ui::Dialog* palette = open_menu(
+      "editorini/MapToolsDlg.ini", [this](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+        using Kind = core::ui::DialogEvent::Kind;
+        if ((event.kind == Kind::kSelect || event.kind == Kind::kActivate) && event.widget == "Browser") {
+          if (event.index < 0 || static_cast<std::size_t>(event.index) >= editor_.rows.size()) return;
+          editor_choose(editor_.rows[static_cast<std::size_t>(event.index)]);
+          (void)menu;
+          return;
+        }
+        if (event.kind == Kind::kCommand && event.id == 0x5000) editor_toggle_collapse(&menu);
+        if (event.kind == Kind::kCommand && event.widget == "Close") {
+          close_menu(editor_.tool_pane);
+          editor_.tool_pane = nullptr;
+          editor_.collapsed.erase(&menu);
+          editor_.palette = nullptr;
+          close_menu(&menu);
+        }
+      });
+  if (palette == nullptr) return;
+  editor_.palette = palette;
+  const auto canvas = ui_.canvas_rect();
+  const auto design = palette->screen().design;
+  const auto available = std::max(250, window_.pixel_height() - 176);
+  if (design.height > available) palette->resize(design.width, available);
+  ui_.place_dialog(palette, 8 - canvas.x, 88 - canvas.y);
+  palette->set_text("Caption2", "");
+  refresh_editor_palette();
+  if (editor_.chosen >= 0) open_editor_pane(editor_.nodes[static_cast<std::size_t>(editor_.chosen)]);
+}
+
+void Application::open_editor_minimap() {
+  if (editor_.minimap != nullptr) {
+    close_menu(editor_.minimap);
+    editor_.minimap = nullptr;
+    return;
+  }
+  auto* dialog = open_menu("commonini/Minimap.ini",
+      [this](const core::ui::DialogEvent& event, core::ui::Dialog& menu) {
+        if (event.kind == core::ui::DialogEvent::Kind::kClick && event.widget == "Area") {
+          const auto rect = menu.widget_rect("Area");
+          if (rect.width <= 0 || rect.height <= 0) return;
+          const auto& terrain = world_.terrain();
+          look_x_ = static_cast<std::int32_t>(static_cast<std::int64_t>(event.x) *
+                                              terrain.width() * terrain.cell_size() / rect.width);
+          look_y_ = static_cast<std::int32_t>(static_cast<std::int64_t>(event.y) *
+                                              terrain.height() * terrain.cell_size() / rect.height);
+          look_pending_ = true;
+        } else if (event.kind == core::ui::DialogEvent::Kind::kCommand && event.widget == "Close") {
+          editor_.collapsed.erase(&menu);
+          open_editor_minimap();
+        } else if (event.kind == core::ui::DialogEvent::Kind::kCommand && event.widget == "Collapse") {
+          editor_toggle_collapse(&menu);
+        }
+      });
+  if (dialog == nullptr) return;
+  editor_.minimap = dialog;
+  editor_.minimap_dirty = true;
+  dialog->set_text("Caption", item_label("Map", ""));
+  ui_.place_dialog(dialog, 1024 - dialog->screen().design.width, 80);
+}
+
+void Application::refresh_editor_minimap() {
+  auto* dialog = editor_.minimap;
+  if (dialog == nullptr || editor_.collapsed.contains(dialog)) return;
+  if (!editor_.minimap_dirty && (!editor_.minimap_ground_dirty || editor_.painting)) return;
+  const auto rect = dialog->widget_rect("Area");
+  auto& ground = editor_.minimap_ground;
+  const auto& terrain = world_.terrain();
+  const auto width = terrain.width() * terrain.cell_size();
+  const auto height = terrain.height() * terrain.cell_size();
+  const auto divisor = std::clamp(width / 1024u, 8u, 32u);
+  if (ground.empty() || (editor_.minimap_ground_dirty && !editor_.painting)) {
+    map_.compose_zoom(divisor, ground);
+    editor_.minimap_ground_dirty = false;
+  }
+  editor_.minimap_dirty = false;
+  if (!ground.empty() && rect.width > 0 && rect.height > 0) {
+    core::ui::Canvas canvas(rect.width, rect.height);
+    const core::ui::Rect full{0, 0, rect.width, rect.height};
+    canvas.blit_scaled(ground, full, full);
+    const auto& world = session_->world();
+    for (const auto& object : world.objects()) {
+      const auto& state = object.state;
+      if (state.is_held() || (!state.flags.is_unit && !state.flags.is_building) ||
+          state.position.x < 0 || state.position.y < 0 ||
+          !core::sim::PlayerTable::is_valid(state.owner)) continue;
+      const auto rgb = core::expand_x1r5g5b5(world.players().setup(state.owner).colour);
+      const auto x = static_cast<int>(static_cast<std::int64_t>(state.position.x) * rect.width / width);
+      const auto y = static_cast<int>(static_cast<std::int64_t>(state.position.y) * rect.height / height);
+      const int size = state.flags.is_building ? 3 : 2;
+      canvas.fill_rect({x, y, size, size}, {rgb.red, rgb.green, rgb.blue, 255});
+    }
+    editor_.minimap_picture.width = rect.width;
+    editor_.minimap_picture.height = rect.height;
+    editor_.minimap_picture.rgba.assign(canvas.pixels().begin(), canvas.pixels().end());
+    dialog->set_bitmap("Area", &editor_.minimap_picture);
+  }
+}
+
+void Application::open_editor_bars() {
+  using Kind = core::ui::DialogEvent::Kind;
+  ui_.set_viewport(static_cast<std::uint32_t>(window_.pixel_width()),
+                   static_cast<std::uint32_t>(window_.pixel_height()));
+  open_menu("editorini/CmdbarEditor.ini",
+      [this](const core::ui::DialogEvent& event, core::ui::Dialog&) {
+        if (event.kind != Kind::kCommand) return;
+        switch (event.id) {
+          case 0x1010: (void)play_from_front("Packs/newmap.BFHP", -1); break;
+          case 0x1011: (void)play_from_front("Packs/emptyadv.bfhp", -1); break;
+          case 0x1012: open_editor_file_picker(true); break;
+          case 0x1013: open_editor_file_picker(false); break;
+          case 0x1014:
+          case 0x1015: open_editor_save_dialog(); break;
+          case 0x1016: {
+            if (editor_playtests_.path.empty()) {
+              std::error_code error;
+              const auto scratch = user_dir_ / ("editor-tests-" + std::to_string(SDL_GetTicksNS()));
+              if (!std::filesystem::create_directory(scratch, error)) {
+                std::printf("editor: could not create a playtest directory: %s\n", error.message().c_str());
+                break;
+              }
+              editor_playtests_.path = scratch;
+            }
+            const auto path = editor_playtests_.path / (std::to_string(SDL_GetTicksNS()) + ".bfhp");
+            if (!editor_save(path)) break;
+            const auto index = SDL_atoi(gamedata::map_number(map_directory_).c_str());
+            const auto camera_position = camera_.centre();
+            const auto origin = editor_.origin_stem.empty() ? container_.path().stem().string()
+                                                            : editor_.origin_stem;
+            close_all_menus();
+            editor_ = Editor{};
+            args_.edit = false;
+            paused_ = false;
+            dragging_ = false;
+            owed_ms_ = 0.0;
+            turns_run_ = 0;
+            if (play_from_front(path.string(), index)) {
+              editor_playtest_ = EditorPlaytest{path, index, origin, camera_position};
+              look_x_ = camera_position.x;
+              look_y_ = camera_position.y;
+              look_pending_ = true;
+            }
+            break;
+          }
+          case 0x1017: return_to_front(); break;
+        }
+      });
+  auto* bottom = open_menu("editorini/InfobarEditor.ini",
+      [this](const core::ui::DialogEvent& event, core::ui::Dialog&) {
+        if (event.kind != Kind::kCommand) return;
+        switch (event.id) {
+          case 0x1234: {
+            const char* next = season_ == core::Season::spring ? "summer" :
+                               season_ == core::Season::summer ? "autumn" :
+                               season_ == core::Season::autumn ? "winter" : "spring";
+            auto& game = editor_document_text("game.xml");
+            const core::XmlEdit edit[] = {{"season", next}};
+            game = core::xml_set_attributes(game, "game/properties", edit);
+            editor_switch_map(SDL_atoi(gamedata::map_number(map_directory_).c_str()));
+            break;
+          }
+          case 0x1001: open_editor_palette(); break;
+          case 0x1002: open_editor_minimap(); break;
+          case 0x1003: if (editor_.explorer == nullptr) open_explorer(); else close_explorer(); break;
+          case 0x1004:
+            if (editor_.selected != core::kNoObject) open_object_properties({editor_.selected});
+            break;
+          case 0x1005:
+            editor_.windows_hidden = !editor_.windows_hidden;
+            for (auto* pane : editor_windows()) {
+              const auto rect = pane->rect();
+              const auto canvas = ui_.canvas_rect();
+              ui_.place_dialog(pane, rect.x - canvas.x + (editor_.windows_hidden ? 100000 : -100000),
+                               rect.y - canvas.y);
+            }
+            break;
+        }
+      });
+  if (bottom != nullptr) {
+    bottom->set_enabled("MapWizard", false);
+  }
 }
 
 /// The palette's tree, in the order the exe builds it (0x004a29a0):
@@ -8584,6 +11462,25 @@ void Application::build_editor_tree() {
     node.tool = EditorTool::kEdit;
     node.pane = "editorini/DefaultTool.ini";
   }
+  // Keep the authored category paths for translations and tool lookup.
+  // The palette groups those categories beneath one expandable Tools row.
+  editor_.tools_root = add("Tools", -1);
+  auto& tools = editor_.nodes[editor_.tools_root];
+  tools.expanded = true;
+  const auto add_category = [&](std::int32_t index, std::int32_t parent) {
+    editor_.nodes[index].parent = parent;
+    editor_.nodes[parent].children.push_back(index);
+  };
+  add_category(by_path.at("Delete decorations"), by_path.at("Decorations"));
+  for (const auto* category : {"Terrains", "Height", "Decorations", "Structures",
+                              "Units", "Area", "Edit objects"}) {
+    if (const auto found = by_path.find(category); found != by_path.end()) {
+      add_category(found->second, editor_.tools_root);
+    }
+  }
+  for (std::int32_t index = 0; index < editor_.tools_root; ++index) {
+    if (editor_.nodes[index].parent < 0) add_category(index, editor_.tools_root);
+  }
   // Within the class tree, branches before leaves in name order, as a tree
   // control shows them; the native roots and their children stay in the
   // order the exe inserted them.
@@ -8600,7 +11497,7 @@ void Application::build_editor_tree() {
     if (!node.class_id.empty()) return true;
     return std::any_of(node.children.begin(), node.children.end(), in_class_tree);
   };
-  for (std::size_t i = 0; i < editor_.nodes.size(); ++i) {
+  for (std::size_t i = 0; i < static_cast<std::size_t>(editor_.tools_root); ++i) {
     EditorNode& node = editor_.nodes[i];
     if (!node.children.empty() && node.tool != EditorTool::kDecor && node.tool != EditorTool::kTerrain &&
         node.path.rfind("Decorations", 0) != 0 && node.path.rfind("Height", 0) != 0 &&
@@ -8620,26 +11517,48 @@ void Application::refresh_editor_palette() {
   if (palette == nullptr) return;
   editor_.rows.clear();
   std::vector<std::string> items;
+  std::vector<std::uint8_t> depths;
+  std::vector<std::uint8_t> tree_flags;
+  std::vector<std::uint32_t> ancestor_lines;
   std::int32_t selected = -1;
-  const std::function<void(std::int32_t, int)> walk = [&](std::int32_t index, int depth) {
+  const std::function<void(std::int32_t, int, std::uint32_t, bool, bool)> walk =
+      [&](std::int32_t index, int depth, std::uint32_t ancestors, bool previous, bool next) {
     const EditorNode& node = editor_.nodes[static_cast<std::size_t>(index)];
-    std::string text(static_cast<std::size_t>(depth) * 2, ' ');
-    text += node.children.empty() ? "  " : (node.expanded ? "- " : "+ ");
-    text += node.label;
     if (index == editor_.chosen) selected = static_cast<std::int32_t>(items.size());
-    items.push_back(std::move(text));
+    items.push_back(node.label);
+    depths.push_back(static_cast<std::uint8_t>(std::clamp(depth, 0, 255)));
+    std::uint8_t flags = 0;
+    if (!node.children.empty()) flags |= core::ui::WidgetState::kItemTreeBranch;
+    if (node.expanded) flags |= core::ui::WidgetState::kItemTreeExpanded;
+    if (previous) flags |= core::ui::WidgetState::kItemTreePreviousSibling;
+    if (next) flags |= core::ui::WidgetState::kItemTreeNextSibling;
+    tree_flags.push_back(flags);
+    ancestor_lines.push_back(ancestors);
     editor_.rows.push_back(index);
     if (node.expanded) {
-      for (const std::int32_t child : node.children) walk(child, depth + 1);
+      for (std::size_t child = 0; child < node.children.size(); ++child) {
+        std::uint32_t child_ancestors = ancestors;
+        if (next && depth < 32) child_ancestors |= std::uint32_t{1} << depth;
+        walk(node.children[child], depth + 1, child_ancestors, child > 0,
+             child + 1 < node.children.size());
+      }
     }
   };
+  std::vector<std::int32_t> roots;
   for (std::size_t i = 0; i < editor_.nodes.size(); ++i) {
-    if (editor_.nodes[i].parent < 0) walk(static_cast<std::int32_t>(i), 0);
+    if (editor_.nodes[i].parent < 0) roots.push_back(static_cast<std::int32_t>(i));
+  }
+  for (std::size_t i = 0; i < roots.size(); ++i) {
+    walk(roots[i], 0, 0, i > 0, i + 1 < roots.size());
   }
   // The list keeps its place: `select` scrolls the chosen row into view,
   // which would drag the list away from a branch just unfolded above it.
   const std::int32_t scroll = palette->content().state("Browser").scroll;
   palette->set_items("Browser", std::move(items));
+  core::ui::WidgetState& browser = palette->content().state("Browser");
+  browser.item_depths = std::move(depths);
+  browser.item_tree_flags = std::move(tree_flags);
+  browser.item_tree_ancestor_lines = std::move(ancestor_lines);
   palette->select("Browser", selected);
   palette->content().state("Browser").scroll =
       std::min(scroll, std::max(0, static_cast<std::int32_t>(editor_.rows.size()) - 1));
@@ -8655,6 +11574,10 @@ void Application::editor_choose(std::int32_t index) {
   EditorNode& node = editor_.nodes[static_cast<std::size_t>(index)];
   if (!node.children.empty()) node.expanded = !node.expanded;
   if (node.is_tool) {
+    editor_drop();
+    editor_.dragging = false;
+    editor_.selection_start.reset();
+    editor_.placement_start.reset();
     editor_.chosen = index;
     editor_.tool = node.tool;
     editor_.placing = node.class_id;
@@ -8883,6 +11806,14 @@ platform::WorldView::Marks Application::marks_for(const core::sim::WorldObject& 
   constexpr std::int32_t kWhite = 0x7FFF;
   constexpr std::int32_t kYellow = 0x7FE0;
 
+  if (editor_.active) {
+    if (editor_.tool == EditorTool::kEdit && selection.contains(object.id)) {
+      marks.ring = kWhite;
+      marks.selection_radius = std::max(klass.selection_radius, std::max(12, klass.radius));
+    }
+    return marks;
+  }
+
   if (klass.selection_radius != kNoRing && !object.state.flags.is_building) {
     const bool selected = selection.contains(object.id);
     if (object.state.flags.is_unit) {
@@ -8929,13 +11860,125 @@ platform::WorldView::Marks Application::marks_for(const core::sim::WorldObject& 
 /// interface's frames and a debug cross, and no band. What is drawn here is
 /// the plainest reading: the corners the drag already keeps, in the white
 /// the original rings a selected unit with.
+void Application::show_move_feedback(core::sim::Point point) {
+  move_feedback_point_ = point;
+  move_feedback_at_ = SDL_GetTicks();
+  move_feedback_drawn_ = false;
+}
+
+void Application::draw_move_feedback() {
+  if (session_->selections().player(local_player_).empty()) move_feedback_at_ = 0;
+  if (move_feedback_at_ == 0) return;
+  // Feedback.ent.xml lays out seven 100 ms frames at this ground offset.
+  const auto row = static_cast<std::uint32_t>((SDL_GetTicks() - move_feedback_at_) / 100);
+  const auto* frame = move_feedback_.at(row, 0);
+  if (frame == nullptr || !frame->region.valid()) return;
+  const auto point = camera_.project(move_feedback_point_);
+  renderer_.draw(frame->region, static_cast<float>(point.x + frame->left - 29),
+                  static_cast<float>(point.y + frame->top - 33), move_feedback_.neutral);
+  if (!move_feedback_drawn_ && !args_.input.empty()) {
+    std::printf("feedback:     ground move at %d, %d\n", move_feedback_point_.x,
+                move_feedback_point_.y);
+    move_feedback_drawn_ = true;
+  }
+}
+
+void Application::draw_catapult_preview() {
+  if (pending_command_ != "build_catapult" || pointer_x_ < 0 || pointer_y_ < 0 ||
+      ui_.dialog_count() != 0 || ui_.widget_at(pointer_x_, pointer_y_) != nullptr ||
+      ui_.button_at(pointer_x_, pointer_y_) >= 0) return;
+
+  auto& world = session_->world();
+  const auto* graph = world.class_graph();
+  const auto* commands = core::sim::command_system(world);
+  if (graph == nullptr || commands == nullptr || install_ == nullptr) return;
+
+  const auto site = camera_.unproject(pointer_x_, pointer_y_);
+  std::vector<const core::sim::WorldObject*> builders;
+  for (const auto id : session_->selections().player(local_player_).ids()) {
+    const auto* unit = world.find(id);
+    if (unit != nullptr && unit->state.health > 0 && commands->command_enabled(world, id, pending_command_)) {
+      builders.push_back(unit);
+    }
+  }
+  if (builders.empty()) return;
+
+  // BuildCatapult counts the races of the closest eligible builders.
+  const auto distance = [site](const auto* unit) {
+    const auto dx = std::int64_t{unit->state.position.x} - site.x;
+    const auto dy = std::int64_t{unit->state.position.y} - site.y;
+    return dx * dx + dy * dy;
+  };
+  std::stable_sort(builders.begin(), builders.end(),
+                   [&](const auto* a, const auto* b) { return distance(a) < distance(b); });
+  int max_builders = static_cast<int>(builders.size());
+  if (const auto* env = core::sim::env_of(world)) (void)env->constant("CatapultMaxUnits", max_builders);
+  std::array<int, core::sim::kRaceCount> votes{};
+  for (int i = 0; i < max_builders && static_cast<std::size_t>(i) < builders.size(); ++i) {
+    const int race = core::sim::class_race_from_name(graph->property(builders[i]->class_index, "race"));
+    if (race >= 0 && race < core::sim::kRaceCount) ++votes[static_cast<std::size_t>(race)];
+  }
+  const auto race = std::max_element(votes.begin(), votes.end()) - votes.begin();
+  const auto name = core::sim::catapult_class_for_race(static_cast<int>(race));
+  const auto klass = graph->lookup(name);
+  if (klass == core::kNoClass) return;
+  int range = 0;
+  int min_range = 0;
+  (void)core::parse_int(graph->property(klass, "range"), range);
+  (void)core::parse_int(graph->property(klass, "min_range"), min_range);
+  const auto* movement = core::sim::movement_system(world);
+  const bool clear = movement == nullptr || movement->grid().empty() || movement->grid().passable_3x3(site);
+  const platform::Rgba tint = clear ? platform::Rgba{1.0f, 0.88f, 0.58f, 0.9f}
+                                    : platform::Rgba{1.0f, 0.38f, 0.27f, 0.9f};
+  const auto ring = [&](int radius, bool dashed) {
+    if (radius <= 0) return;
+    constexpr int segments = 96;
+    auto previous = camera_.project({site.x + radius, site.y});
+    for (int i = 1; i <= segments; ++i) {
+      const double angle = 2 * std::numbers::pi * i / segments;
+      const auto next = camera_.project({site.x + static_cast<int>(std::lround(radius * std::cos(angle))),
+                                         site.y + static_cast<int>(std::lround(radius * std::sin(angle)))});
+      if (!dashed || i % 2 == 0) {
+        trace_line({previous.x, previous.y}, {next.x, next.y}, [&](int x, int y) {
+          if (x >= 0 && x < camera_.width && y >= 0 && y < camera_.height)
+            renderer_.fill_rect(static_cast<float>(x), static_cast<float>(y), 2, 2, tint);
+        });
+      }
+      previous = next;
+    }
+  };
+  ring(range, false);
+  ring(min_range, true);
+
+  const std::string stem = std::string(name) + "_Placing";
+  const std::string directory = "Visuals/" + stem + "/";
+  const std::string path = directory + (clear ? "Catapult_White.rle.mmp" : "Catapult_Red.rle.mmp");
+  auto [preview, added] = catapult_previews_.try_emplace(path);
+  if (added) {
+    const auto sheet = core::RleImage::parse(platform::as_core_bytes(vfs_.read(path)));
+    if (sheet.ok()) platform::upload_sprite(renderer_, *sheet, vfs_.pixel_store(), preview->second);
+  }
+  const auto* frame = preview->second.at(0, 0);
+  const auto* entity = install_->entities().resolve(directory + stem + ".ent.xml");
+  if (frame != nullptr && frame->region.valid() && entity != nullptr && !entity->layers().empty()) {
+    const auto point = camera_.project(site);
+    const auto& layer = entity->layers().front();
+    renderer_.draw(frame->region, static_cast<float>(point.x + layer.offsetx + frame->left),
+                   static_cast<float>(point.y + layer.offsety + frame->top), preview->second.neutral,
+                   {1.0f, 1.0f, 1.0f, 0.75f});
+  }
+}
+
 void Application::draw_band() {
   band_drawn_ = false;
-  if (!band_select_) return;
-  const std::int32_t left = std::min(band_x0_, band_x1_);
-  const std::int32_t top = std::min(band_y0_, band_y1_);
-  const std::int32_t right = std::max(band_x0_, band_x1_);
-  const std::int32_t bottom = std::max(band_y0_, band_y1_);
+  if (!band_select_ && !editor_.placement_start && !editor_.selection_start) return;
+  const auto start = editor_.selection_start.value_or(
+      editor_.placement_start.value_or(platform::ScreenPoint{band_x0_, band_y0_}));
+  auto end = platform::ScreenPoint{band_x1_, band_y1_};
+  if (editor_.placement_start) end = editor_.placement_end;
+  if (editor_.selection_start) end = editor_.selection_end;
+  const auto [left, right] = std::minmax(start.x, end.x);
+  const auto [top, bottom] = std::minmax(start.y, end.y);
   // A press that has not moved is a click, not a band (the release treats
   // anything under four pixels so).
   if (right - left < 4 && bottom - top < 4) return;
@@ -9387,6 +12430,7 @@ void Application::object_properties_event(const core::ui::DialogEvent& event, co
         const auto owner = static_cast<core::PlayerId>(std::clamp(row, 0, static_cast<int>(core::sim::kPlayerCount) - 1));
         each([&](core::ObjectId object, PropertyEdits& edits) {
           (void)world.set_owner(object, owner);
+          editor_.minimap_dirty = true;
           edits.player = static_cast<std::int32_t>(owner) + 1;
         });
         return;
@@ -10010,7 +13054,6 @@ void Application::explorer_choose(std::int32_t index) {
       const auto id = static_cast<core::ObjectId>(std::atoi(node.key.c_str()));
       if (const core::sim::WorldObject* object = session_->world().find(id)) {
         editor_.selected = id;
-        editor_.drag_from = object->state.position;
         core::sim::Selection& selection = session_->selections().player(local_player_);
         selection.clear();
         selection.add(id);
@@ -10114,7 +13157,6 @@ void Application::open_group_properties(const std::string& name) {
             const core::sim::WorldObject* object = world.find(id);
             if (object == nullptr) return;
             editor_.selected = id;
-            editor_.drag_from = object->state.position;
             core::sim::Selection& selection = session_->selections().player(local_player_);
             selection.clear();
             selection.add(id);
@@ -10211,7 +13253,8 @@ std::vector<core::ui::Dialog*> Application::editor_windows() {
   // here, which is the point of asking the stack rather than a list.
   for (std::size_t i = 0; i < ui_.dialog_count(); ++i) {
     core::ui::Dialog* dialog = ui_.dialog(i);
-    if (dialog == nullptr || !is_editor_pane(*dialog)) continue;
+    if (dialog == nullptr || !is_editor_pane(*dialog) ||
+        dialog->screen().name == "CmdbarEditor" || dialog->screen().name == "InfobarEditor") continue;
     if (dialog == editor_.tool_pane || dialog == editor_.explorer_pane ||
         dialog == editor_.props_sheet) {
       continue;
@@ -10260,7 +13303,12 @@ void Application::redock_windows() {
     if (editor_.tool_pane->screen().path.find("AdvArea") != std::string::npos) {
       ui_.place_dialog(editor_.tool_pane, at.x - canvas.x - 8 - editor_.tool_pane->screen().design.width, at.y - canvas.y);
     } else {
-      ui_.place_dialog(editor_.tool_pane, at.x - canvas.x + 8, at.y - canvas.y + 253);
+      const auto settings = palette->widget_rect("SettingsPosCtl");
+      ui_.place_dialog(editor_.tool_pane, at.x - canvas.x + settings.x, at.y - canvas.y + settings.y);
+      const auto pane = editor_.tool_pane->screen().design;
+      if (settings.width > 0 && pane.width > settings.width) {
+        editor_.tool_pane->resize(settings.width, pane.height);
+      }
     }
   }
   if (editor_.props_parent != nullptr && editor_.props_sheet != nullptr && !parked(editor_.props_parent, editor_.props_sheet)) {
@@ -10404,7 +13452,8 @@ void Application::fill_explorer_pane(const ExplorerNode& node, core::ui::Dialog&
       const std::size_t slash = folded.find('/', 8);
       if (slash == std::string::npos) continue;
       std::string profile = stored.substr(8, slash - 8);
-      if (profile.empty() || profile[0] == '_' || fold_name(profile) == "default") continue;
+      if (profile.empty() || profile[0] == '_' || fold_name(profile) == "default" ||
+          core::sim::is_reforged_ai_profile(profile)) continue;
       if (std::find_if(profiles.begin(), profiles.end(), [&](const std::string& p) { return fold_name(p) == fold_name(profile); }) == profiles.end()) {
         profiles.push_back(std::move(profile));
       }
@@ -10420,6 +13469,16 @@ void Application::fill_explorer_pane(const ExplorerNode& node, core::ui::Dialog&
         ai_data.push_back(profile + "\n" + std::to_string(level));
       }
     }
+    for (std::int32_t level = 0; level < 3; ++level) {
+      if (core::sim::is_reforged_ai_profile(ai) && !core::sim::is_neural_ai_profile(ai) && level == difficulty) {
+        ai_row = static_cast<std::int32_t>(ai_rows.size());
+      }
+      ai_rows.push_back("Reforged (" + item_label(kDifficulties[level], "AIProfile") + ")");
+      ai_data.push_back("REFORGED\n" + std::to_string(level));
+    }
+    if (core::sim::is_neural_ai_profile(ai)) ai_row = static_cast<std::int32_t>(ai_rows.size());
+    ai_rows.push_back(item_label("Neural network", "ai"));
+    ai_data.push_back("NEURAL\n0");
     pane.set_items("AICombo", std::move(ai_rows));
     pane.select("AICombo", ai_row);
     pane.content().state("AICombo").items_data = std::move(ai_data);
@@ -12272,7 +15331,7 @@ bool Application::editor_key(const SDL_KeyboardEvent& key) {
     const int wanted = std::atoi(action.c_str() + 4);
     int seen = 0;
     for (std::size_t i = 0; i < editor_.nodes.size(); ++i) {
-      if (editor_.nodes[i].parent >= 0) continue;
+      if (editor_.nodes[i].parent != editor_.tools_root) continue;
       if (++seen == wanted) {
         editor_choose(static_cast<std::int32_t>(i));
         break;
@@ -12311,9 +15370,12 @@ bool Application::editor_key(const SDL_KeyboardEvent& key) {
     editor_.windows_hidden = !editor_.windows_hidden;
     for (std::size_t i = 0; i < ui_.dialog_count(); ++i) {
       core::ui::Dialog* dialog = ui_.dialog(i);
-      if (dialog == nullptr || !is_editor_pane(*dialog)) continue;
+      if (dialog == nullptr || !is_editor_pane(*dialog) ||
+          dialog->screen().name == "CmdbarEditor" || dialog->screen().name == "InfobarEditor") continue;
       const core::ui::Rect rect = dialog->rect();
-      ui_.place_dialog(dialog, editor_.windows_hidden ? rect.x + 100000 : rect.x - 100000, rect.y);
+      const core::ui::Rect canvas = ui_.canvas_rect();
+      ui_.place_dialog(dialog, rect.x - canvas.x + (editor_.windows_hidden ? 100000 : -100000),
+                       rect.y - canvas.y);
     }
     return true;
   }
@@ -12383,13 +15445,44 @@ bool Application::editor_key(const SDL_KeyboardEvent& key) {
 /// A click on the map with a class chosen: the object, minted the way a
 /// script places one (`spawn_of_class`, then owner and position), and its
 /// authored record for the save.
-void Application::editor_place(std::int32_t mx, std::int32_t my) {
-  core::sim::World& world = session_->world();
-  const core::ClassGraph* graph = world.class_graph();
-  if (graph == nullptr || editor_.placing.empty()) return;
-  const core::ClassIndex index = graph->find(editor_.placing);
-  if (index == core::kNoClass) return;
-  const auto at = camera_.unproject(mx, my);
+void Application::editor_place_selection(platform::ScreenPoint end) {
+  const auto* graph = session_->world().class_graph();
+  const auto index = graph == nullptr ? core::kNoClass : graph->find(editor_.placing);
+  if (index != core::kNoClass) {
+    for (const auto at : editor_placement_positions(index, end)) editor_place(index, at);
+  }
+  editor_.placement_start.reset();
+}
+
+std::vector<core::sim::Point> Application::editor_placement_positions(core::ClassIndex index,
+                                                                    platform::ScreenPoint end) {
+  const auto start = *editor_.placement_start;
+  const auto* graph = session_->world().class_graph();
+  const auto first = camera_.unproject(start.x, start.y);
+  const auto native = core::native_class_from_name(graph->at(index).cpp_class);
+  if (!native.ok() || !core::native_class_is_a(*native, core::NativeClass::unit) ||
+      (std::abs(start.x - end.x) < 4 && std::abs(start.y - end.y) < 4)) {
+    return {first};
+  }
+
+  const auto last = camera_.unproject(end.x, end.y);
+  const int spacing = std::max(32, class_marks(index).radius * 2 + 8);
+  const auto& terrain = world_.terrain();
+  const int max_x = static_cast<int>(terrain.width() * terrain.cell_size()) - 1;
+  const int max_y = static_cast<int>(terrain.height() * terrain.cell_size()) - 1;
+  const auto [left, right] = std::minmax(first.x, last.x);
+  const auto [top, bottom] = std::minmax(first.y, last.y);
+  std::vector<core::sim::Point> positions;
+  for (int y = std::max(0, top); y <= std::min(max_y, bottom); y += spacing) {
+    for (int x = std::max(0, left); x <= std::min(max_x, right); x += spacing) {
+      positions.push_back({x, y});
+    }
+  }
+  return positions;
+}
+
+void Application::editor_place(core::ClassIndex index, core::sim::Point at) {
+  auto& world = session_->world();
   const core::ObjectId id = world.spawn_of_class(index);
   if (id == core::kNoObject) {
     std::printf("editor: %s has no native class to place\n", editor_.placing.c_str());
@@ -12407,6 +15500,7 @@ void Application::editor_place(std::int32_t mx, std::int32_t my) {
   if (const core::sim::WorldObject* slot = world.find(id)) record.flags = core::sim::pack_sync_flags(slot->state);
   editor_.added.push_back(std::move(record));
   editor_.object_ids.push_back(id);
+  editor_.minimap_dirty = true;
   editor_.selected = id;
   std::printf("editor: placed %s at %d, %d for player %u\n", editor_.placing.c_str(), at.x, at.y,
               static_cast<unsigned>(editor_.player) + 1);
@@ -12416,32 +15510,48 @@ void Application::editor_select(std::int32_t mx, std::int32_t my) {
   core::sim::World& world = session_->world();
   editor_.selected = world_view_.pick(world, camera_, mx, my);
   core::sim::Selection& selection = session_->selections().player(local_player_);
+  if (selection.contains(editor_.selected)) return;
   selection.clear();
-  if (editor_.selected != core::kNoObject) {
-    selection.add(editor_.selected);
-    if (const core::sim::WorldObject* object = world.find(editor_.selected)) {
-      editor_.drag_from = object->state.position;
-    }
-  }
+  if (editor_.selected != core::kNoObject) selection.add(editor_.selected);
 }
 
 /// The end of a drag: the object's footprint taken out where it stood and
 /// stamped where it is (0x004903b0 drops through 0x00547a30 and the stamp).
 void Application::editor_drop() {
-  if (!editor_.dragging || editor_.selected == core::kNoObject) return;
-  const core::sim::WorldObject* object = session_->world().find(editor_.selected);
-  if (object == nullptr || object->state.position == editor_.drag_from) return;
-  const core::edit::PassMask* mask = editor_mask_of(object->class_index);
-  editor_unstamp(mask, editor_.drag_from);
-  editor_stamp(mask, object->state.position);
-  editor_.drag_from = object->state.position;
+  if (!editor_.dragging || editor_.drag_positions.empty()) return;
+  const auto& world = session_->world();
+  for (const auto& [id, from] : editor_.drag_positions) {
+    const auto* object = world.find(id);
+    if (object == nullptr || object->state.position == from) continue;
+    editor_unstamp(editor_mask_of(object->class_index), from);
+  }
+  for (const auto& [id, from] : editor_.drag_positions) {
+    const auto* object = world.find(id);
+    if (object == nullptr || object->state.position == from) continue;
+    editor_stamp(editor_mask_of(object->class_index), object->state.position);
+  }
+  editor_.drag_positions.clear();
 }
 
 void Application::editor_delete() {
   if (editor_.selected == core::kNoObject) return;
+  editor_drop();
+  editor_.dragging = false;
+  auto& selection = session_->selections().player(local_player_);
+  if (editor_.tool == EditorTool::kEdit && selection.contains(editor_.selected)) {
+    const std::vector<core::ObjectId> ids(selection.ids().begin(), selection.ids().end());
+    for (const auto id : ids) editor_delete_object(id);
+  } else {
+    editor_delete_object(editor_.selected);
+  }
+  selection.clear();
+  editor_.selected = core::kNoObject;
+}
+
+void Application::editor_delete_object(core::ObjectId id) {
   core::sim::World& world = session_->world();
   for (std::size_t i = 0; i < editor_.object_ids.size(); ++i) {
-    if (editor_.object_ids[i] != editor_.selected) continue;
+    if (editor_.object_ids[i] != id) continue;
     editor_.object_ids[i] = core::kNoObject;
     const std::size_t authored = session_->populated().object_ids.size();
     if (i < authored) {
@@ -12453,24 +15563,23 @@ void Application::editor_delete() {
     break;
   }
   for (std::size_t i = 0; i < editor_.areas.size(); ++i) {
-    if (editor_.areas[i].id != editor_.selected) continue;
+    if (editor_.areas[i].id != id) continue;
     editor_.areas.erase(editor_.areas.begin() + static_cast<std::ptrdiff_t>(i));
     if (editor_.area_selected == static_cast<std::int32_t>(i)) editor_.area_selected = -1;
     else if (editor_.area_selected > static_cast<std::int32_t>(i)) --editor_.area_selected;
     open_area_dialog();
     break;
   }
-  editor_.directions.erase(editor_.selected);
+  editor_.directions.erase(id);
   const core::edit::PassMask* mask = nullptr;
   core::sim::Point stood;
-  if (const core::sim::WorldObject* object = world.find(editor_.selected)) {
+  if (const core::sim::WorldObject* object = world.find(id)) {
     mask = editor_mask_of(object->class_index);
     stood = object->state.position;
   }
-  (void)world.despawn(editor_.selected);
+  (void)world.despawn(id);
+  editor_.minimap_dirty = true;
   editor_unstamp(mask, stood);
-  session_->selections().player(local_player_).clear();
-  editor_.selected = core::kNoObject;
 }
 
 /// The right button of the default tool: the selected object looks at the
@@ -12726,7 +15835,11 @@ void Application::editor_pick(core::sim::Point world) {
         // The leaf, or -- when a group was chosen -- the layer's group.
         std::int32_t target = static_cast<std::int32_t>(i);
         if (node.values.size() > 1 && candidate.parent >= 0) target = candidate.parent;
-        if (candidate.parent >= 0) editor_.nodes[static_cast<std::size_t>(candidate.parent)].expanded = true;
+        for (std::int32_t parent = candidate.parent; parent >= 0;) {
+          auto& category = editor_.nodes[static_cast<std::size_t>(parent)];
+          category.expanded = true;
+          parent = category.parent;
+        }
         const bool was = editor_.nodes[static_cast<std::size_t>(target)].expanded;
         editor_choose(target);
         editor_.nodes[static_cast<std::size_t>(target)].expanded = was || target != static_cast<std::int32_t>(i);
@@ -12918,6 +16031,7 @@ void Application::editor_area_drag(core::sim::Point world) {
 /// The ground under painted terrain cells is composed again.
 void Application::editor_repaint(const core::edit::CellRect& cells) {
   if (cells.empty()) return;
+  editor_.minimap_ground_dirty = true;
   map_.invalidate_ground(cells.x0, cells.y0, cells.x1, cells.y1);
 }
 
@@ -12935,24 +16049,9 @@ void overlay_pixel(core::ui::Image& image, std::int32_t x, std::int32_t y, std::
 
 void overlay_line(core::ui::Image& image, std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1,
                   std::uint8_t r, std::uint8_t g, std::uint8_t b) {
-  const std::int32_t dx = std::abs(x1 - x0);
-  const std::int32_t dy = -std::abs(y1 - y0);
-  const std::int32_t sx = x0 < x1 ? 1 : -1;
-  const std::int32_t sy = y0 < y1 ? 1 : -1;
-  std::int32_t err = dx + dy;
-  for (int guard = 0; guard < 100000; ++guard) {
-    overlay_pixel(image, x0, y0, r, g, b);
-    if (x0 == x1 && y0 == y1) break;
-    const std::int32_t e2 = 2 * err;
-    if (e2 >= dy) {
-      err += dy;
-      x0 += sx;
-    }
-    if (e2 <= dx) {
-      err += dx;
-      y0 += sy;
-    }
-  }
+  trace_line({x0, y0}, {x1, y1}, [&](int x, int y) {
+    overlay_pixel(image, x, y, r, g, b);
+  });
 }
 
 void overlay_square(core::ui::Image& image, std::int32_t cx, std::int32_t cy, std::int32_t half,
@@ -13605,7 +16704,16 @@ void Application::play_input() {
   const std::string verb = step.substr(0, colon);
   const std::string arg = colon == std::string::npos ? std::string() : step.substr(colon + 1);
   SDL_Event event{};
-  if (verb == "move") {
+  if (verb == "wheel") {
+    int x = 0, y = 0, steps = 0;
+    if (SDL_sscanf(arg.c_str(), "%d,%d,%d", &x, &y, &steps) != 3) return;
+    event.type = SDL_EVENT_MOUSE_WHEEL;
+    event.wheel.mouse_x = static_cast<float>(x);
+    event.wheel.mouse_y = static_cast<float>(y);
+    event.wheel.y = static_cast<float>(steps);
+    event.wheel.integer_y = steps;
+    SDL_PushEvent(&event);
+  } else if (verb == "move") {
     int x = 0;
     int y = 0;
     if (SDL_sscanf(arg.c_str(), "%d,%d", &x, &y) != 2) return;
@@ -13613,7 +16721,7 @@ void Application::play_input() {
     event.motion.x = static_cast<float>(x);
     event.motion.y = static_cast<float>(y);
     SDL_PushEvent(&event);
-  } else if (verb == "click") {
+  } else if (verb == "click" || verb == "dblclick") {
     int x = 0;
     int y = 0;
     if (SDL_sscanf(arg.c_str(), "%d,%d", &x, &y) != 2) return;
@@ -13624,6 +16732,7 @@ void Application::play_input() {
     event = SDL_Event{};
     event.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
     event.button.button = SDL_BUTTON_LEFT;
+    event.button.clicks = verb == "dblclick" ? 2 : 1;
     event.button.x = static_cast<float>(x);
     event.button.y = static_cast<float>(y);
     SDL_PushEvent(&event);
@@ -13777,7 +16886,7 @@ void Application::play_input() {
     }
     for (std::size_t i = ui_.dialog_count(); i-- > 0;) {
       core::ui::Dialog* dialog = ui_.dialog(i);
-      if (dialog == nullptr || dialog->screen().find(widget) == nullptr) continue;
+      if (dialog == nullptr || !dialog->visible() || dialog->screen().find(widget) == nullptr) continue;
       core::ui::Rect target = dialog->widget_rect(widget);
       if (!row.empty()) {
         std::int32_t index = -1;
@@ -13872,6 +16981,23 @@ void Application::play_input() {
     play_select_sounds({});
     bars_dirty_ = true;
     std::printf("selected:     %zu object(s) from select:%s\n", selection.size(), arg.c_str());
+  } else if (verb == "health" && session_ != nullptr) {
+    // `health:class:GGate0=900`: set the objects those words name to that
+    // health, as a blow would leave them -- for a scripted repair or a ruin.
+    const std::size_t eq = arg.rfind('=');
+    if (eq == std::string::npos) {
+      std::printf("input: health:%s wants =<health>\n", arg.c_str());
+    } else {
+      const std::int32_t value = SDL_atoi(arg.c_str() + eq + 1);
+      for (const core::ObjectId id : resolve_objects(arg.substr(0, eq))) {
+        if (auto* combat = core::sim::combat_system_of(session_->world()); combat != nullptr) {
+          if (auto* unit = combat->find(id); unit != nullptr) unit->health = value;
+        }
+        session_->world().set_health(id, value);
+        std::printf("health:       object %u set to %d\n", static_cast<unsigned>(id), value);
+      }
+      bars_dirty_ = true;
+    }
   } else if (verb == "look" && session_ != nullptr) {
     // `look:class:RVillage`: the camera centred on the first object those
     // words name, as the opening look centres it, so that a click at the
@@ -13880,10 +17006,9 @@ void Application::play_input() {
     const core::sim::WorldObject* slot = found.empty() ? nullptr : session_->world().find(found.front());
     if (slot == nullptr || slot->state.is_held()) {
       std::printf("input: look:%s names nothing on the map\n", arg.c_str());
+    } else if (!request_player_camera_look(slot->state.position.x, slot->state.position.y)) {
+      std::printf("view:         player camera input blocked by mission controls\n");
     } else {
-      look_x_ = slot->state.position.x;
-      look_y_ = slot->state.position.y;
-      look_pending_ = true;
       std::printf("view:         object %u at %d, %d\n", static_cast<unsigned>(slot->id), look_x_, look_y_);
     }
   } else if (verb == "shot") {
@@ -13927,8 +17052,8 @@ bool Application::tick() {
       }
       show_chat(std::move(text));
     }
-    refresh_chat();
   }
+  if (play_mode_ && !chat_shown_.empty()) refresh_chat();
   if (net_ != nullptr && play_mode_) {
     // A player who left is dropped from an agreed turn and the match goes
     // on, the computer in their seat (`sim/netdepart.hpp`). Said, and
@@ -13975,25 +17100,26 @@ bool Application::tick() {
 #endif
   play_input();
   tick_credits();
-  // Panning: the held key state rather than key repeats, so the camera glides
-  // instead of stuttering at the repeat rate.
-  // Not in the editor, where the shipped table binds the arrows to the tools.
-  if (const bool* keys = SDL_GetKeyboardState(nullptr); map_mode_ && !editor_.active && keys != nullptr) {
-    // The options' scroll speed: 4 to 32 pixels a frame, shift trebles it.
-    const int base = 4 + std::clamp(settings_.scroll_speed, 0, 100) * 28 / 100;
-    const int speed = (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) ? base * 3 : base;
-    int dx = 0;
-    int dy = 0;
-    if (keys[SDL_SCANCODE_LEFT]) dx -= speed;
-    if (keys[SDL_SCANCODE_RIGHT]) dx += speed;
-    if (keys[SDL_SCANCODE_UP]) dy -= speed;
-    if (keys[SDL_SCANCODE_DOWN]) dy += speed;
-    if (dx != 0 || dy != 0) map_.move_view(dx, dy);
-  }
-
   SDL_Event event;
   while (SDL_PollEvent(&event)) {
-    if (event.type == SDL_EVENT_QUIT) return false;
+    if (event.type == SDL_EVENT_QUIT) {
+      return false;
+    }
+    if (event.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && zoom_hovered_portal_ != core::kNoObject) {
+      zoom_hovered_portal_ = core::kNoObject;
+      zoom_refresh_ticks_ = 0;
+    }
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST && editor_.active) {
+      editor_drop();
+      editor_.dragging = false;
+      editor_.selection_start.reset();
+    }
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+        (event.type == SDL_EVENT_MOUSE_BUTTON_UP && event.button.button == SDL_BUTTON_MIDDLE)) {
+      // Also release a drag when a menu takes the event first.
+      dragging_ = false;
+    }
+    if (play_mode_ && handle_dialogue_click(event)) continue;
     // Space is the zoom map's, down and up, ahead of the map's own dialog;
     // any other menu keeps it.
     if (play_mode_ && (event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
@@ -14002,9 +17128,17 @@ bool Application::tick() {
       zoom_key(event);
       continue;
     }
-    // Shift released: the `UIHolder` portraits it marked are selected (0x006d34f0).
+    if (zoom_open_ && event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+        event.key.key == SDLK_F8) {
+      close_zoom_map();
+      open_notes_menu();
+      continue;
+    }
+    // Shift commits ordinary holder selections. A garrison keeps its troop
+    // marks so a right-click on a hero can assign them without changing the HUD.
     if (play_mode_ && event.type == SDL_EVENT_KEY_UP && !holder_marks_.empty() &&
-        (event.key.key == SDLK_LSHIFT || event.key.key == SDLK_RSHIFT)) {
+        (event.key.key == SDLK_LSHIFT || event.key.key == SDLK_RSHIFT) &&
+        selected_legacy_garrison() == core::kNoObject) {
       apply_holder_marks();
     }
     // An open menu takes the input first -- except the pause word, which
@@ -14019,6 +17153,23 @@ bool Application::tick() {
         window_.set_fullscreen(args_.fullscreen);
       }
       continue;
+    }
+    if (play_mode_ && session_ && !editor_.active && !camera_input_blocked() && !ui_.dialog_count()) {
+      if (event.type == SDL_EVENT_KEY_DOWN && event.key.key >= SDLK_0 && event.key.key <= SDLK_9) {
+        if (!event.key.repeat) control_group(event.key.key - SDLK_0, (event.key.mod & SDL_KMOD_CTRL) != 0);
+        continue;
+      }
+      if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+          event.button.button == SDL_BUTTON_LEFT) {
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_UP && std::exchange(group_pressed_, false)) continue;
+        const auto* icon = ui_.group_at(static_cast<int>(event.button.x), static_cast<int>(event.button.y));
+        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && icon) {
+          group_pressed_ = true;
+          if (!icon->assign || !session_->selections().player(local_player_).empty())
+            control_group(icon->slot, icon->assign);
+          continue;
+        }
+      }
     }
     // The backtick: the health bars' mode. The physical key left of 1, which
     // is what `VK_OEM_3` names on the layout the game shipped for.
@@ -14056,9 +17207,7 @@ bool Application::tick() {
         continue;
       }
 #if IMPERIVM_HAVE_NET
-      // The command bar's `Chat (Enter)`: in a networked match, the key.
-      if ((event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) && play_mode_ &&
-          networked()) {
+      if ((event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER) && play_mode_ && !editor_.active) {
         open_ingame_chat();
         continue;
       }
@@ -14105,7 +17254,7 @@ bool Application::tick() {
         }
         // Stepping one turn at a time is how a divergence gets looked at.
         if (event.key.key == SDLK_PERIOD && paused_ && session_ != nullptr) run_local_turn();
-        if (event.key.key == SDLK_F5 && session_ != nullptr) (void)quicksave();
+        if ((event.key.key == SDLK_F5 || event.key.key == SDLK_F6) && session_ != nullptr) (void)quicksave();
         // A row's `key=` letter presses its button; Escape cancels a row
         // waiting for its target rather than quitting.
         if (event.key.key >= SDLK_A && event.key.key <= SDLK_Z && cmdbar_ != nullptr) {
@@ -14130,35 +17279,54 @@ bool Application::tick() {
     if (play_mode_) {
       handle_play_mouse(event);
     } else if (map_mode_) {
-      if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) dragging_ = true;
+      if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) start_map_drag();
       if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) dragging_ = false;
       if (event.type == SDL_EVENT_MOUSE_MOTION && dragging_) {
         // Drag the world, not the camera: the map follows the cursor.
-        map_.move_view(-static_cast<std::int32_t>(event.motion.xrel),
-                       -static_cast<std::int32_t>(event.motion.yrel));
+        drag_map(event.motion.xrel, event.motion.yrel);
       }
     }
   }
 
-  platform::Window::Frame frame;
-  if (!window_.begin_frame(frame)) return false;
+  update_camera_pan();
 
-  if (frame.drawable()) {
-    if (front_mode_) {
-      tick_front(frame);
-    } else if (play_mode_) {
-      tick_play(frame);
-    } else if (map_mode_) {
-      tick_map(frame);
-    } else {
-      tick_sheet(frame);
-    }
+  const bool unlimited = play_mode_ && unlimited_local_speed() && local_clock_running();
+  if (unlimited) {
+    advance_play(/*unlimited=*/true);
   }
-  window_.end_frame(frame);
+
+  // Fast simulation keeps running when the display is busy or minimized.
+  const bool fast = unlimited;
+  const auto now = SDL_GetTicksNS();
+  const bool draw = !fast || !pending_shot_.empty() || now >= next_fast_frame_ns_;
+  if (draw) {
+    next_fast_frame_ns_ = fast ? now + SDL_NS_PER_SECOND / 30 : 0;
+    platform::Window::Frame frame;
+    if (!window_.begin_frame(frame, !fast || !pending_shot_.empty())) return false;
+    if (frame.drawable()) {
+      if (front_mode_) {
+        tick_front(frame);
+      } else if (play_mode_) {
+        tick_play(frame, unlimited);
+      } else if (map_mode_) {
+        tick_map(frame);
+      } else {
+        tick_sheet(frame);
+      }
+    }
+    window_.end_frame(frame);
+  }
   // The music is looked at every frame, drawn or not: a pass of the menus'
   // loop, or the match's clock.
+  tick_conversation_audio();
   tick_music();
+  if (session_ != nullptr && !view_state_.adventure_save.empty()) {
+    const auto name = std::exchange(view_state_.adventure_save, {});
+    (void)save_to(saves_directory() / (name + ".bfhp"));
+  }
+  follow_adventure_map_change();
 
+  if (!draw) return true;
   ++frame_number_;
 
   // The screenshot is taken a frame late on purpose: the download must not
