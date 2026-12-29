@@ -2,7 +2,7 @@
 
 **Imperivm Reforged** is an open-source engine for **Imperivm II: La Conquista de Hispania**. 
 It runs the original campaigns, maps and
-scripts directly from your installed copy of either game.
+scripts directly from your installed copy.
 
 ![Amílcar Barca addresses his Carthaginian army on the beach in Hispania, with cavalry and elephants assembled by the sea.](docs/screenshots/amilcar-barca.png)
 
