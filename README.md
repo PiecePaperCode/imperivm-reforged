@@ -1,7 +1,7 @@
-# Imperivm Reforged
+# Imperivm Reforged Imperivm II
 
-**Imperivm Reforged** is an open-source engine for **Imperivm II: La Conquista de Hispania**
-and **Imperivm III: Great Battles of Rome**. It runs the original campaigns, maps and
+**Imperivm Reforged** is an open-source engine for **Imperivm II: La Conquista de Hispania**. 
+It runs the original campaigns, maps and
 scripts directly from your installed copy of either game.
 
 ![Amílcar Barca addresses his Carthaginian army on the beach in Hispania, with cavalry and elephants assembled by the sea.](docs/screenshots/amilcar-barca.png)
@@ -9,13 +9,9 @@ scripts directly from your installed copy of either game.
 *Amílcar Barca lands in Hispania at the start of Hannibal’s Campaigns in Imperivm II.
 Screenshot captured in Imperivm Reforged using the Spanish edition.*
 
-Reforged reimplements Haemimont Games’ `HMMSYS` engine in the spirit of
-[Julius](https://github.com/bvschaik/julius) for Caesar III. It runs natively on
-modern systems without the original DirectDraw and 16-bit color dependencies.
-
 ## Original game required
 
-You need your own installation of Imperivm II or III. The repository includes
+You need your own installation of Imperivm II. The repository includes
 the engine and documentation, but no game data files. The games and artwork
 remain the property of their respective rights holders. See [the project’s
 asset policy](docs/legal.md).
@@ -60,7 +56,7 @@ For a headless build without SDL3, configure a separate directory with
 `cmake -S . -B build-core -DIMPERIVM_BUILD_APP=OFF`, then run
 `cmake --build build-core --parallel 4`. Network tests require local UDP sockets.
 
-To play, point the desktop executable at your own Imperivm II or III
+To play, point the desktop executable at your own Imperivm II
 installation containing `Packs/` and `rle.mmp`. Replace the example path
 below with that directory.
 
